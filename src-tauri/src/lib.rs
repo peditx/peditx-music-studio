@@ -8,6 +8,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -186,15 +187,33 @@ fn project_root() -> PathBuf {
 }
 
 fn ace_dir_default() -> PathBuf {
-    project_root().join("ACE-Step-1.5")
+    let inst = install_dir();
+    if inst.join("ace-step").exists() {
+        // Bundled engine inside the chosen install folder (E:\AI\ace-step)
+        inst.join("ace-step")
+    } else {
+        // Dev checkout
+        project_root().join("ACE-Step-1.5")
+    }
+}
+
+/// Everything the app writes lives inside the folder the user chose at install
+/// time (e.g. E:\AI). No %APPDATA%, no C: drive, no compile-time paths.
+static INSTALL_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn install_dir() -> PathBuf {
+    INSTALL_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(|| project_root().join("src-tauri"))
 }
 
 fn log_path() -> PathBuf {
-    project_root().join("engine-control.log")
+    install_dir().join("engine-control.log")
 }
 
 fn config_path() -> PathBuf {
-    project_root().join("studio-config.json")
+    install_dir().join("studio-config.json")
 }
 
 fn load_saved_ace_root() -> Option<PathBuf> {
@@ -755,7 +774,14 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
-        .manage(EngineState::default())
+        .setup(|app| {
+            // Installed app: resource_dir() is the user-chosen install folder (E:\AI).
+            // Dev: resource_dir() is <workspace>/src-tauri.
+            let res_dir = app.path().resource_dir().unwrap_or_else(|_| install_dir());
+            let _ = INSTALL_DIR.set(res_dir);
+            app.manage(EngineState::default());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             probe_environment,
             ace_service_status,

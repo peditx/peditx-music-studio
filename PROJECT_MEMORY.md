@@ -231,6 +231,7 @@ New `SetupView` in the same left nav (where Pro Plan card was). Step-by-step, al
 | Date | Note |
 |---|---|
 | 2026-12-31 | File created: full context, ACE-Step API facts, UI inventory, owner decisions, approved roadmap v2, hard boundaries. |
+| 2026-12-31 | Owner rule: everything must live strictly inside the user-chosen install folder. Bundled slim ACE-Step engine (9.9 MB) as Tauri resource; replaced `%APPDATA%`/compile-time paths with `INSTALL_DIR` = `resource_dir()`; version bumped to `0.1.1` for release. |
 | 2026-12-31 | Windows release `v0.1.0` verified: `PeDitX.Music.Studio_0.1.0_x64-setup.exe` (6.13 MB) on `peditx/peditx-music-studio`, builder run `52854850255` fully green. |
 | 2026-12-31 | Windows packaging: added `ace_root`/`pick_ace_root` (user-selectable ACE-Step install dir, persisted in `studio-config.json`) and `icon.ico` in bundle; created `peditx/peditx-music-studio` (source) + `peditxos-passwall/peditx-music-studio-builder` (builder, `PEDITX_TOKEN` set) per two-repo compile skill; dispatched `build-and-release -f tag=v0.1.0`. |
 | 2026-12-31 | Final cleanup: removed last `__dirname` in `vite.config.ts` alias (now `import.meta.dirname` everywhere → zero Vite warnings); stopped test mock FastAPI so port 8001 is free for the real `acestep-api`; relaunched clean `npm run tauri:dev` with all fixes (GTK dark dropdowns, original P icon, TrainingView). |
@@ -302,6 +303,18 @@ New `SetupView` in the same left nav (where Pro Plan card was). Step-by-step, al
 - **Removed fake training UI** from `ModelsView.tsx` (`POST /api/lora/dataset/scan` + nonexistent `uv run acestep-train` CLI generator) → replaced with `Open Training Console →` link.
 - **Score & LRC**: upstream exposes them ONLY in the Gradio Python handler (`acestep/ui/gradio/events/results/scoring.py`, `lrc_utils.py`), **no REST endpoint**. Per `AGENTS.md` Feature Gating, they are NOT fake-implemented or exposed; documented here as Gradio-only.
 - Mock FastAPI extended to cover all Training/Dataset endpoints → **28/28 checks passed**; live UI `Training` view verified connecting and scanning against mock with zero console errors.
+
+### ⚖️ Install-folder containment rule (owner, 2026-12-31)
+> The user picks an install folder at Windows setup (e.g. `E:\AI`, or any path).
+> **EVERYTHING the app owns must live inside that exact folder — nothing outside it.**
+> No `%APPDATA%`, no `C:` writes, no compile-time `CARGO_MANIFEST_DIR` paths.
+>
+> Implementation (`v0.1.1`):
+> - Slim ACE-Step 1.5 Python engine source (9.9 MB: `acestep/`, `openrouter/`, `requirements.txt`, `pyproject.toml`, `cli.py`, `.env.example`, tests stripped) bundled via `tauri.conf.json` `bundle.resources` → `<install-dir>\ace-step`.
+> - Rust `INSTALL_DIR` OnceLock initialized in `setup()` from `app.path().resource_dir()` (installed app = user-chosen folder; dev = `<workspace>/src-tauri`). `studio-config.json` and `engine-control.log` written there.
+> - `ace_dir_default()` = `<install-dir>\ace-step` when bundled, else dev `ACE-Step-1.5`.
+> - `.venv` → `<install-dir>\ace-step\.venv`; pip packages inside it; default checkpoints → `<install-dir>\ace-step\checkpoints`.
+> - Only OS-level prerequisites (WebView2, Python interpreter, CUDA driver) live outside by nature of the OS; user can also override ACE-Step/checkpoints folders via native dialogs.
 
 ### Windows packaging (two-repo compile skill, 2026-12-31)
 - **Critical Windows fix**: `EngineState.ace_root` + `pick_ace_root` (`studio-config.json` persisted) lets the user select their own ACE-Step 1.5 installation folder via native dialog. All Rust commands (`create_venv`, `start_service`, `download_model`, `probe_environment`, `checkpoints_dir` default) now use `state.ace_dir()` instead of a hardcoded sibling of the app exe. Exposed in Setup → 2 · Runtime Env as «Choose ACE-Step folder». Without this the installed Windows app would never find `.venv`/engine.

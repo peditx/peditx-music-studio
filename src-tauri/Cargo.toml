@@ -1,6 +1,6 @@
 [package]
 name = "peditx-music-studio"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local desktop workstation for ACE-Step 1.5 music generation"
 authors = ["PeDitX"]
 edition = "2021"

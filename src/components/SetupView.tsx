@@ -383,10 +383,10 @@ export const SetupView: React.FC<SetupViewProps> = ({
               <div>
                 <h2 className="font-display text-lg font-semibold text-white">Python Runtime Environment</h2>
                 <p className="text-xs text-[#94949D] mt-1">
-                  ACE-Step 1.5 needs Python 3.11–3.12 with its dependencies inside{' '}
-                  <code className="text-[#ECECEF]">ACE-Step-1.5/.venv</code>. Choose where your
-                  ACE-Step 1.5 installation lives — especially important when running the installed
-                  Windows app. Creation happens only if you press the button below.
+                  The ACE-Step 1.5 engine is bundled inside the exact folder you chose during
+                  installation. Your <code className="text-[#ECECEF]">.venv</code>, Python packages,
+                  config, logs and downloaded models all stay inside that same folder — nothing is
+                  written outside it. Creation happens only if you press the button below.
                 </p>
               </div>
               <div className="p-3 rounded-md bg-[#0F0F11] border border-white/[0.08] space-y-2">
@@ -408,7 +408,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                     }}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs bg-[#1B1B1E] border border-white/[0.1] text-[#ECECEF] whitespace-nowrap"
                   >
-                    <FolderOpen className="w-3.5 h-3.5" /> Choose ACE-Step folder
+                    <FolderOpen className="w-3.5 h-3.5" /> Override folder (optional)
                   </button>
                 </div>
               </div>
@@ -454,7 +454,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 <div>
                   <h2 className="font-display text-lg font-semibold text-white">Model Downloads</h2>
                   <p className="text-xs text-[#94949D] mt-1">
-                    Select exactly which checkpoints to fetch. Nothing downloads by default.
+                    Select exactly which checkpoints to fetch. By default they go inside your chosen
+                    install folder (<code className="text-[#ECECEF]">ace-step\checkpoints</code>);
+                    nothing downloads automatically.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
