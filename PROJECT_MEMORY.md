@@ -231,6 +231,7 @@ New `SetupView` in the same left nav (where Pro Plan card was). Step-by-step, al
 | Date | Note |
 |---|---|
 | 2026-12-31 | File created: full context, ACE-Step API facts, UI inventory, owner decisions, approved roadmap v2, hard boundaries. |
+| 2026-12-31 | Mobile crash fix: `README-Fa.md` rewritten as **pure Markdown** (0 raw HTML tags, no non-ASCII heading anchors like `#نصب-ویندوز` that crash GitHub mobile renderer); added a clear EN/FA language bar at top and bottom of both READMEs. |
 | 2026-12-31 | Language split per owner: `README.md` = **English** (GitHub default), `README-Fa.md` = **Persian**, cross-linked at top. Both carry PX icon, 3 HD 1600×1000 screenshots, offline/local-hardware emphasis, install-folder rule, 4-step setup, capabilities, two-repo CI, and ACE-Step credit. |
 | 2026-12-31 | Full `README.md` (Persian) added: PX icon, 3 HD 1600×1000 screenshots (Create / Stems Studio / Lyrics Lab, captured via headless Chrome using `?view=` deep-link added to `App.tsx`), offline & local-hardware emphasis, install-folder rule, 4-step post-install setup, capabilities, two-repo CI, and explicit credit/thanks to ACE-Step 1.5 (ACE Studio & StepFun). Pushed to `peditx/peditx-music-studio`. |
 | 2026-12-31 | `v0.1.1` released & verified (run `52859205980`): `PeDitX.Music.Studio_0.1.1_x64-setup.exe` (7.72 MB, sha256 `4b3df38d…`), bundles ACE-Step engine, zero writes outside chosen install folder. `v0.1.0` superseded. |
