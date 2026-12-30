@@ -231,6 +231,7 @@ New `SetupView` in the same left nav (where Pro Plan card was). Step-by-step, al
 | Date | Note |
 |---|---|
 | 2026-12-31 | File created: full context, ACE-Step API facts, UI inventory, owner decisions, approved roadmap v2, hard boundaries. |
+| 2026-12-31 | Windows packaging: added `ace_root`/`pick_ace_root` (user-selectable ACE-Step install dir, persisted in `studio-config.json`) and `icon.ico` in bundle; created `peditx/peditx-music-studio` (source) + `peditxos-passwall/peditx-music-studio-builder` (builder, `PEDITX_TOKEN` set) per two-repo compile skill; dispatched `build-and-release -f tag=v0.1.0`. |
 | 2026-12-31 | Final cleanup: removed last `__dirname` in `vite.config.ts` alias (now `import.meta.dirname` everywhere → zero Vite warnings); stopped test mock FastAPI so port 8001 is free for the real `acestep-api`; relaunched clean `npm run tauri:dev` with all fixes (GTK dark dropdowns, original P icon, TrainingView). |
 | 2026-12-31 | «All remaining» → Training & Dataset Builder fully implemented (`TrainingView.tsx`, `trainingApi.ts`) against real `/v1/dataset/*` + `/v1/training/*` endpoints; removed fake `uv run acestep-train` / `/api/lora/dataset/scan` panel from `ModelsView`; Score/LRC documented as Gradio-only (no REST endpoint, not faked). Mock API extended → 28/28 passed; live TrainingView connection + scan verified; lint/build/cargo test/release all green. |
 | 2026-12-31 | Logo correction per owner: **do NOT touch `PedItxLogo.tsx` (sidebar mark)** — restored exact original 32×32 P monogram (small, no tile/border). Regenerated `src-tauri/icons/icon.svg` + all PNG/ICO/favicon from that **same original P** scaled 2× on a carbon tile (OS icon only), fixing the earlier fake "PX" icon. Owner wants the original design preserved, not replaced. |
@@ -300,6 +301,14 @@ New `SetupView` in the same left nav (where Pro Plan card was). Step-by-step, al
 - **Removed fake training UI** from `ModelsView.tsx` (`POST /api/lora/dataset/scan` + nonexistent `uv run acestep-train` CLI generator) → replaced with `Open Training Console →` link.
 - **Score & LRC**: upstream exposes them ONLY in the Gradio Python handler (`acestep/ui/gradio/events/results/scoring.py`, `lrc_utils.py`), **no REST endpoint**. Per `AGENTS.md` Feature Gating, they are NOT fake-implemented or exposed; documented here as Gradio-only.
 - Mock FastAPI extended to cover all Training/Dataset endpoints → **28/28 checks passed**; live UI `Training` view verified connecting and scanning against mock with zero console errors.
+
+### Windows packaging (two-repo compile skill, 2026-12-31)
+- **Critical Windows fix**: `EngineState.ace_root` + `pick_ace_root` (`studio-config.json` persisted) lets the user select their own ACE-Step 1.5 installation folder via native dialog. All Rust commands (`create_venv`, `start_service`, `download_model`, `probe_environment`, `checkpoints_dir` default) now use `state.ace_dir()` instead of a hardcoded sibling of the app exe. Exposed in Setup → 2 · Runtime Env as «Choose ACE-Step folder». Without this the installed Windows app would never find `.venv`/engine.
+- `tauri.conf.json` bundle icons include `icons/icon.png` + `icons/icon.ico` (PX monogram).
+- Source repo: **`peditx/peditx-music-studio`** (public; 50 files, excludes `ACE-Step-1.5/`, `node_modules/`, `dist/`, `src-tauri/target/`, `studio-config.json`, no PATs; ships `.github/workflows/build.yml` + `PROJECT_MEMORY.md`).
+- Builder repo: **`peditxos-passwall/peditx-music-studio-builder`** (public; `.github/workflows/build.yml` only, secret `PEDITX_TOKEN` set, checks out source, `npm ci && npm run build`, `cargo install tauri-cli --version "^2" --locked`, `cargo tauri build`, releases NSIS `.exe` on `peditx/peditx-music-studio`).
+- Version `0.1.0` in both `Cargo.toml` and `tauri.conf.json`; dispatched `build-and-release -f tag=v0.1.0` (no git tag pushed by us; release created by workflow).
+- Commits have **no `Co-Authored-By`** (owner rule).
 
 ### Remaining (requires user action / hardware)
 - `uv` not installed; `.venv` not created; no model downloaded — all intentionally left for the user via Setup & Control Panel with explicit confirmation.
