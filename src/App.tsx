@@ -95,7 +95,11 @@ function loadSavedState(): SavedState {
 export default function App() {
   const saved = useMemo(() => loadSavedState(), []);
 
-  const [route, setRoute] = useState<ViewRoute>('create');
+  const [route, setRoute] = useState<ViewRoute>(() => {
+    const v = new URLSearchParams(window.location.search).get('view');
+    const valid: ViewRoute[] = ['create', 'stems', 'lyrics', 'models', 'library', 'likes', 'training', 'setup'];
+    return valid.includes(v as ViewRoute) ? (v as ViewRoute) : 'create';
+  });
   const [modelsSection, setModelsSection] = useState<SettingsSection>('all');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
