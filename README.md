@@ -5,134 +5,152 @@
 <h1 align="center">PeDitX Music Studio</h1>
 
 <p align="center">
-  <strong>ایستگاه کاری دسکتاپ محلی برای ساخت موسیقی با ACE-Step 1.5</strong>
+  <strong>A local desktop workstation for music generation with ACE-Step 1.5</strong>
 </p>
 
 <p align="center">
-  <a href="#نصب-ویندوز">نصب</a> ·
-  <a href="#قابلیت‌ها">قابلیت‌ها</a> ·
-  <a href="#راه‌اندازی-پس-از-نصب">راه‌اندازی</a> ·
-  <a href="#ساخت-از-روی-سورس">ساخت</a> ·
-  <a href="#تشکر-و-منابع">تشکر</a>
+  <a href="README-Fa.md">فارسی</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#first-run-setup">First-run setup</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="#credits">Credits</a>
 </p>
 
 ---
 
-## معرفی
+## Overview
 
-**PeDitX Music Studio** یک اپ دسکتاپ ساخته‌شده با **Tauri 2 + React 19 + TypeScript** است که رابط کاربری حرفه‌ای «استودیو کربن/تیتانیوم» را بر روی موتور متن‌باز **[ACE-Step 1.5](https://github.com/ACE-Music/ACE-Step-1.5)** قرار می‌دهد.
+**PeDitX Music Studio** is a **Tauri 2 + React 19 + TypeScript** desktop app that brings a
+professional "carbon & titanium" studio interface to the open-source
+**[ACE-Step 1.5](https://github.com/ACE-Music/ACE-Step-1.5)** music generation engine.
 
-> 🔒 **کاملاً آفلاین و متعلق به خودتان** — این اپ پس از نصب، **بدون نیاز به اینترنت** و **روی سخت‌افزار خودتان (GPU/CPU محلی)** کار می‌کند. مدل‌ها، وابستگی‌های Python و آهنگ‌هایتان هرگز به سرویس ابری ارسال نمی‌شوند؛ نه حساب کاربری، نه API Key، نه اعتبار (credit) و نه محدودیت تعداد آهنگ. تنها در مرحلهٔ دانلود مدل‌ها به اینترنت نیاز است و پس از آن می‌توانید کاملاً آفلاین به ساخت موسیقی ادامه دهید.
+> 🔒 **Fully offline, running on your own hardware** — after installation, it works with **no
+> internet connection** and uses **your local GPU/CPU**. Prompts, models and generated audio are
+> never sent to any cloud service. No account, no API key, no credits, no generation limits.
+> Internet is needed only once to download model checkpoints; after that you are completely offline.
 
-### 🖥️ از سخت‌افزار خودتان بهره می‌برد
-- تشخیص واقعی GPU (CUDA / ROCm / Apple MPS / Intel XPU / CPU) و تعیین خودکار **GPU Tier** (تا `tier6b` برای ۲۰GB+) مطابق `gpu_config.py` در ACE-Step
-- تنظیم هوشمند offload، کوانتیزاسیون INT8، Flash Attention و محدودیت‌های duration/batch متناسب با VRAM شما
-- اجرای واقعی DiT و 5Hz LM روی کارت گرافیک خودتان، با پنل Self-Check برای مشاهدهٔ وضعیت سخت‌افزار و پورت
-- **Stems Studio** برای میکس multitrack، افکت‌ها و اجرای وظایف `extract / lego / repaint / complete` روی آهنگ‌های محلی شما
-- **Lyrics Lab** برای ویرایش ساختاریافتهٔ شعر (`[Verse]`, `[Chorus]`, …) و تنظیم پارامترهای نهایی قبل از ساخت
+### 🖥️ Powered by your machine
+- Real hardware detection (CUDA / ROCm / Apple MPS / Intel XPU / CPU) with automatic **GPU Tier**
+  classification (up to `tier6b` for 20 GB+), following ACE-Step's `gpu_config.py`
+- Adaptive offload, INT8 quantization, Flash Attention and duration/batch limits matched to your VRAM
+- Real local execution of the DiT and 5Hz LM planners, with a built-in Self-Check panel
+- **Stems Studio** for multitrack mixing, effects, and `extract / lego / repaint / complete` tasks
+- **Lyrics Lab** for structured lyrics editing (`[Verse]`, `[Chorus]`, …) and final generation tuning
 
-## نمایی از رابط کاربری
+---
 
-### Session Composer (ساخت آهنگ)
+## Interface Gallery
+
+### Session Composer
 <p align="center">
   <img src="docs/screenshot.png" width="100%" alt="PeDitX Music Studio — Session Composer" />
 </p>
 
-### Multitrack Stems Studio (میکس استم‌ها)
+### Multitrack Stems Studio
 <p align="center">
   <img src="docs/stems-studio.png" width="100%" alt="PeDitX Music Studio — Stems Studio" />
 </p>
 
-### Lyrics Lab (ویرایش شعر و تنظیم)
+### Lyrics Lab
 <p align="center">
   <img src="docs/lyrics-lab.png" width="100%" alt="PeDitX Music Studio — Lyrics Lab" />
 </p>
 
 ---
 
-## ⚖️ اصل اصلی: کنترل کامل در دست کاربر
+## ⚖️ Owner-First Control
 
-چون موتور روی سخت‌افزار خودتان اجرا می‌شود، **اپ هیچ‌چیزی را به‌طور خودکار نصب، دانلود یا اجرا نمی‌کند**:
+Because the engine runs on your own machine, **the app never installs, downloads, or starts
+anything automatically**:
 
-- ❌ نه نصب خودکار `uv` / پکیج‌های Python
-- ❌ نه دانلود خودکار مدل (ده‌ها گیگابایت)
-- ❌ نه استارت خودکار سرویس Python
-- ✅ هر اقدام با **کلیک صریح شما**، با نمایش فرمان دقیق، حجم، نیاز VRAM و هشدار ریسک، و قابلیت **لغو (Cancel)** در هر لحظه
+- ❌ No automatic installation of `uv` or Python packages
+- ❌ No automatic model downloads (tens of gigabytes)
+- ❌ No automatic startup of the Python service
+- ✅ Every action requires an **explicit click**, shows the exact command, size, VRAM requirement
+  and risk warning beforehand, and can be **cancelled at any time**
 
-### 📁 قانون پوشهٔ نصب
-**هر جا که موقع نصب انتخاب کنید (مثلاً `E:\AI` یا هر مسیر دلخواه)، تمام دارایی‌های اپ دقیقاً همان‌جاست:**
+### 📁 Install-folder containment
+**Whatever folder you choose during Windows installation (e.g. `E:\AI`, or any path), everything
+the app owns lives inside that exact folder:**
 
-| دارایی | مسیر نسبت به پوشهٔ نصب |
+| Asset | Path relative to install folder |
 |---|---|
-| اپ + سورس موتور ACE-Step 1.5 ( bundled ) | `ace-step\` |
-| محیط Python و全部 پکیج‌ها | `ace-step\.venv\` |
-| تنظیمات و لاگ اپ | `studio-config.json`، `engine-control.log` |
-| مدل‌های دانلودشده (پیشفرض) | `ace-step\checkpoints\` |
+| App + bundled ACE-Step 1.5 Python engine (9.9 MB) | `ace-step\` |
+| Python virtual environment & packages | `ace-step\.venv\` |
+| App config & logs | `studio-config.json`, `engine-control.log` |
+| Downloaded checkpoints (default) | `ace-step\checkpoints\` |
 
-هیچ فایلی در `%APPDATA%`، درایو `C:` یا بیرون پوشهٔ انتخابی شما نوشته نمی‌شود. (فقط پیش‌نیازهای سطح سیستم‌عامل مانند WebView2، مفسر Python و درایور CUDA طبیعتاً توسط سیستم مدیریت می‌شوند.)
+Nothing is written to `%APPDATA%`, `C:`, or any compile-time path. (Only OS-level prerequisites
+such as WebView2, the Python interpreter and GPU drivers are managed by the OS itself.)
 
 ---
 
-## قابلیت‌ها
+## Features
 
-### 🎵 ساخت و ویرایش موسیقی (ACE-Step 1.5)
-| حالت | توضیح |
+### 🎵 Music Generation & Editing (ACE-Step 1.5)
+| Mode | Description |
 |---|---|
-| **Simple** | توضیح طبیعی آهنگ → LM برنامه‌ریز، caption/lyrics/متادیتا را می‌سازد |
-| **Custom** | کنترل کامل caption، lyrics، ژانر، حال‌وهوا، BPM، کلید، وزن، مدت (۱۰–۶۰۰ ثانیه)، batch تا ۸ |
-| **Remix** (`cover`) | بازسازی سبک یک آهنگ موجود با حفظ ساختار ملودیک + تنظیم قدرت Remix |
-| **Repaint** | بازتولید بازهٔ زمانی مشخصی از آهنگ (`start`/`end`) |
-| **Extract / Lego / Complete** | جداسازی استم، اضافه کردن تک‌استم، تکمیل آرایش **(فقط مدل Base)** |
+| **Simple** | Natural-language song description → the 5Hz LM planner generates caption, lyrics and metadata |
+| **Custom** | Full control: caption, lyrics, genres, moods, BPM, key, time signature, duration (10–600 s), batch up to 8 |
+| **Remix** (`cover`) | Reimagine an existing track's style while preserving its melodic structure, with adjustable remix strength |
+| **Repaint** | Regenerate a selected time range (`start` / `end`) of a source audio |
+| **Extract / Lego / Complete** | Isolate a stem, add one instrument layer, or complete an arrangement **(Base model only)** |
 
-- **Think / 5Hz LM**: برنامه‌ریزی Chain-of-Thought، خودکار‌سازی متادیتا، بهبود caption/lyrics (`/format_input`)
-- **کنترل پیشرفته DiT و LM**: inference steps، guidance scale، shift، ODE/SDE، timesteps سفارشی، ADG، CFG interval، seed، دما/top-k/top-p/CoT
-- **پخش و کتابخانه**: پخش‌کننده، موج و طیف، لایک، ویرایشگر Stems، Lyrics Lab، ذخیره/بارگذاری پروژه به‌صورت JSON بومی
+- **Think / 5Hz LM**: Chain-of-Thought planning, metadata auto-completion, caption/lyrics formatting (`/format_input`)
+- **Advanced DiT & LM controls**: inference steps, guidance scale, shift, ODE/SDE, custom timesteps, ADG, CFG interval, seed, temperature / top-k / top-p / CoT toggles
+- **Playback & Library**: player, waveform & spectrum, favourites, stems mixer, Lyrics Lab, native JSON project Save/Open
 
-### ⚙️ Setup & Engine Control (مرکز فرمان)
-1. **پیش‌نیازها** (فقط خواندنی): Python / uv / git / CUDA / MPS / ROCm / VRAM / فضای آزاد و تعیین GPU Tier
-2. **محیط اجرا**: نمایش فرمان دقیق ساخت `.venv`، انتخاب پوشهٔ ACE-Step
-3. **دانلود مدل‌ها**: لیست DiT (2B و XL 4B) و 5Hz LM (0.6B/1.7B/4B) با حجم GB، منبع HuggingFace / ModelScope، هشدار VRAM و فضا، دانلود انتخابی و لغوپذیر
-4. **کنترل سرویس**: Start / Stop / Restart / لاگ زندهٔ `acestep-api` روی `127.0.0.1:8001`
-5. **بارگذاری مدل**: `/v1/init` (slot 1–3، DiT + LM)، `/v1/stats`، `/health`
-6. **Self-Check**: تشخیص سخت‌افزار، تست دسترسی منبع دانلود، تست پورت، ثبت لاگ اقدامات
+### ⚙️ Setup & Engine Control
+1. **Prerequisites** (read-only): Python / uv / git / CUDA / MPS / ROCm / VRAM / free disk / GPU tier
+2. **Runtime Env**: exact `.venv` creation command, optional folder override
+3. **Model Downloads**: DiT (2B & XL 4B) and 5Hz LM (0.6B / 1.7B / 4B) with exact GB sizes,
+   Hugging Face / ModelScope source, VRAM & disk warnings, per-model selection and cancel
+4. **Service Control**: Start / Stop / Restart / live logs of `acestep-api` on `127.0.0.1:8001`
+5. **Model Loading**: `/v1/init` (slots 1–3, DiT + LM), `/v1/stats`, `/health`
+6. **Self-Check**: hardware/tier detection, download-source reachability, local port check, action log
 
 ### 🧬 Training & Dataset Builder
-- **Dataset Builder**: Scan / Load / Save، Auto-Label (sync + async)، ویرایش نمونه‌ها (caption، lyrics، BPM، key، time signature)، Preprocess → tensors
-- **Train LoRA / LoKr**: تمام پارامترهای واقعی upstream (rank، alpha، dropout، learning rate، epochs، gradient accumulation، FP8، DoRA/Tucker، …) + وضعیت زنده (epoch، loss، log، ETA، Stop) + Export adapter
-- **LoRA Inference**: Load / Unload / Toggle / Scale / Status از طریق `/v1/lora/*`
+- **Dataset Builder**: Scan / Load / Save, Auto-Label (sync + async), sample editing
+  (caption, lyrics, BPM, key, time signature), Preprocess → tensors
+- **Train LoRA / LoKr**: all real upstream parameters (rank, alpha, dropout, learning rate, epochs,
+  gradient accumulation, FP8, DoRA/Tucker, …), live status (epoch, loss, log, ETA, Stop), Export adapter
+- **LoRA Inference**: Load / Unload / Toggle / Scale / Status via `/v1/lora/*`
 
-### 🔒 معماری و امنیت
-- ارتباط فرانت با سرویس Python **از طریق پراکسی Rust** → بدون مشکل CORS و بدون تغییر در کد upstream
-- حداقل مجوزها در `capabilities/default.json`، CSP محدود، اتصال پیشفرض فقط به `127.0.0.1`
-- هیچ کلید API، رمز یا داده‌ای در کد یا لاگ‌ها ذخیره نمی‌شود
+### 🔒 Architecture & Security
+- Frontend ↔ Python service goes through a **Rust HTTP proxy** — no CORS issues and no patches to upstream
+- Least-privilege Tauri capabilities, strict CSP, loopback-only default (`127.0.0.1`)
+- No API keys, passwords or user data embedded in code or logs
 
 ---
 
-## نصب ویندوز
+## Install (Windows)
 
-1. آخرین نصب‌کننده را از **[Releases](https://github.com/peditx/peditx-music-studio/releases)** دریافت کنید:
+1. Download the latest NSIS installer from **[Releases](https://github.com/peditx/peditx-music-studio/releases)**:
    `PeDitX.Music.Studio_0.1.1_x64-setup.exe`
-2. نصب‌کننده را اجرا و **پوشهٔ دلخواهتان را انتخاب کنید** (مثلاً `E:\AI`). تمام دارایی‌های اپ در همان پوشه قرار می‌گیرد.
-3. اپ را باز کنید → وارد **Setup & Control** شوید و مراحل زیر را به ترتیب و با تأیید خودتان انجام دهید.
+2. Run it and **choose any install folder** (e.g. `E:\AI`). All app assets stay inside that folder.
+3. Launch the app and open **Setup & Control**.
 
-### راه‌اندازی پس از نصب (۴ مرحله)
-| # | در Setup & Control | چه اتفاقی می‌افتد |
+### First-run setup (4 explicit steps)
+| # | In Setup & Control | What happens |
 |---|---|---|
-| ۱ | **2 · Runtime Env** → «Create .venv (explicit)» | ساخت `.venv` و نصب `requirements.txt` داخل پوشهٔ نصب |
-| ۲ | **3 · Model Downloads** → تیک مدل دلخواه → «Download selected» | دانلود DiT (`acestep-v15-turbo` پیشنهادی ~۴.۸GB) و LM (`acestep-5Hz-lm-1.7B`) |
-| ۳ | **4 · Service Control** → «Start service» | بالا آمدن `acestep-api` روی `127.0.0.1:8001` با `--no-init` |
-| ۴ | **5 · Model Loading** → «Initialize model (explicit)» | بارگذاری DiT/LM متناسب با VRAM کارت گرافیکتان |
+| 1 | **2 · Runtime Env** → «Create .venv (explicit)» | Creates `.venv` and installs `requirements.txt` inside the install folder |
+| 2 | **3 · Model Downloads** → select models → «Download selected» | Downloads DiT (`acestep-v15-turbo` recommended, ~4.8 GB) and LM (`acestep-5Hz-lm-1.7B`) |
+| 3 | **4 · Service Control** → «Start service» | Starts `acestep-api` on `127.0.0.1:8001` with `--no-init` |
+| 4 | **5 · Model Loading** → «Initialize model (explicit)» | Loads DiT/LM weights matched to your GPU's VRAM tier |
 
-سپس به **Create** برگردید و دکمهٔ **Generate Song** بزنید 🎵
+Then head to **Create** and hit **Generate Song** 🎵
 
-> **پیش‌نیازهای سیستم:** Python 3.11–3.12، درایور NVIDIA CUDA (یا ROCm / Apple MPS / CPU)، WebView2 (ویندوز ۱۱ پیش‌نصب است).  
-> **توصیه VRAM:** ≤6GB → DiT turbo بدون LM · 8–16GB → turbo + LM 0.6B/1.7B · ≥20GB → XL 4B + LM 1.7B/4B.
+> **Requirements:** Python 3.11–3.12, NVIDIA CUDA driver (or ROCm / Apple MPS / CPU),
+> WebView2 (pre-installed on Windows 11).  
+> **Recommended VRAM:** ≤6 GB → DiT Turbo without LM · 8–16 GB → Turbo + LM 0.6B/1.7B ·
+> ≥20 GB → XL 4B + LM 1.7B/4B.
 
 ---
 
-## ساخت از روی سورس
+## Build from source
 
-### توسعهٔ محلی (Linux / macOS / Windows)
+### Local development (Linux / macOS / Windows)
 ```bash
 git clone https://github.com/peditx/peditx-music-studio.git
 cd peditx-music-studio
@@ -140,8 +158,9 @@ npm install
 npm run tauri:dev
 ```
 
-### بیلد رسمی ویندوز (دو-ریپو CI)
-سورس در `peditx/peditx-music-studio` و کامپایل منحصراً روی GitHub Actions در `peditxos-passwall/peditx-music-studio-builder` انجام می‌شود (هیچ کامپایل محلی برای توزیع):
+### Official Windows build (two-repo CI)
+Source lives in `peditx/peditx-music-studio`; compilation runs exclusively on GitHub Actions in
+`peditxos-passwall/peditx-music-studio-builder` (no local release builds):
 
 ```bash
 gh auth switch --user peditxos-passwall
@@ -150,7 +169,7 @@ gh workflow run build-and-release \
   -f tag=v0.1.1
 ```
 
-### بررسی‌های استاتیک / تست
+### Static checks & tests
 ```bash
 npm run lint        # tsc --noEmit
 npm run build       # Vite production bundle
@@ -160,33 +179,45 @@ cargo test --lib    # Rust unit tests
 
 ---
 
-## ساختار پروژه
+## Project structure
 
-| مسیر | نقش |
+| Path | Role |
 |---|---|
-| `src/` | رابط React + TypeScript (Create، Stems Studio، Lyrics Lab، Models، Library، Training، Setup & Control) |
-| `src/lib/aceApi.ts`، `trainingApi.ts`، `tauriBridge.ts` | کلاینت REST و پل IPC به Rust |
-| `src-tauri/src/lib.rs` | بک‌اند Rust: پراکسی HTTP، تشخیص محیط/GPU، مدیریت سرویس و دانلود، Save/Open بومی |
-| `src-tauri/resources/ace-step/` | سورس سبک موتور ACE-Step 1.5 (همراه نصب‌کننده) |
-| `src-tauri/icons/` | آیکون PX (SVG / PNG / ICO) |
-| `PROJECT_MEMORY.md` | سند حافظهٔ کامل پروژه برای ادامه کار در sessionهای جدید |
+| `src/` | React + TypeScript UI (Create, Stems Studio, Lyrics Lab, Models, Library, Training, Setup & Control) |
+| `src/lib/aceApi.ts`, `trainingApi.ts`, `tauriBridge.ts` | REST clients and Rust IPC bridge |
+| `src-tauri/src/lib.rs` | Rust backend: HTTP proxy, environment/GPU probe, service & download lifecycle, native Save/Open |
+| `src-tauri/resources/ace-step/` | Bundled slim ACE-Step 1.5 Python engine (ships with the installer) |
+| `src-tauri/icons/` | PX monogram icon (SVG / PNG / ICO) |
+| `PROJECT_MEMORY.md` | Self-contained project memory for future sessions / model swaps |
+| `README-Fa.md` | Persian documentation |
 
-### Endpointهای مورد استفاده
-`/health`, `/v1/models`, `/v1/model_inventory`, `/v1/init`, `/v1/reinitialize`, `/v1/stats`, `/v1/audio`, `/release_task`, `/query_result`, `/format_input`, `/create_random_sample`, `/v1/create_sample`, `/v1/lora/*`, `/v1/dataset/*`, `/v1/training/*`
-
----
-
-## تشکر و منابع 🙏
-
-این اپ مدیون **[ACE-Step 1.5](https://github.com/ACE-Music/ACE-Step-1.5)** است — پروژهٔ متن‌باز فوق‌العادهٔ **ACE Studio و StepFun** برای تولید موسیقی با معماری هیبریدی 5Hz LM + DiT، با لایسنس MIT. سپاسگزاریم از تیم ACE-Music که امکان اجرای محلی موسیقی با کیفیت استودیویی را فراهم کردند.
-
-- [گیت‌هاب ACE-Step 1.5](https://github.com/ACE-Music/ACE-Step-1.5) · [مستندات API](https://github.com/ACE-Music/ACE-Step-1.5/blob/main/docs/en/API.md) · [راهنمای Gradio](https://github.com/ACE-Music/ACE-Step-1.5/blob/main/docs/en/GRADIO_GUIDE.md)
-- [مقالهٔ فنی (arXiv)](https://arxiv.org/abs/2602.00744) · [Hugging Face](https://huggingface.co/ACE-Step/Ace-Step1.5)
-
-> نکته: **Score و LRC** در ACE-Step 1.5 فقط از طریق پایتون/Gradio در دسترس‌اند و REST endpoint ندارند؛ این اپ آن‌ها را به‌صورت جعلی نمایش نمی‌دهد.
+### Used API endpoints
+`/health`, `/v1/models`, `/v1/model_inventory`, `/v1/init`, `/v1/reinitialize`, `/v1/stats`,
+`/v1/audio`, `/release_task`, `/query_result`, `/format_input`, `/create_random_sample`,
+`/v1/create_sample`, `/v1/lora/*`, `/v1/dataset/*`, `/v1/training/*`
 
 ---
 
-## لایسنس
+## Credits 🙏
 
-MIT — همانند لایسنس [ACE-Step 1.5](https://github.com/ACE-Music/ACE-Step-1.5/blob/main/LICENSE). استفاده از آن به‌همراه رعایت اصول اخلاقی و قانونی ذکرشده در مستندات ACE-Step (اصالت اثر، افشای استفاده از AI و احترام به حقوق آثار دارای کپی‌رایت) توصیه می‌شود.
+This app stands on the shoulders of **[ACE-Step 1.5](https://github.com/ACE-Music/ACE-Step-1.5)** —
+the outstanding open-source music foundation model by **ACE Studio and StepFun**, combining a 5Hz LM
+planner with a Diffusion Transformer under the MIT license. Thank you to the ACE-Music team for
+making commercial-grade, local music generation possible for everyone.
+
+- [ACE-Step 1.5 on GitHub](https://github.com/ACE-Music/ACE-Step-1.5) ·
+  [API docs](https://github.com/ACE-Music/ACE-Step-1.5/blob/main/docs/en/API.md) ·
+  [Gradio guide](https://github.com/ACE-Music/ACE-Step-1.5/blob/main/docs/en/GRADIO_GUIDE.md)
+- [Technical report (arXiv)](https://arxiv.org/abs/2602.00744) ·
+  [Hugging Face](https://huggingface.co/ACE-Step/Ace-Step1.5)
+
+> Note: **Score & LRC** are exposed only through ACE-Step's Python/Gradio handlers, with no REST
+> endpoints; this app does not fake them.
+
+---
+
+## License
+
+MIT — same as the [ACE-Step 1.5 engine](https://github.com/ACE-Music/ACE-Step-1.5/blob/main/LICENSE).
+Please follow the ethical and legal guidance in ACE-Step's docs (originality, disclosure of AI
+involvement, and respect for copyrighted material).
