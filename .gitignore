@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+.DS_Store
+*.log
+src-tauri/target/
+src-tauri/gen/
+.env*
+!.env.example
+ACE-Step-1.5/
+studio-config.json
