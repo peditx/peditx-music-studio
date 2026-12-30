@@ -231,6 +231,7 @@ New `SetupView` in the same left nav (where Pro Plan card was). Step-by-step, al
 | Date | Note |
 |---|---|
 | 2026-12-31 | File created: full context, ACE-Step API facts, UI inventory, owner decisions, approved roadmap v2, hard boundaries. |
+| 2026-12-31 | Windows release `v0.1.0` verified: `PeDitX.Music.Studio_0.1.0_x64-setup.exe` (6.13 MB) on `peditx/peditx-music-studio`, builder run `52854850255` fully green. |
 | 2026-12-31 | Windows packaging: added `ace_root`/`pick_ace_root` (user-selectable ACE-Step install dir, persisted in `studio-config.json`) and `icon.ico` in bundle; created `peditx/peditx-music-studio` (source) + `peditxos-passwall/peditx-music-studio-builder` (builder, `PEDITX_TOKEN` set) per two-repo compile skill; dispatched `build-and-release -f tag=v0.1.0`. |
 | 2026-12-31 | Final cleanup: removed last `__dirname` in `vite.config.ts` alias (now `import.meta.dirname` everywhere → zero Vite warnings); stopped test mock FastAPI so port 8001 is free for the real `acestep-api`; relaunched clean `npm run tauri:dev` with all fixes (GTK dark dropdowns, original P icon, TrainingView). |
 | 2026-12-31 | «All remaining» → Training & Dataset Builder fully implemented (`TrainingView.tsx`, `trainingApi.ts`) against real `/v1/dataset/*` + `/v1/training/*` endpoints; removed fake `uv run acestep-train` / `/api/lora/dataset/scan` panel from `ModelsView`; Score/LRC documented as Gradio-only (no REST endpoint, not faked). Mock API extended → 28/28 passed; live TrainingView connection + scan verified; lint/build/cargo test/release all green. |
@@ -308,6 +309,7 @@ New `SetupView` in the same left nav (where Pro Plan card was). Step-by-step, al
 - Source repo: **`peditx/peditx-music-studio`** (public; 50 files, excludes `ACE-Step-1.5/`, `node_modules/`, `dist/`, `src-tauri/target/`, `studio-config.json`, no PATs; ships `.github/workflows/build.yml` + `PROJECT_MEMORY.md`).
 - Builder repo: **`peditxos-passwall/peditx-music-studio-builder`** (public; `.github/workflows/build.yml` only, secret `PEDITX_TOKEN` set, checks out source, `npm ci && npm run build`, `cargo install tauri-cli --version "^2" --locked`, `cargo tauri build`, releases NSIS `.exe` on `peditx/peditx-music-studio`).
 - Version `0.1.0` in both `Cargo.toml` and `tauri.conf.json`; dispatched `build-and-release -f tag=v0.1.0` (no git tag pushed by us; release created by workflow).
+- **Result ✅** (run `52854850255`, 16m2s, all steps green): release `v0.1.0` on `peditx/peditx-music-studio` with asset **`PeDitX.Music.Studio_0.1.0_x64-setup.exe`** (6,132,664 bytes, sha256 `38fb90f652d164560b80038aa9825f54aa154ac3dca1cc17a9e7ac74fc8e4a2b`). Only harmless annotation: Node 20 deprecated on actions runners.
 - Commits have **no `Co-Authored-By`** (owner rule).
 
 ### Remaining (requires user action / hardware)
