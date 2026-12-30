@@ -9,7 +9,10 @@
 </p>
 
 <p align="center">
-  <a href="README-Fa.md">فارسی</a> ·
+  <strong>English</strong> · <a href="README-Fa.md">فارسی</a>
+</p>
+
+<p align="center">
   <a href="#install">Install</a> ·
   <a href="#features">Features</a> ·
   <a href="#first-run-setup">First-run setup</a> ·
@@ -221,3 +224,7 @@ making commercial-grade, local music generation possible for everyone.
 MIT — same as the [ACE-Step 1.5 engine](https://github.com/ACE-Music/ACE-Step-1.5/blob/main/LICENSE).
 Please follow the ethical and legal guidance in ACE-Step's docs (originality, disclosure of AI
 involvement, and respect for copyrighted material).
+
+---
+
+**English** · [فارسی](README-Fa.md)
