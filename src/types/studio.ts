@@ -10,7 +10,7 @@ export type AceTaskType =
 
 export type AceTrackClass =
   | 'vocals'
-  | 'backing vocals'
+  | 'backing_vocals'
   | 'drums'
   | 'bass'
   | 'guitar'
@@ -36,6 +36,25 @@ export interface StemClip {
   startBar: number;
   endBar: number;
   waveform: number[];
+  /**
+   * Non-destructive edit segment. Absent fields mean the legacy whole-file
+   * clip (source 0..track duration at timeline 0, unity gain, no pitch).
+   * The original audio file is never modified; playback/export render
+   * these segments.
+   */
+  sourceStartSec?: number;
+  sourceEndSec?: number;
+  timelineStartSec?: number;
+  /** Clip gain multiplier (1 = unity), on top of stem volume. */
+  gain?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
+  pitchSemitones?: number;
+  pitchCents?: number;
+  /** Duration multiplier: >1 longer/slower, <1 shorter/faster. */
+  timeStretch?: number;
+  reverse?: boolean;
+  muted?: boolean;
 }
 
 export interface StemTrack {
@@ -50,7 +69,99 @@ export interface StemTrack {
   solo: boolean;
   clips: StemClip[];
   automationPoints?: { bar: number; value: number }[];
+  /** Real stem audio (backend URL or blob:). Absent = lane only, no audio. */
   customAudioUrl?: string;
+  /** How this stem was made (Stem Chat / stem task), for takes and honesty. */
+  originTask?: AceTaskType;
+  originPrompt?: string;
+  takeNumber?: number;
+  /** Auto-mix lane processing (app-side DSP, applied in playback/export). */
+  mix?: StemMixSettings;
+  /** Reorderable per-lane insert FX chain. */
+  fxChain?: FxInsert[];
+  /** Send amounts to the shared reverb/delay buses, 0..1. */
+  sends?: StemSends;
+}
+
+export type FxType =
+  | 'eq4'
+  | 'compressor'
+  | 'gate'
+  | 'deesser'
+  | 'saturation'
+  | 'chorus'
+  | 'flanger'
+  | 'phaser'
+  | 'tremolo'
+  | 'widener'
+  | 'telephone';
+
+export interface FxInsert {
+  id: string;
+  type: FxType;
+  bypass: boolean;
+  params: Record<string, number>;
+}
+
+export interface StemSends {
+  reverb: number;
+  delay: number;
+}
+
+export type ReverbType = 'room' | 'hall' | 'plate' | 'cathedral';
+export type DelayDivision = '1/4' | '1/8' | '1/8d' | '1/16';
+
+export interface FxBusSettings {
+  reverbType: ReverbType;
+  reverbSizeSec: number;
+  reverbDecay: number;
+  reverbPreDelayMs: number;
+  reverbDamping: number;
+  reverbReturn: number;
+  delayDivision: DelayDivision;
+  delayFeedback: number;
+  delayPingPong: boolean;
+  delayFilterHz: number;
+  delayReturn: number;
+}
+
+export interface FxPreset {
+  id: string;
+  name: string;
+  chain: FxInsert[];
+  sends: StemSends;
+  user?: boolean;
+}
+
+export interface StemMixSettings {
+  highPassHz: number;
+  /** Peaking cut around 300 Hz, dB (negative = cut). */
+  deMudDb: number;
+  /** High-shelf presence, dB. */
+  presenceDb: number;
+  compThresholdDb: number;
+  compRatio: number;
+  /** Vocal ducking depth for accompaniment lanes, dB (0 = off). */
+  duckDb: number;
+}
+
+export interface MasterSettings {
+  enabled: boolean;
+  targetLufs: number;
+  ceilingDbTp: number;
+  /** Low-shelf warmth, dB. */
+  warmthDb: number;
+  glueThresholdDb: number;
+  glueRatio: number;
+  bypass: boolean;
+  /** Loudness normalization gain computed from the last measurement, dB. */
+  normalizationGainDb?: number;
+  /** Measured before/after from the last auto master analysis. */
+  beforeLufs?: number;
+  beforePeakDb?: number;
+  afterLufs?: number;
+  afterPeakDb?: number;
+  report?: string[];
 }
 
 export interface SynthEffects {
@@ -98,6 +209,10 @@ export interface GenerationParams {
   seed: number;
   useRandomSeed: boolean;
   targetTrackClass: AceTrackClass;
+  /** All classes for complete (multi-instrument); falls back to targetTrackClass. */
+  targetTrackClasses?: AceTrackClass[];
+  /** Full-song context for lego/complete (engine global_caption). */
+  globalCaption?: string;
   audioCoverStrength: number;
   repaintStart: number;
   repaintEnd: number;
@@ -127,6 +242,8 @@ export interface StudioTrack {
   prompt: string;
   lyrics: string;
   waveform: number[];
+  /** True only when waveform peaks were decoded from the real audio. */
+  waveformReal?: boolean;
   stems: StemTrack[];
   liked: boolean;
   createdAt: string;
@@ -135,7 +252,7 @@ export interface StudioTrack {
   taskType: AceTaskType;
   inferenceSteps: number;
   seed: number;
-  source: 'preview' | 'api' | 'imported';
+  source: 'preview' | 'api' | 'imported' | 'demo';
   audioUrl?: string;
   notes?: string;
 }

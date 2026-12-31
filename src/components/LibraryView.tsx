@@ -186,6 +186,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           {track.variationLabel}
                         </span>
                       )}
+                      {track.source === 'demo' && (
+                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#F59E0B]/20 text-[#FCD34D]">
+                          DEMO
+                        </span>
+                      )}
                     </div>
                     <p className="text-[11px] text-[#7E7E87] mt-0.5 tabular-nums truncate">
                       {track.genre} · {track.bpm} BPM · {track.keyScale} · {formatTime(track.duration)}

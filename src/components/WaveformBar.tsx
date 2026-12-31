@@ -31,7 +31,8 @@ export const WaveformBar: React.FC<WaveformBarProps> = ({
   const safeCount = Math.max(16, variant === 'mini' ? Math.min(barCount, 72) : barCount);
 
   const sampled = useMemo(() => {
-    if (!peaks.length) return new Array(safeCount).fill(0.25);
+    // No real peaks decoded yet: flat line, never invented bars.
+    if (!peaks.length) return new Array(safeCount).fill(0);
     const result: number[] = [];
     for (let i = 0; i < safeCount; i++) {
       const idx = Math.min(peaks.length - 1, Math.floor((i / safeCount) * peaks.length));
@@ -93,7 +94,7 @@ export const WaveformBar: React.FC<WaveformBarProps> = ({
         {sampled.map((peak, i) => {
           const ratio = i / Math.max(1, sampled.length - 1);
           const isPlayed = ratio <= clampedProgress;
-          const barH = Math.max(variant === 'mini' ? 12 : 8, Math.min(92, peak * 92));
+          const barH = peak <= 0 ? 2 : Math.max(variant === 'mini' ? 12 : 8, Math.min(92, peak * 92));
           const x = i * slot + offset;
           const y = (vbH - barH) / 2;
           const fill =

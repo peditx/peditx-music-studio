@@ -90,7 +90,7 @@ def initialize_models_for_request(
 
     llm = app_state.llm_handler
     project_root = get_project_root()
-    checkpoint_dir = os.path.join(project_root, "checkpoints")
+    checkpoint_dir = os.getenv("ACESTEP_CHECKPOINTS_DIR") or os.path.join(project_root, "checkpoints")
     os.makedirs(checkpoint_dir, exist_ok=True)
 
     target_model = (model_name or get_model_name(current_config)).strip()
@@ -104,6 +104,17 @@ def initialize_models_for_request(
     use_flash_attention = env_bool("ACESTEP_USE_FLASH_ATTENTION", True)
     offload_dit_to_cpu = env_bool("ACESTEP_OFFLOAD_DIT_TO_CPU", False)
     compile_model = env_bool("ACESTEP_COMPILE_MODEL", False)
+    # PeDitX Music Studio patch: the API layer never passed quantization, so
+    # the tier INT8 default (essential <=16GB) silently never applied.
+    _quant_env = os.getenv("ACESTEP_QUANTIZATION", "").strip().lower()
+    if _quant_env in ("none", "off", "false", "0"):
+        quantization = None
+    elif _quant_env:
+        quantization = _quant_env
+    elif getattr(gpu_config, "quantization_default", False):
+        quantization = "int8_weight_only"
+    else:
+        quantization = None
     device = os.getenv("ACESTEP_DEVICE", "auto")
 
     ensure_model_downloaded(target_model, checkpoint_dir)
@@ -117,6 +128,7 @@ def initialize_models_for_request(
         compile_model=compile_model,
         offload_to_cpu=offload_to_cpu,
         offload_dit_to_cpu=offload_dit_to_cpu,
+        quantization=quantization,
     )
     if not ok:
         setattr(app_state, error_attr, status_msg)

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { TAG_CATEGORIES, countSyllablesInLine } from '../data/aceCatalog';
 import { buildReleaseTaskPayload } from '../lib/aceApi';
+import { isDesktopRuntime, saveBinaryFile } from '../lib/tauriBridge';
 import type { AceModelSpec, GenerationParams, InferMethod } from '../types/studio';
 
 interface LyricsLabViewProps {
@@ -133,14 +134,21 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
     [params, activeModel.id]
   );
 
-  const exportTxt = () => {
-    const blob = new Blob([`${songTitle}\n\n${params.lyrics}\n\nPrompt: ${apiPayload.prompt}`], {
-      type: 'text/plain;charset=utf-8',
-    });
+  const exportTxt = async () => {
+    const text = `${songTitle}\n\n${params.lyrics}\n\nPrompt: ${apiPayload.prompt}`;
+    const filename = `${songTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'lyrics'}.txt`;
+    if (isDesktopRuntime()) {
+      const saved = await saveBinaryFile(filename, new TextEncoder().encode(text).buffer).catch(
+        () => null
+      );
+      if (saved) onNotify(`Saved lyrics to ${saved}`);
+      return;
+    }
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${songTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'lyrics'}.txt`;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
     onNotify('Exported lyrics as .txt file.');

@@ -11,7 +11,8 @@
     "lint": "tsc --noEmit",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "tauri build",
+    "test": "tsx scripts/test-pure-logic.mts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",

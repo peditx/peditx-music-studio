@@ -1,8 +1,9 @@
 import type { ApiConnectionConfig, GenerationParams } from '../types/studio';
-import { aceRequest } from './tauriBridge';
+import { aceRequest, aceRequestMultipart } from './tauriBridge';
 
 export interface AceReleaseTaskPayload {
   prompt: string;
+  global_caption?: string;
   lyrics: string;
   thinking: boolean;
   bpm: number;
@@ -28,6 +29,7 @@ export interface AceReleaseTaskPayload {
   sample_mode?: boolean;
   sample_query?: string;
   track_name?: string;
+  track_classes?: string[];
   seed?: number;
   audio_cover_strength?: number;
   repainting_start?: number;
@@ -52,6 +54,20 @@ export interface AceRandomSample {
   duration?: number;
   vocal_language?: string;
   instrumental?: boolean;
+}
+
+// Server VALID_LANGUAGES are codes ('fa', 'en', ...), not display names.
+// Sending 'persian' silently fell back / misled the LM.
+const LANGUAGE_CODES: Record<string, string> = {
+  english: 'en', persian: 'fa', farsi: 'fa', japanese: 'ja', korean: 'ko',
+  spanish: 'es', french: 'fr', german: 'de', mandarin: 'zh', chinese: 'zh',
+  italian: 'it', portuguese: 'pt', arabic: 'ar', turkish: 'tr', russian: 'ru',
+};
+
+export function vocalLanguageCode(language: string): string {
+  const key = language.trim().toLowerCase();
+  if (key === 'instrumental' || key === '') return 'unknown';
+  return LANGUAGE_CODES[key] || (key.length <= 3 ? key : 'unknown');
 }
 
 function normalizeUrl(baseUrl: string): string {
@@ -87,7 +103,7 @@ export function buildReleaseTaskPayload(
     lyrics: params.instrumental ? '[Instrumental]' : params.lyrics,
     thinking: params.thinking,
     bpm: params.bpm,
-    key_scale: params.keyScale,
+    key_scale: params.keyScale.replace(/\b(Major|Minor)\b/, (m) => m.toLowerCase()),
     time_signature: params.timeSignature,
     audio_duration: params.duration,
     batch_size: params.batchSize,
@@ -104,7 +120,7 @@ export function buildReleaseTaskPayload(
     lm_cfg_scale: params.lmCfgScale,
     audio_format: params.audioFormat,
     instrumental: params.instrumental,
-    vocal_language: params.language === 'Instrumental' ? 'unknown' : params.language.toLowerCase(),
+    vocal_language: vocalLanguageCode(params.language),
     task_type: params.taskType,
     model: modelId,
   };
@@ -118,6 +134,15 @@ export function buildReleaseTaskPayload(
   }
   if (params.taskType === 'extract' || params.taskType === 'lego') {
     payload.track_name = params.targetTrackClass;
+  }
+  if (params.taskType === 'complete') {
+    // Server reads track_classes for complete; track_name is ignored there,
+    // so the user's chosen class never reached the engine before.
+    payload.track_classes =
+      params.targetTrackClasses?.length ? params.targetTrackClasses : [params.targetTrackClass];
+  }
+  if (params.globalCaption?.trim()) {
+    payload.global_caption = params.globalCaption.trim();
   }
   if (params.taskType === 'cover') {
     payload.audio_cover_strength = params.audioCoverStrength;
@@ -142,8 +167,19 @@ async function aceFetch(
   const headers = { ...buildHeaders(config.apiKey), ...extraHeaders };
   const isForm = body instanceof FormData;
 
-  // Multipart uploads keep native fetch (local loopback, CORS allowed for 127.0.0.1).
   if (isForm) {
+    // Desktop: route through Rust — the Tauri WebView origin
+    // (http://tauri.localhost) is not in the ACE-Step CORS allowlist.
+    const fields: Record<string, string> = {};
+    const files: { field: string; file: File }[] = [];
+    body.forEach((value, key) => {
+      if (value instanceof File) files.push({ field: key, file: value });
+      else fields[key] = String(value);
+    });
+    const viaRust = await aceRequestMultipart(path, fields, files, base).catch(() => null);
+    if (viaRust) return { ok: viaRust.ok, status: viaRust.status, json: viaRust.data };
+    // Browser-dev fallback only.
+
     const res = await fetch(`${base}${path}`, {
       method,
       headers: buildHeaders(config.apiKey, false),
@@ -207,6 +243,20 @@ export async function checkAceHealth(
   }
 }
 
+function serverErrorDetail(json: any): string {
+  const detail =
+    json?.error || json?.detail || json?.data?.error || json?.message || json?.data?.message;
+  if (typeof detail === 'string' && detail.trim()) return `: ${detail.trim()}`;
+  if (detail) {
+    try {
+      return `: ${JSON.stringify(detail)}`;
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 export async function submitAceReleaseTask(
   config: Pick<ApiConnectionConfig, 'baseUrl' | 'apiKey'>,
   payload: AceReleaseTaskPayload,
@@ -217,22 +267,34 @@ export async function submitAceReleaseTask(
 
   if (useMultipart) {
     const form = new FormData();
+    const paramObj: Record<string, unknown> = {};
     Object.entries(payload).forEach(([k, v]) => {
-      if (v !== undefined && v !== null) {
+      if (v === undefined || v === null) return;
+      if (Array.isArray(v)) {
+        // The engine's form parser wraps a raw string track_classes value
+        // into a one-element list ("drums,bass" stays one bogus class).
+        // Arrays must ride inside param_obj JSON to arrive as real lists.
+        paramObj[k] = v;
+      } else {
         form.append(k, String(v));
       }
     });
+    if (Object.keys(paramObj).length) form.append('param_obj', JSON.stringify(paramObj));
     if (files?.srcAudio) form.append('src_audio', files.srcAudio);
     if (files?.refAudio) form.append('ref_audio', files.refAudio);
     const res = await aceFetch(config, 'POST', '/release_task', form);
-    if (!res.ok) throw new Error(`POST /release_task failed (${res.status})`);
+    if (!res.ok) {
+      throw new Error(`POST /release_task failed (${res.status})${serverErrorDetail(res.json)}`);
+    }
     const taskId = res.json?.data?.task_id || res.json?.task_id;
     if (!taskId) throw new Error('ACE-Step server did not return a task_id.');
     return { taskId };
   }
 
   const res = await aceFetch(config, 'POST', '/release_task', payload);
-  if (!res.ok) throw new Error(`POST /release_task failed (${res.status})`);
+  if (!res.ok) {
+    throw new Error(`POST /release_task failed (${res.status})${serverErrorDetail(res.json)}`);
+  }
   const taskId = res.json?.data?.task_id || res.json?.task_id;
   if (!taskId) throw new Error('ACE-Step server did not return a task_id.');
   return { taskId };
@@ -244,7 +306,7 @@ export async function queryAceTaskResult(
 ): Promise<AceQueryItem[]> {
   const res = await aceFetch(config, 'POST', '/query_result', { task_id_list: taskIds });
   if (!res.ok) {
-    throw new Error(`POST /query_result failed (${res.status})`);
+    throw new Error(`POST /query_result failed (${res.status})${serverErrorDetail(res.json)}`);
   }
   const data = res.json?.data ?? res.json;
   if (Array.isArray(data)) return data as AceQueryItem[];
@@ -255,6 +317,12 @@ export function buildAceAudioUrl(baseUrl: string, audioPath: string): string {
   const base = normalizeUrl(baseUrl);
   if (audioPath.startsWith('http://') || audioPath.startsWith('https://')) {
     return audioPath;
+  }
+  // The server's result `file` field is ALREADY "/v1/audio?path=<encoded>".
+  // Wrapping it again produced /v1/audio?path=%2Fv1%2Faudio... -> 403,
+  // which is why generated-track playback never worked.
+  if (audioPath.startsWith('/v1/audio')) {
+    return `${base}${audioPath}`;
   }
   return `${base}/v1/audio?path=${encodeURIComponent(audioPath)}`;
 }

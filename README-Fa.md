@@ -24,7 +24,7 @@
 > تعداد آهنگ. تنها در مرحلهٔ دانلود مدل‌ها به اینترنت نیاز است و پس از آن کاملاً آفلاین هستید.
 
 ### 🖥️ از سخت‌افزار خودتان بهره می‌برد
-- تشخیص واقعی GPU (CUDA / ROCm / Apple MPS / Intel XPU / CPU) و تعیین خودکار **GPU Tier** (تا `tier6b` برای ۲۰GB+) مطابق `gpu_config.py` در ACE-Step
+- تشخیص واقعی GPU (CUDA با nvidia-smi / ROCm / Apple Silicon MPS / CPU)؛ Intel XPU در موتور پشتیبانی می‌شود ولی اپ هنوز آن را شناسایی نمی‌کند و تعیین خودکار **GPU Tier** (تا `tier6b` برای ۲۰GB+) مطابق `gpu_config.py` در ACE-Step
 - تنظیم هوشمند offload، کوانتیزاسیون INT8، Flash Attention و محدودیت‌های duration/batch متناسب با VRAM شما
 - اجرای واقعی DiT و 5Hz LM روی کارت گرافیک خودتان، با پنل Self-Check برای مشاهدهٔ وضعیت سخت‌افزار و پورت
 - **Stems Studio** برای میکس multitrack، افکت‌ها و اجرای وظایف `extract / lego / repaint / complete` روی آهنگ‌های محلی شما

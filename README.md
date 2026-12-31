@@ -31,9 +31,12 @@ professional "carbon & titanium" studio interface to the open-source
 > Internet is needed only once to download model checkpoints; after that you are completely offline.
 
 ### 🖥️ Powered by your machine
-- Real hardware detection (CUDA / ROCm / Apple MPS / Intel XPU / CPU) with automatic **GPU Tier**
-  classification (up to `tier6b` for 20 GB+), following ACE-Step's `gpu_config.py`
-- Adaptive offload, INT8 quantization, Flash Attention and duration/batch limits matched to your VRAM
+- Real hardware detection (CUDA via nvidia-smi / ROCm / Apple Silicon MPS / CPU) with automatic **GPU Tier**
+  classification following ACE-Step's `gpu_config.py`; duration, batch and LM choices are capped per tier
+  (e.g. 10 GB = tier4: 0.6B LM only, max 2 takes with LM). Intel XPU is supported by the engine
+  but not yet probed by the app
+- CPU offload and INT8 quantization defaults come from the engine's tier config; Flash Attention
+  depends on the installed torch/flash-attn build for your GPU
 - Real local execution of the DiT and 5Hz LM planners, with a built-in Self-Check panel
 - **Stems Studio** for multitrack mixing, effects, and `extract / lego / repaint / complete` tasks
 - **Lyrics Lab** for structured lyrics editing (`[Verse]`, `[Chorus]`, …) and final generation tuning

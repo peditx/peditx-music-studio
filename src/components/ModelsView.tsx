@@ -39,7 +39,7 @@ interface ModelsViewProps {
   onUpdateLoraScale: (id: string, scale: number) => void;
   onAddLora: (name: string, path: string, baseModel: string) => void;
   onUpdateApiConfig: (patch: Partial<ApiConnectionConfig>) => void;
-  onTestApiConnection: () => Promise<void>;
+  onTestApiConnection: () => Promise<boolean>;
   onRefreshModels: () => Promise<void>;
   onScanDataset: (dir: string) => Promise<{ count: number; samples: string[] }>;
   onOpenTraining: () => void;
@@ -62,6 +62,9 @@ function getFitStatus(model: AceModelSpec, vramGb: number): {
   color: string;
   bg: string;
 } {
+  if (!vramGb || vramGb <= 0) {
+    return { label: 'VRAM unknown', color: '#A1A1AA', bg: 'rgba(161,161,170,0.12)' };
+  }
   if (vramGb >= model.vramRecommendedGb) {
     return { label: 'Runs Well', color: '#30A46C', bg: 'rgba(48,164,108,0.12)' };
   }
@@ -122,7 +125,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
   const [loraAlpha, setLoraAlpha] = useState(32);
   const [trainEpochs, setTrainEpochs] = useState(40);
   const [trainLr, setTrainLr] = useState('1e-4');
-  const [lmBackend, setLmBackend] = useState<'vllm' | 'pt' | 'mlx'>('vllm');
+  const [lmBackend, setLmBackend] = useState<'vllm' | 'pt' | 'mlx'>('pt');
 
   const downloadedModels = useMemo(() => models.filter((m) => m.downloaded), [models]);
   const totalDownloadedGb = useMemo(
@@ -142,7 +145,6 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     ((activeDit?.vramMinGb || 0) * 0.72 + (activeLm?.vramMinGb || 0) * 0.65).toFixed(1)
   );
   const freeVramGb = Math.max(0, Number((vramGb - usedVramGb).toFixed(1)));
-  const totalStorageGb = 256;
 
   const filterList = (list: AceModelSpec[]) => {
     const q = search.trim().toLowerCase();
@@ -434,11 +436,13 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                   onChange={(e) => onSelectVram(Number(e.target.value))}
                   className="bg-[#09090A] border border-white/[0.12] rounded-xl px-3 py-2.5 text-[13px] font-mono text-white"
                 >
-                  {[6, 8, 12, 16, 24, 48].map((gb) => (
-                    <option key={gb} value={gb}>
-                      {gb} GB VRAM
-                    </option>
-                  ))}
+                  {Array.from(new Set([6, 8, 10, 12, 16, 24, 48, ...(vramGb > 0 ? [Math.round(vramGb)] : [])]))
+                    .sort((a, b) => a - b)
+                    .map((gb) => (
+                      <option key={gb} value={gb}>
+                        {gb} GB VRAM
+                      </option>
+                    ))}
                 </select>
                 <select
                   aria-label="Execution backend"
@@ -446,9 +450,9 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                   onChange={(e) => setLmBackend(e.target.value as 'vllm' | 'pt' | 'mlx')}
                   className="bg-[#09090A] border border-white/[0.12] rounded-xl px-3 py-2.5 text-[13px] font-mono text-white"
                 >
-                  <option value="vllm">vLLM</option>
+                  <option value="vllm" disabled>vLLM (not installed)</option>
                   <option value="pt">PyTorch</option>
-                  <option value="mlx">MLX</option>
+                  <option value="mlx" disabled>MLX (macOS only)</option>
                 </select>
               </div>
             </div>
@@ -458,7 +462,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-2 border-t border-white/[0.07]">
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs">
-                <span className="text-[#B8B8C0] font-medium">Estimated VRAM Usage</span>
+                <span className="text-[#B8B8C0] font-medium">Rough VRAM estimate (not measured)</span>
                 <span className="font-mono tabular-nums text-[#30A46C]">
                   {freeVramGb} GB free / {vramGb} GB
                 </span>
@@ -467,7 +471,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                 <div
                   className="h-full rounded-full transition-all duration-300"
                   style={{
-                    width: `${Math.min(100, (usedVramGb / vramGb) * 100)}%`,
+                    width: `${vramGb > 0 ? Math.min(100, (usedVramGb / vramGb) * 100) : 0}%`,
                     background:
                       usedVramGb > vramGb * 0.88
                         ? '#F87171'
@@ -481,14 +485,14 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
               <div className="flex items-center justify-between text-xs">
                 <span className="text-[#B8B8C0] font-medium">Checkpoint Disk Storage</span>
                 <span className="font-mono tabular-nums text-[#30A46C]">
-                  {(totalStorageGb - totalDownloadedGb).toFixed(1)} GB free / {totalStorageGb} GB
+                  {totalDownloadedGb.toFixed(1)} GB downloaded (disk free: see Setup)
                 </span>
               </div>
               <div className="h-2.5 rounded-full bg-white/[0.08] overflow-hidden">
                 <div
                   className="h-full rounded-full bg-[#F4F4F5] transition-all duration-300"
                   style={{
-                    width: `${Math.min(100, (totalDownloadedGb / totalStorageGb) * 100)}%`,
+                    width: `${Math.min(100, totalDownloadedGb * 2)}%`,
                   }}
                 />
               </div>
@@ -650,7 +654,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                               {model.category === 'core' ? (
                                 <span className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 rounded-xl text-xs font-semibold bg-[#30A46C]/12 text-[#67CE9A] border border-[#30A46C]/25">
                                   <Check className="w-3.5 h-3.5" />
-                                  Required · Loaded
+                                  {model.downloaded ? 'Required · Downloaded' : 'Required · Not downloaded'}
                                 </span>
                               ) : model.downloaded ? (
                                 <>
@@ -940,7 +944,7 @@ uv run acestep-api --host 0.0.0.0 --port 8001`}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               {(
                 [
-                  { id: 'vllm', title: 'vLLM (CUDA)', desc: 'Fastest 5Hz LM planner on NVIDIA 12GB+' },
+                  { id: 'vllm', title: 'vLLM (not installed)', desc: 'nano-vllm is not bundled; engine runs PyTorch LM backend' },
                   { id: 'pt', title: 'PyTorch (pt)', desc: 'Universal fallback with CPU offload' },
                   { id: 'mlx', title: 'MLX (Apple)', desc: 'Native macOS M-series unified memory' },
                 ] as const
@@ -948,7 +952,7 @@ uv run acestep-api --host 0.0.0.0 --port 8001`}
                 <button
                   key={b.id}
                   type="button"
-                  onClick={() => setLmBackend(b.id)}
+                  onClick={() => b.id === 'pt' && setLmBackend(b.id)}
                   className={`p-5 rounded-lg border text-left transition-colors ${
                     lmBackend === b.id
                       ? 'bg-white/[0.12] border-white/35 text-white'
@@ -962,7 +966,7 @@ uv run acestep-api --host 0.0.0.0 --port 8001`}
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
-              {[6, 8, 12, 16, 24, 48].map((gb) => (
+              {[6, 8, 10, 12, 16, 24].map((gb) => (
                 <button
                   key={gb}
                   type="button"
@@ -975,13 +979,13 @@ uv run acestep-api --host 0.0.0.0 --port 8001`}
                 >
                   <div className="text-xl font-mono font-bold tabular-nums">{gb} GB</div>
                   <div className="text-xs text-[#94949D] mt-1.5">
-                    {gb <= 8
-                      ? 'Use 0.6B LM + Turbo'
+                    {gb <= 6
+                      ? 'Turbo, no LM (tier2)'
                       : gb <= 12
-                      ? '2B Base + 1.7B LM'
-                      : gb <= 20
-                      ? 'XL Offload + 1.7B LM'
-                      : 'Full XL + 4B LM'}
+                      ? 'Turbo/Base + 0.6B LM (tier3-4)'
+                      : gb <= 16
+                      ? 'Base + 1.7B LM (tier5-6a)'
+                      : 'XL + 1.7B LM (tier6b)'}
                   </div>
                 </button>
               ))}

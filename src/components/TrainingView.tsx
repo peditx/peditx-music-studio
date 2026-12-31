@@ -21,7 +21,7 @@ import {
   Trash2,
   Wrench,
 } from 'lucide-react';
-import { aceRequest, pickDirectory } from '../lib/tauriBridge';
+import { aceRequest, pickFolder, probeEnvironment } from '../lib/tauriBridge';
 import {
   datasetApi,
   trainingApi,
@@ -32,7 +32,7 @@ import type { ApiConnectionConfig } from '../types/studio';
 
 interface TrainingViewProps {
   apiConfig: ApiConnectionConfig;
-  onTestApiConnection: () => Promise<void>;
+  onTestApiConnection: () => Promise<boolean>;
   onNotify: (msg: string) => void;
 }
 
@@ -129,6 +129,33 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
   const [jobActivity, setJobActivity] = useState<Record<string, any> | null>(null);
   const pollRef = useRef<number | null>(null);
 
+  // Training outputs default inside the ACE/install folder (chosen drive),
+  // never a bare relative path whose meaning depends on the service cwd.
+  useEffect(() => {
+    let alive = true;
+    void probeEnvironment().then((probe) => {
+      if (!alive || !probe?.ace_project_dir) return;
+      const sep = probe.ace_project_dir.includes('\\') ? '\\' : '/';
+      const base = `${probe.ace_project_dir}${sep}training`;
+      setLora((prev) =>
+        prev.lora_output_dir === './lora_output'
+          ? { ...prev, lora_output_dir: `${base}${sep}lora_output` }
+          : prev
+      );
+      setLokr((prev) =>
+        prev.output_dir === './lokr_output'
+          ? { ...prev, output_dir: `${base}${sep}lokr_output` }
+          : prev
+      );
+      setPreprocessDir((prev) => prev || `${base}${sep}tensors`);
+      setSavePath((prev) => prev || `${base}${sep}dataset.json`);
+      setExportPath((prev) => prev || `${base}${sep}export`);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   const live = apiConfig.status === 'connected';
 
   const guard = useCallback(async (): Promise<boolean> => {
@@ -198,7 +225,7 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
   };
 
   const pick = async (setter: (v: string) => void) => {
-    const dir = await pickDirectory();
+    const dir = await pickFolder();
     if (dir) setter(dir);
   };
 

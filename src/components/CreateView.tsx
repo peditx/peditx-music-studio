@@ -32,6 +32,7 @@ import type {
   StudioTrack,
 } from '../types/studio';
 import { WaveformBar } from './WaveformBar';
+import { gpuCapsForVram, maxBatch, maxDuration } from '../lib/gpuCaps';
 
 interface CreateViewProps {
   songTitle: string;
@@ -47,6 +48,7 @@ interface CreateViewProps {
   activeLmModel: AceModelSpec;
   models: AceModelSpec[];
   apiConnected: boolean;
+  vramGb: number;
   onLoadModel: (model: AceModelSpec) => void;
   onOpenModels: (section?: 'all' | 'api' | 'hardware') => void;
   onPlayTrack: (track: StudioTrack) => void;
@@ -96,6 +98,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
   activeLmModel,
   models,
   apiConnected,
+  vramGb,
   onLoadModel,
   onOpenModels,
   onPlayTrack,
@@ -167,7 +170,12 @@ export const CreateView: React.FC<CreateViewProps> = ({
       activeJob.status === 'generating');
 
   const needsSource = params.taskType !== 'text2music';
-  const needsTrackClass = params.taskType === 'extract' || params.taskType === 'lego';
+  const needsTrackClass =
+    params.taskType === 'extract' || params.taskType === 'lego' || params.taskType === 'complete';
+  const caps = gpuCapsForVram(vramGb);
+  const withLm = params.thinking || params.creationMode === 'simple';
+  const durationCap = caps ? maxDuration(caps, withLm) : 600;
+  const batchCap = caps ? maxBatch(caps, withLm) : 8;
 
   return (
     <div className="flex flex-col gap-5 px-5 lg:px-7 py-5 pb-10 max-w-[1600px] mx-auto w-full">
@@ -688,7 +696,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
               if (f) onImportAudioFile(f);
             }}
             className={`mt-auto rounded-xl border border-dashed p-4 text-center transition-colors ${
-              needsSource && !params.sourceAudioName
+              needsSource && !params.sourceAudioFile
                 ? 'border-[#F59E0B]/60 bg-[#F59E0B]/[0.05]'
                 : 'border-white/18 bg-[#F4F4F5]/[0.04]'
             }`}
@@ -700,7 +708,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
               onChange={handleFileChange}
               className="hidden"
             />
-            {params.sourceAudioName ? (
+            {params.sourceAudioFile ? (
               <div className="flex items-center justify-between gap-3">
                 <div className="text-left min-w-0">
                   <p className="text-xs font-medium text-white truncate">{params.sourceAudioName}</p>
@@ -711,7 +719,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
                 <button
                   type="button"
                   onClick={() =>
-                    onParamsChange({ sourceAudioName: undefined, sourceAudioUrl: undefined })
+                    onParamsChange({ sourceAudioName: undefined, sourceAudioUrl: undefined, sourceAudioFile: undefined })
                   }
                   className="p-1.5 rounded-lg bg-white/[0.06] hover:bg-white/15 text-[#A1A1AA]"
                   aria-label="Remove source audio"
@@ -896,8 +904,9 @@ export const CreateView: React.FC<CreateViewProps> = ({
                 className="w-full bg-[#09090A] border border-white/[0.08] rounded-lg px-2.5 py-2 text-xs text-white font-mono"
               >
                 {DURATIONS.map((d) => (
-                  <option key={d.seconds} value={d.seconds}>
+                  <option key={d.seconds} value={d.seconds} disabled={d.seconds > durationCap}>
                     {d.label}
+                    {d.seconds > durationCap ? ' (over GPU cap)' : ''}
                   </option>
                 ))}
               </select>
@@ -963,11 +972,15 @@ export const CreateView: React.FC<CreateViewProps> = ({
                 <button
                   key={n}
                   type="button"
+                  disabled={n > batchCap}
+                  title={n > batchCap ? `GPU cap: max ${batchCap} takes on this card` : undefined}
                   onClick={() => onParamsChange({ batchSize: n })}
                   className={`py-1.5 rounded-lg text-xs font-mono font-medium border transition-colors ${
-                    params.batchSize === n
-                      ? 'bg-white/[0.14] text-white border-white/35'
-                      : 'bg-[#09090A] text-[#7E7E87] border-white/[0.06] hover:text-white'
+                    n > batchCap
+                      ? 'bg-[#09090A] text-[#4B4B52] border-white/[0.04] cursor-not-allowed'
+                      : params.batchSize === n
+                        ? 'bg-white/[0.14] text-white border-white/35'
+                        : 'bg-[#09090A] text-[#7E7E87] border-white/[0.06] hover:text-white'
                   }`}
                 >
                   {n}
@@ -975,6 +988,17 @@ export const CreateView: React.FC<CreateViewProps> = ({
               ))}
             </div>
           </div>
+
+          {caps && (
+            <p className="text-[11px] text-[#7E7E87]">
+              GPU {caps.tier} · {vramGb.toFixed(0)} GB VRAM · max {durationCap}s · max {batchCap}{' '}
+              take{batchCap > 1 ? 's' : ''}
+              {withLm ? ' with LM' : ' without LM'}
+              {caps.availableLmModels.length
+                ? ` · LM allowed: ${caps.availableLmModels.map((m) => m.replace('acestep-5Hz-lm-', '')).join(', ')}`
+                : ' · no LM on this tier'}
+            </p>
+          )}
 
           {/* Optional Advanced ACE-Step Parameters */}
           {showAdvanced && (
@@ -1041,7 +1065,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
             <p className="text-center text-[11px] text-[#7E7E87]">
               {apiConnected
                 ? `Live API · ${params.inferenceSteps} steps · ${params.batchSize} take${params.batchSize > 1 ? 's' : ''}`
-                : `Browser Preview Synth · ${params.inferenceSteps} steps · Connect GPU API in Models`}
+                : `Engine not connected · start it in Setup & Control`}
             </p>
           </div>
         </section>
@@ -1079,7 +1103,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
               </div>
               <p className="text-xs text-[#7E7E87] truncate">
                 {activeTrack.genre} · {activeTrack.mood} · {activeTrack.bpm} BPM · {activeTrack.keyScale} ·{' '}
-                {activeTrack.source === 'api' ? 'ACE-Step Audio' : 'Preview Synth'}
+                {activeTrack.source === 'api' ? 'ACE-Step Audio' : activeTrack.source === 'demo' ? 'DEMO — synth preview, not a real recording' : 'Imported Audio'}
               </p>
             </div>
           </div>

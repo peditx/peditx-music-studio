@@ -58,7 +58,7 @@ def _collect_model_inventory(
     """
 
     project_root = get_project_root()
-    checkpoint_dir = os.path.join(project_root, "checkpoints")
+    checkpoint_dir = os.getenv("ACESTEP_CHECKPOINTS_DIR") or os.path.join(project_root, "checkpoints")
 
     loaded_dit_models: Dict[str, bool] = {}
     primary_model = get_model_name(getattr(app.state, "_config_path", ""))

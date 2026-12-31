@@ -41,11 +41,12 @@ import {
   type ServiceStatus,
 } from '../lib/tauriBridge';
 import type { ApiConnectionConfig } from '../types/studio';
+import { gpuCapsForVram } from '../lib/gpuCaps';
 
 interface SetupViewProps {
   apiConfig: ApiConnectionConfig;
   onUpdateApiConfig: (patch: Partial<ApiConnectionConfig>) => void;
-  onTestApiConnection: () => Promise<void>;
+  onTestApiConnection: () => Promise<boolean>;
   onRefreshModels: () => Promise<void>;
   onNotify: (msg: string) => void;
 }
@@ -99,7 +100,8 @@ export const SetupView: React.FC<SetupViewProps> = ({
   const [initSlot, setInitSlot] = useState(1);
   const [initLlm, setInitLlm] = useState(true);
   const [initModel, setInitModel] = useState('');
-  const [initLmModel, setInitLmModel] = useState('acestep-5Hz-lm-1.7B');
+  const [initLmModel, setInitLmModel] = useState('acestep-5Hz-lm-0.6B');
+  const caps = gpuCapsForVram(probe?.hardware.vram_gb ?? 0);
   const [healthInfo, setHealthInfo] = useState<Record<string, unknown> | null>(null);
   const [statsInfo, setStatsInfo] = useState<Record<string, unknown> | null>(null);
   const [diagResult, setDiagResult] = useState<Record<string, string> | null>(null);
@@ -111,6 +113,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
     setProbe(p);
     setService(s);
     setLogs(l);
+    if (p?.checkpoints_dir) setCheckpointsDir((prev) => prev ?? p.checkpoints_dir);
   }, []);
 
   const [desktopRuntime, setDesktopRuntime] = useState<boolean | null>(null);
@@ -165,15 +168,26 @@ export const SetupView: React.FC<SetupViewProps> = ({
         onNotify(res.message);
         await refreshAll();
         if (action.kind === 'start_service' || action.kind === 'restart_service') {
-          await onTestApiConnection();
-          await onRefreshModels();
+          // The backend needs time to boot; a single immediate /health
+          // check used to fail and leave the whole app "disconnected"
+          // even though the service came up seconds later. Retry.
+          let connected = false;
+          for (let attempt = 0; attempt < 20 && !connected; attempt++) {
+            connected = await onTestApiConnection();
+            if (!connected) await new Promise((r) => window.setTimeout(r, 3000));
+          }
+          if (connected) await onRefreshModels();
+          await refreshAll();
+        }
+        if (action.kind === 'stop_service') {
+          onUpdateApiConfig({ status: 'disconnected', enabled: false, lastMessage: 'Service stopped.' });
         }
       } finally {
         setBusy(null);
         setConfirmAction(null);
       }
     },
-    [onNotify, refreshAll, onTestApiConnection, onRefreshModels]
+    [onNotify, onUpdateApiConfig, refreshAll, onTestApiConnection, onRefreshModels]
   );
 
   const askConfirm = (title: string, detail: string, action: AceCommandAction, warning?: string) => {
@@ -208,7 +222,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
       setProbe(p);
       setService(s);
       out['Hardware / Tier'] = p
-        ? `${p.hardware.device} · ${p.hardware.vram_gb ?? '?'} GB VRAM · ${p.hardware.tier}`
+        ? `${p.hardware.device} · ${p.hardware.vram_gb?.toFixed(1) ?? '?'} GB VRAM · ${p.hardware.tier}`
         : 'Desktop runtime required for hardware detection';
       const health = await aceRequest('GET', '/health', undefined, apiConfig.baseUrl).catch(() => ({
         ok: false,
@@ -296,7 +310,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
             {probe?.hardware.device ?? 'detecting…'}
           </div>
           <div className="text-[10px] font-mono text-[#71717A] mt-1">
-            {probe ? `${probe.hardware.vram_gb ?? '?'} GB · ${probe.hardware.tier}` : '—'}
+            {probe ? `${probe.hardware.vram_gb?.toFixed(1) ?? '?'} GB · ${probe.hardware.tier}` : '—'}
           </div>
         </div>
         <div className="p-3.5 rounded-lg bg-[#141416] border border-white/[0.08]">
@@ -372,6 +386,16 @@ export const SetupView: React.FC<SetupViewProps> = ({
               <div className="p-3 rounded-md bg-[#0F0F11] border border-white/[0.07] text-[11px] font-mono text-[#A1A1AA]">
                 ACE-Step project: {probe?.ace_project_dir ?? 'ACE-Step-1.5/'}
                 <br />
+                Install / data folder: {probe?.data_dir ?? '—'} (caches, temp, config, logs, UI state stay here)
+                <br />
+                Checkpoints: {probe?.checkpoints_dir ?? '—'}
+                {probe?.ace_project_dir?.match(/^[Cc]:/) && (
+                  <span className="block text-[#FCD34D]">
+                    Warning: app/engine folder is on C:. Heavy data (venv, models, caches) will
+                    fill the system drive — reinstall choosing another drive (e.g. E:) to move it.
+                  </span>
+                )}
+                <br />
                 Default local API: {probe?.api_default_url ?? 'http://127.0.0.1:8001'}
               </div>
             </div>
@@ -415,7 +439,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
               <div className="p-4 rounded-md bg-[#0F0F11] border border-white/[0.08] space-y-2">
                 <div className="text-[10px] font-mono uppercase tracking-wider text-[#71717A]">Exact command to be executed</div>
                 <pre className="text-[12px] font-mono text-[#ECECEF] whitespace-pre-wrap">
-                  {`cd "${probe?.ace_project_dir ?? 'ACE-Step-1.5'}"\npython3 -m venv .venv\n.venv/bin/python -m pip install -r requirements.txt`}
+                  {probe?.hardware.platform === 'windows'
+                    ? `cd "${probe?.ace_project_dir ?? 'ace-step'}"\npy -3.12 -m venv .venv   (or py -3.11 / python, verified 3.11–3.12)\n.venv\\Scripts\\python.exe -m pip install -r requirements.txt`
+                    : `cd "${probe?.ace_project_dir ?? 'ACE-Step-1.5'}"\npython3 -m venv .venv\n.venv/bin/python -m pip install -r requirements.txt`}
                 </pre>
                 {!probe?.uv.found && (
                   <p className="text-[11px] text-[#E5A03B]">
@@ -590,7 +616,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   onClick={() =>
                     askConfirm(
                       'Start local ACE-Step service?',
-                      'Runs ACE-Step-1.5/.venv/bin/python -m acestep.api_server on http://127.0.0.1:8001',
+                      `Runs ${probe?.ace_project_dir ?? 'ace-step'}/.venv ${probe?.hardware.platform === 'windows' ? 'Scripts\\python.exe' : 'bin/python'} -m acestep.api_server on http://127.0.0.1:8001 and waits for /health`,
                       { kind: 'start_service' },
                       'Model loading may consume several GB of RAM/VRAM. You can stop the service at any time.'
                     )
@@ -684,9 +710,15 @@ export const SetupView: React.FC<SetupViewProps> = ({
                     className="w-full bg-[#0F0F11] border border-white/[0.1] rounded-md px-3 py-2 text-xs text-[#ECECEF]"
                   >
                     <option value="">Keep current</option>
-                    {ACE_MODELS.filter((m) => m.category === 'dit' || m.category === 'dit-xl').map((m) => (
-                      <option key={m.id} value={m.id}>{m.id} ({m.sizeGb} GB)</option>
-                    ))}
+                    {ACE_MODELS.filter((m) => m.category === 'dit' || m.category === 'dit-xl').map((m) => {
+                      const tooBig =
+                        probe?.hardware.vram_gb != null && probe.hardware.vram_gb < m.vramMinGb;
+                      return (
+                        <option key={m.id} value={m.id} disabled={tooBig}>
+                          {m.id} ({m.sizeGb} GB{tooBig ? `, needs ${m.vramMinGb} GB VRAM` : ''})
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
                 <div>
@@ -696,9 +728,15 @@ export const SetupView: React.FC<SetupViewProps> = ({
                     onChange={(e) => setInitLmModel(e.target.value)}
                     className="w-full bg-[#0F0F11] border border-white/[0.1] rounded-md px-3 py-2 text-xs text-[#ECECEF]"
                   >
-                    {['acestep-5Hz-lm-0.6B', 'acestep-5Hz-lm-1.7B', 'acestep-5Hz-lm-4B'].map((id) => (
-                      <option key={id} value={id}>{id}</option>
-                    ))}
+                    {['acestep-5Hz-lm-0.6B', 'acestep-5Hz-lm-1.7B', 'acestep-5Hz-lm-4B'].map((id) => {
+                      const allowed = !caps || caps.availableLmModels.includes(id);
+                      return (
+                        <option key={id} value={id} disabled={!allowed}>
+                          {id}
+                          {allowed ? '' : ` (over ${caps?.tier} cap)`}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
                 <div className="flex items-end pb-2">

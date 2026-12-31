@@ -24,14 +24,18 @@ import {
   ACE_MODELS,
   COVER_IMAGES,
   DEFAULT_EFFECTS,
-  INITIAL_LORAS,
   INITIAL_TRACKS,
   SIMPLE_MODE_SAMPLES,
   TRACK_CLASSES,
-  createDefaultStems,
   formatTime,
-  generateWaveform,
 } from './data/aceCatalog';
+import { clampToCaps, gpuCapsForVram, maxDuration } from './lib/gpuCaps';
+import { decodePeaks } from './lib/waveform';
+import type {
+  StemChatGpuCommand,
+  StemChatMessage,
+  StemChatRunResult,
+} from './lib/stemChat';
 import {
   buildAceAudioUrl,
   buildReleaseTaskPayload,
@@ -47,13 +51,16 @@ import {
   submitAceReleaseTask,
 } from './lib/aceApi';
 import { audioEngine } from './lib/audioEngine';
-import { aceRequest, openProjectFile, saveProjectFile } from './lib/tauriBridge';
+import { aceRequest, isDesktopRuntime, loadUiState, openProjectFile, probeEnvironment, saveBinaryFile, saveProjectFile, saveUiState } from './lib/tauriBridge';
 import type {
   AceModelSpec,
   AceTrackClass,
   ActiveJob,
   ApiConnectionConfig,
+  FxBusSettings,
+  FxPreset,
   GenerationParams,
+  MasterSettings,
   LoraAdapter,
   StemTrack,
   StudioTrack,
@@ -66,6 +73,8 @@ import { LyricsLabView } from './components/LyricsLabView';
 import { ModelsView, type SettingsSection } from './components/ModelsView';
 import { PedItxLogo } from './components/PedItxLogo';
 import { StemsStudioView } from './components/StemsStudioView';
+import { defaultMasterSettings } from './lib/autoMix';
+import { defaultFxBusSettings } from './lib/fx';
 import { SetupView } from './components/SetupView';
 import { TrainingView } from './components/TrainingView';
 
@@ -80,9 +89,18 @@ interface SavedState {
   vramGb?: number;
   apiBaseUrl?: string;
   apiEnabled?: boolean;
+  /** Per-track Stem Chat history, persisted in the install-folder state file. */
+  stemChats?: Record<string, StemChatMessage[]>;
+  masterByTrack?: Record<string, MasterSettings>;
+  fxBusByTrack?: Record<string, FxBusSettings>;
+  fxUserPresets?: FxPreset[];
 }
 
 function loadSavedState(): SavedState {
+  // Browser-dev fallback only. On desktop the state file lives in the
+  // install folder and is loaded asynchronously in the effect below;
+  // WebView2 localStorage would sit under %LOCALAPPDATA% on C:.
+  if (isDesktopRuntime()) return {};
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return {};
@@ -91,6 +109,71 @@ function loadSavedState(): SavedState {
     return {};
   }
 }
+
+function sanitizeSavedModels(models?: AceModelSpec[]): AceModelSpec[] | undefined {
+  // Never trust persisted downloaded/loaded flags: the backend inventory
+  // is the only source of truth, refreshed after a real connection.
+  return models?.map((m) => ({ ...m, downloaded: false, loaded: false }));
+}
+
+const FAKE_LORA_IDS = new Set(['lora-analog-tape', 'lora-cinematic-strings']);
+
+/**
+ * Migration honesty pass over persisted tracks:
+ * - old demo tracks (source 'preview', no audio) become labeled demos;
+ * - fake stems on generated tracks (no real stem audio) are dropped;
+ * - blob: stem URLs from a previous session are dead and dropped;
+ * - seeded-random waveforms on generated tracks are cleared until real
+ *   peaks are decoded from the audio.
+ */
+function sanitizeSavedTracks(tracks?: StudioTrack[]): StudioTrack[] | undefined {
+  return tracks?.map((t) => {
+    const isDemo = !t.audioUrl && (t.source === 'preview' || t.source === 'demo');
+    const stems = isDemo
+      ? t.stems
+      : (t.stems || []).filter(
+          (s) => s.customAudioUrl && !s.customAudioUrl.startsWith('blob:')
+        );
+    return {
+      ...t,
+      source: isDemo ? ('demo' as const) : t.source,
+      stems,
+      waveform: t.waveformReal || isDemo ? t.waveform : [],
+    };
+  });
+}
+
+function sanitizeSavedLoras(loras?: LoraAdapter[]): LoraAdapter[] {
+  return (loras || []).filter((l) => !FAKE_LORA_IDS.has(l.id));
+}
+
+const EMPTY_TRACK: StudioTrack = {
+  id: 'empty',
+  title: 'No track yet',
+  genre: '—',
+  mood: '—',
+  themes: [],
+  bpm: 120,
+  keyScale: 'C Major',
+  timeSignature: '4/4',
+  duration: 0,
+  language: 'English',
+  instrumental: false,
+  coverUrl: COVER_IMAGES[0],
+  prompt: '',
+  lyrics: '',
+  waveform: [],
+  stems: [],
+  liked: false,
+  createdAt: new Date(0).toISOString(),
+  modelId: 'acestep-v15-turbo',
+  lmModelId: 'acestep-5Hz-lm-0.6B',
+  taskType: 'text2music',
+  inferenceSteps: 8,
+  seed: 0,
+  source: 'demo',
+  notes: 'Generate a track in Create, or import audio, to get started.',
+};
 
 export default function App() {
   const saved = useMemo(() => loadSavedState(), []);
@@ -104,25 +187,36 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [tracks, setTracks] = useState<StudioTrack[]>(
-    saved.tracks?.length ? saved.tracks : INITIAL_TRACKS
+    saved.tracks?.length ? (sanitizeSavedTracks(saved.tracks) as StudioTrack[]) : INITIAL_TRACKS
   );
   const [activeTrackId, setActiveTrackId] = useState<string>(
     (saved.tracks?.[0] || INITIAL_TRACKS[0]).id
   );
 
   const [models, setModels] = useState<AceModelSpec[]>(
-    saved.models?.length ? saved.models : ACE_MODELS
+    saved.models?.length ? (sanitizeSavedModels(saved.models) as AceModelSpec[]) : ACE_MODELS
   );
   const [activeModelId, setActiveModelId] = useState<string>(
     saved.activeModelId || 'acestep-v15-turbo'
   );
   const [activeLmId, setActiveLmId] = useState<string>(
-    saved.activeLmId || 'acestep-5Hz-lm-1.7B'
+    // 0.6B is the only LM the engine allows up to 12 GB VRAM (tier4);
+    // the probe effect upgrades this when the card can hold more.
+    saved.activeLmId || 'acestep-5Hz-lm-0.6B'
   );
-  const [loras, setLoras] = useState<LoraAdapter[]>(
-    saved.loras?.length ? saved.loras : INITIAL_LORAS
+  const [loras, setLoras] = useState<LoraAdapter[]>(sanitizeSavedLoras(saved.loras));
+  const [stemChats, setStemChats] = useState<Record<string, StemChatMessage[]>>(
+    saved.stemChats || {}
   );
-  const [vramGb, setVramGb] = useState<number>(saved.vramGb || 16);
+  const [masterByTrack, setMasterByTrack] = useState<Record<string, MasterSettings>>(
+    saved.masterByTrack || {}
+  );
+  const [fxBusByTrack, setFxBusByTrack] = useState<Record<string, FxBusSettings>>(
+    saved.fxBusByTrack || {}
+  );
+  const [fxUserPresets, setFxUserPresets] = useState<FxPreset[]>(saved.fxUserPresets || []);
+  const [vramGb, setVramGb] = useState<number>(0); // filled from the real hardware probe, never guessed
+  const [stateHydrated, setStateHydrated] = useState<boolean>(!isDesktopRuntime());
 
   const [apiConfig, setApiConfig] = useState<ApiConnectionConfig>({
     baseUrl:
@@ -184,9 +278,12 @@ export default function App() {
   const [activeJob, setActiveJob] = useState<ActiveJob | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const activeTrackIdRef = useRef(activeTrackId);
+  activeTrackIdRef.current = activeTrackId;
+  const handlePlayTrackRef = useRef<(track: StudioTrack) => void>(() => undefined);
 
   const activeTrack = useMemo(
-    () => tracks.find((t) => t.id === activeTrackId) || tracks[0],
+    () => tracks.find((t) => t.id === activeTrackId) || tracks[0] || EMPTY_TRACK,
     [tracks, activeTrackId]
   );
 
@@ -205,24 +302,125 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
-  // Persist user data locally
+  // Desktop: load UI state from the install-folder file written by Rust.
+  // One-time migration from the old WebView2 localStorage (on C:) if present.
   useEffect(() => {
-    try {
-      const payload: SavedState = {
-        tracks,
-        models,
-        loras,
-        activeModelId,
-        activeLmId,
-        vramGb,
-        apiBaseUrl: apiConfig.baseUrl,
-        apiEnabled: apiConfig.enabled,
-      };
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-    } catch {
-      // Ignore quota exceeded
+    if (!isDesktopRuntime()) return;
+    let alive = true;
+    void (async () => {
+      try {
+        let raw = await loadUiState();
+        if (!raw) {
+          raw = window.localStorage.getItem(STORAGE_KEY);
+          if (raw) window.localStorage.removeItem(STORAGE_KEY);
+        }
+        if (alive && raw) {
+          const parsed = JSON.parse(raw) as SavedState;
+          if (parsed.tracks?.length) {
+            const clean = sanitizeSavedTracks(parsed.tracks) as StudioTrack[];
+            setTracks(clean);
+            setActiveTrackId(clean[0].id);
+          }
+          if (parsed.models?.length) setModels(sanitizeSavedModels(parsed.models) as AceModelSpec[]);
+          setLoras(sanitizeSavedLoras(parsed.loras));
+          if (parsed.stemChats) setStemChats(parsed.stemChats);
+          if (parsed.masterByTrack) setMasterByTrack(parsed.masterByTrack);
+          if (parsed.fxBusByTrack) setFxBusByTrack(parsed.fxBusByTrack);
+          if (parsed.fxUserPresets) setFxUserPresets(parsed.fxUserPresets);
+          if (parsed.activeModelId) setActiveModelId(parsed.activeModelId);
+          if (parsed.activeLmId) setActiveLmId(parsed.activeLmId);
+          setApiConfig((prev) => ({
+            ...prev,
+            baseUrl:
+              parsed.apiBaseUrl && !parsed.apiBaseUrl.includes('localhost')
+                ? parsed.apiBaseUrl
+                : prev.baseUrl,
+            enabled: Boolean(parsed.apiEnabled),
+          }));
+        }
+      } catch {
+        // Corrupt state file: fall back to defaults.
+      } finally {
+        if (alive) setStateHydrated(true);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // VRAM comes from the real probe (his card reports its true size).
+  // Caps from the engine's own gpu_config tiers then clamp duration/batch
+  // and the LM choice — a 10 GiB card (tier4) cannot hold the 1.7B LM.
+  useEffect(() => {
+    let alive = true;
+    void probeEnvironment().then((probe) => {
+      if (!alive || !probe?.hardware.vram_gb) return;
+      const vram = probe.hardware.vram_gb;
+      setVramGb(Math.round(vram * 10) / 10);
+      const caps = gpuCapsForVram(vram);
+      if (!caps) return;
+      setActiveLmId((prev) =>
+        caps.availableLmModels.length && !caps.availableLmModels.includes(prev)
+          ? caps.recommendedLmModel
+          : prev
+      );
+      setParams((prev) => {
+        const withLm = prev.thinking || prev.creationMode === 'simple';
+        const { duration, batchSize, clamped } = clampToCaps(
+          caps,
+          withLm,
+          prev.duration,
+          prev.batchSize
+        );
+        if (clamped.length) {
+          notify(
+            `GPU ${caps.tier} (${vram.toFixed(0)} GB VRAM) limits applied: ${clamped.join(', ')}.`
+          );
+        }
+        return { ...prev, duration, batchSize };
+      });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [notify]);
+
+  // Persist user data: install-folder file on desktop, localStorage in browser dev.
+  useEffect(() => {
+    if (!stateHydrated) return;
+    const payload: SavedState = {
+      tracks,
+      models,
+      loras,
+      activeModelId,
+      activeLmId,
+      vramGb,
+      apiBaseUrl: apiConfig.baseUrl,
+      apiEnabled: apiConfig.enabled,
+      stemChats,
+      masterByTrack,
+      fxBusByTrack,
+      fxUserPresets,
+    };
+    const raw = JSON.stringify(payload);
+    if (isDesktopRuntime()) {
+      void saveUiState(raw).catch(() => undefined);
+    } else {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, raw);
+      } catch {
+        // Ignore quota exceeded
+      }
     }
-  }, [tracks, models, loras, activeModelId, activeLmId, vramGb, apiConfig.baseUrl, apiConfig.enabled]);
+  }, [stateHydrated, tracks, models, loras, activeModelId, activeLmId, vramGb, apiConfig.baseUrl, apiConfig.enabled, stemChats, masterByTrack, fxBusByTrack, fxUserPresets]);
+
+  // Master chain + FX buses follow the active track's saved settings.
+  useEffect(() => {
+    audioEngine.setMasterSettings(masterByTrack[activeTrack.id] || defaultMasterSettings());
+    audioEngine.setFxBusSettings(fxBusByTrack[activeTrack.id] || defaultFxBusSettings());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTrack.id, masterByTrack, fxBusByTrack]);
 
   // Wire Web Audio engine listener
   useEffect(() => {
@@ -230,16 +428,75 @@ export default function App() {
       setCurrentTime(t);
       if (ended && !repeat) {
         setIsPlaying(false);
+        // Advance to the next real track instead of just stopping.
+        setTracks((current) => {
+          const playable = current.filter((x) => x.audioUrl || x.source === 'demo');
+          const idx = playable.findIndex((x) => x.id === activeTrackIdRef.current);
+          const next = playable[idx + 1];
+          if (next) {
+            window.setTimeout(() => handlePlayTrackRef.current(next), 50);
+          }
+          return current;
+        });
       }
     });
+    audioEngine.setErrorListener((message) => {
+      setIsPlaying(false);
+      notify(message);
+    });
+    audioEngine.setDurationListener((trackId, duration) => {
+      setTracks((prev) =>
+        prev.map((t) =>
+          t.id === trackId && Math.abs(t.duration - duration) > 0.5
+            ? { ...t, duration: Math.round(duration) }
+            : t
+        )
+      );
+    });
+    // No cleanup pause here: this effect re-runs when repeat toggles and
+    // must not stop playback mid-song.
+  }, [repeat, notify]);
+
+  // Real stems only play in Stems Studio; elsewhere the full mix plays.
+  useEffect(() => {
+    audioEngine.setStemMode(route === 'stems');
+  }, [route]);
+
+  // Decode real waveform peaks for the active track once its audio exists.
+  useEffect(() => {
+    const track = activeTrack;
+    if (!track.audioUrl || track.waveformReal) return;
+    let alive = true;
+    void (async () => {
+      const bytes = await audioEngine.fetchAudioBytes(track.audioUrl as string);
+      if (!alive || !bytes) return;
+      try {
+        const { peaks, duration } = await decodePeaks(bytes);
+        if (!alive || !peaks.length) return;
+        setTracks((prev) =>
+          prev.map((t) =>
+            t.id === track.id
+              ? { ...t, waveform: peaks, waveformReal: true, duration: Math.round(duration) }
+              : t
+          )
+        );
+      } catch {
+        // Undecodable audio: waveform stays flat, playback error will surface.
+      }
+    })();
     return () => {
-      audioEngine.pause();
+      alive = false;
     };
-  }, [repeat]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTrack.id, activeTrack.audioUrl, activeTrack.waveformReal]);
 
   useEffect(() => {
     audioEngine.setRepeat(repeat);
   }, [repeat]);
+
+  useEffect(() => {
+    audioEngine.setApiKey(apiConfig.apiKey);
+  }, [apiConfig.apiKey]);
 
   useEffect(() => {
     audioEngine.setMetronome(metronome);
@@ -268,6 +525,8 @@ export default function App() {
     },
     [activeTrack.id, isPlaying, currentTime]
   );
+
+  handlePlayTrackRef.current = handlePlayTrack;
 
   const handleTogglePlay = useCallback(() => {
     if (isPlaying) {
@@ -328,39 +587,95 @@ export default function App() {
     setParams((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  const handleDownloadWav = useCallback(
-    async (track: StudioTrack) => {
-      if (track.audioUrl) {
-        const a = document.createElement('a');
-        a.href = track.audioUrl;
-        a.download = `${track.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.wav`;
-        a.click();
-        notify('Started audio download.');
-        return;
+  const downloadBytes = useCallback(
+    async (filename: string, bytes: ArrayBuffer): Promise<boolean> => {
+      if (isDesktopRuntime()) {
+        const saved = await saveBinaryFile(filename, bytes).catch(() => null);
+        if (saved) {
+          notify(`Saved to ${saved}`);
+          return true;
+        }
+        return false; // cancelled in dialog
       }
-      notify('Rendering stereo WAV mixdown...');
-      try {
-        const blob = await audioEngine.exportWav(track, Math.min(18, track.duration));
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${track.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.wav`;
-        a.click();
-        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-        notify(`Exported ${track.title}.wav`);
-      } catch {
-        notify('Could not render WAV export in this browser.');
-      }
+      const url = URL.createObjectURL(new Blob([bytes]));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      return true;
     },
     [notify]
   );
+
+  const handleDownloadWav = useCallback(
+    async (track: StudioTrack) => {
+      const slug = track.title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      if (track.audioUrl) {
+        const bytes = await audioEngine.fetchAudioBytes(track.audioUrl);
+        if (!bytes) {
+          notify('Could not fetch the audio file from the local backend. Is the service running?');
+          return;
+        }
+        const extMatch = track.audioUrl.match(/\.(wav|mp3|flac|opus|aac)(\?|$)/i);
+        const ext = extMatch ? extMatch[1].toLowerCase() : 'wav';
+        await downloadBytes(`${slug}.${ext}`, bytes);
+        return;
+      }
+      if (track.source !== 'demo') {
+        notify('This track has no audio file yet. Generate it first.');
+        return;
+      }
+      notify('Rendering demo preview (synth, not a real recording)...');
+      try {
+        const blob = await audioEngine.exportWav(track, Math.min(18, track.duration));
+        await downloadBytes(`${slug}-demo-preview.wav`, await blob.arrayBuffer());
+      } catch {
+        notify('Could not render demo preview in this browser.');
+      }
+    },
+    [notify, downloadBytes]
+  );
+
+  const handleExportMix = useCallback(async (withMaster = true) => {
+    const track = activeTrack;
+    const realStems = track.stems.filter((s) => s.customAudioUrl);
+    if (!realStems.length) {
+      notify('No real stems to mix yet. Extract a stem or import stem audio first.');
+      return;
+    }
+    try {
+      const master = withMaster
+        ? masterByTrack[track.id] || defaultMasterSettings()
+        : null;
+      const { blob, analysis } = await audioEngine.exportMix(track, master);
+      const slug = track.title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      const saved = await downloadBytes(`${slug}-stem-mix.wav`, await blob.arrayBuffer());
+      if (saved) {
+        notify(`Exported edited stem mix (${realStems.length} stems${withMaster && master?.enabled ? ', master chain' : ', no master'}): ${analysis.lufs.toFixed(1)} LUFS, true peak ${analysis.truePeakDb.toFixed(1)} dBTP.`);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Stem mix export failed.');
+    }
+  }, [activeTrack, notify, downloadBytes, masterByTrack]);
 
   const handleImportAudioFile = useCallback(
     (file: File, addAsStem = false) => {
       const url = URL.createObjectURL(file);
       const cleanName = file.name.replace(/\.[^.]+$/, '');
       if (addAsStem) {
-        const newStem: StemTrack = {
+        void (async () => {
+          let peaks: number[] = [];
+          let endBar = 33;
+          try {
+            const decoded = await decodePeaks(await file.arrayBuffer(), 80);
+            peaks = decoded.peaks;
+            const bars = Math.max(1, Math.round(decoded.duration / (240 / activeTrack.bpm)));
+            endBar = 1 + bars;
+          } catch {
+            // Keep empty waveform rather than inventing one.
+          }
+          const newStem: StemTrack = {
           id: `imp-${Date.now()}`,
           name: cleanName.slice(0, 18),
           instrument: 'Imported Audio',
@@ -376,13 +691,14 @@ export default function App() {
               id: `imp-c-${Date.now()}`,
               label: cleanName,
               startBar: 1,
-              endBar: 33,
-              waveform: generateWaveform(file.size % 997, 80, 0.85),
+              endBar,
+              waveform: peaks,
             },
           ],
-        };
-        handleUpdateStems([...activeTrack.stems, newStem]);
-        notify(`Imported "${cleanName}" as a stem track.`);
+          };
+          handleUpdateStems([...activeTrack.stems, newStem]);
+          notify(`Imported "${cleanName}" as a stem track.`);
+        })();
         return;
       }
       setParams((prev) => ({
@@ -495,7 +811,7 @@ export default function App() {
     [apiConfig, notify]
   );
 
-  const handleTestApiConnection = useCallback(async () => {
+  const handleTestApiConnection = useCallback(async (): Promise<boolean> => {
     setApiConfig((prev) => ({ ...prev, status: 'checking', lastMessage: 'Checking /health...' }));
     const res = await checkAceHealth(apiConfig);
     setApiConfig((prev) => ({
@@ -507,6 +823,7 @@ export default function App() {
       enabled: res.ok ? true : prev.enabled,
     }));
     notify(res.message);
+    return res.ok;
   }, [apiConfig, notify]);
 
   const handleRefreshModels = useCallback(async () => {
@@ -609,10 +926,52 @@ export default function App() {
           notify('5Hz LM is not loaded. Enable "Initialize 5Hz LM" in Setup → Model Loading.');
           return;
         }
-        const payload = buildReleaseTaskPayload(params, activeModel.id);
+        // extract/lego/complete only exist on Base checkpoints; sending
+        // them to Turbo/SFT fails late or returns unrelated audio.
+        if (!activeModel.supportsTasks.includes(params.taskType)) {
+          setActiveJob(null);
+          notify(
+            `${activeModel.name} does not support ${params.taskType}. Select a Base model (acestep-v15-base) in Models first.`
+          );
+          setRoute('models');
+          return;
+        }
+        if (vramGb > 0 && vramGb < activeModel.vramMinGb) {
+          setActiveJob(null);
+          notify(
+            `${activeModel.name} needs at least ${activeModel.vramMinGb} GB VRAM; this GPU has ${vramGb.toFixed(0)} GB. Pick a smaller model to avoid an out-of-memory crash.`
+          );
+          setRoute('models');
+          return;
+        }
+        if (
+          ['cover', 'repaint', 'extract', 'lego', 'complete'].includes(params.taskType) &&
+          !params.sourceAudioFile
+        ) {
+          setActiveJob(null);
+          notify(`Select the source audio file first — ${params.taskType} needs real input audio.`);
+          return;
+        }
+        const caps = gpuCapsForVram(vramGb);
+        let effectiveParams = params;
+        if (caps) {
+          const withLm = params.thinking || params.creationMode === 'simple';
+          const { duration, batchSize, clamped } = clampToCaps(
+            caps,
+            withLm,
+            params.duration,
+            params.batchSize
+          );
+          if (clamped.length) {
+            effectiveParams = { ...params, duration, batchSize };
+            setParams(effectiveParams);
+            notify(`GPU ${caps.tier} limits applied: ${clamped.join(', ')}.`);
+          }
+        }
+        const payload = buildReleaseTaskPayload(effectiveParams, activeModel.id);
         const { taskId } = await submitAceReleaseTask(apiConfig, payload, {
-          srcAudio: params.sourceAudioFile,
-          refAudio: params.referenceAudioFile,
+          srcAudio: effectiveParams.sourceAudioFile,
+          refAudio: effectiveParams.referenceAudioFile,
         });
         setActiveJob((prev) =>
           prev
@@ -657,33 +1016,86 @@ export default function App() {
                 ? (JSON.parse(item.result) as Array<{ file?: string; path?: string; audio_path?: string }>)
                 : item.result || [];
 
-            const generated: StudioTrack[] = (parsed.length ? parsed : [{}]).map((entry, idx) => {
+            const isStemTask = ['extract', 'lego', 'complete'].includes(effectiveParams.taskType);
+            const entries = parsed.length ? parsed : [{}];
+            if (isStemTask) {
+              const meta = TRACK_CLASSES.find((c) => c.id === effectiveParams.targetTrackClass);
+              const newStems: StemTrack[] = entries
+                .map((entry, idx) => {
+                  const rawPath = entry.file || entry.path || entry.audio_path || '';
+                  if (!rawPath) return null;
+                  return {
+                    id: `stem-${Date.now()}-${idx}`,
+                    name: meta?.label || effectiveParams.targetTrackClass,
+                    instrument: meta?.defaultInstrument || '',
+                    trackClass: effectiveParams.targetTrackClass,
+                    color: meta?.color || '#E4E4E7',
+                    volume: 0.85,
+                    pan: 0,
+                    muted: false,
+                    solo: false,
+                    customAudioUrl: buildAceAudioUrl(apiConfig.baseUrl, rawPath),
+                    clips: [
+                      {
+                        id: `stem-clip-${Date.now()}-${idx}`,
+                        label: `${effectiveParams.taskType} ${meta?.label || ''}`.trim(),
+                        startBar: 1,
+                        endBar: Math.max(
+                          2,
+                          Math.round(effectiveParams.duration / (240 / effectiveParams.bpm))
+                        ),
+                        waveform: [],
+                      },
+                    ],
+                  } as StemTrack;
+                })
+                .filter((x): x is StemTrack => x !== null);
+              if (!newStems.length) {
+                throw new Error('ACE-Step returned no stem audio file.');
+              }
+              setTracks((prev) =>
+                prev.map((t) =>
+                  t.id === activeTrack.id ? { ...t, stems: [...t.stems, ...newStems] } : t
+                )
+              );
+              setActiveJob(null);
+              setRoute('stems');
+              notify(
+                `${effectiveParams.taskType} finished: real ${meta?.label || ''} stem added to "${activeTrack.title}".`
+              );
+              return;
+            }
+
+            const generated: StudioTrack[] = entries.map((entry, idx) => {
               const rawPath = entry.file || entry.path || entry.audio_path || '';
               const seed = Math.floor(Math.random() * 900000) + 1000;
               return {
                 id: `api-${Date.now()}-${idx}`,
                 title: baseTitle,
                 variationLabel: parsed.length > 1 ? `V${idx + 1}` : undefined,
-                genre: params.genres[0] || 'Pop',
-                mood: params.moods[0] || 'Uplifting',
-                themes: params.themes,
-                bpm: params.bpm,
-                keyScale: params.keyScale,
-                timeSignature: params.timeSignature,
-                duration: params.duration,
-                language: params.language,
-                instrumental: params.instrumental,
+                genre: effectiveParams.genres[0] || 'Pop',
+                mood: effectiveParams.moods[0] || 'Uplifting',
+                themes: effectiveParams.themes,
+                bpm: effectiveParams.bpm,
+                keyScale: effectiveParams.keyScale,
+                timeSignature: effectiveParams.timeSignature,
+                duration: effectiveParams.duration,
+                language: effectiveParams.language,
+                instrumental: effectiveParams.instrumental,
                 coverUrl: COVER_IMAGES[idx % COVER_IMAGES.length],
                 prompt: payload.prompt,
                 lyrics: payload.lyrics,
-                waveform: generateWaveform(seed % 997, 148, 0.9),
-                stems: createDefaultStems(seed % 997, params.instrumental),
+                // Real peaks are decoded from the returned audio (effect on
+                // active track); until then the waveform stays flat.
+                waveform: [],
+                waveformReal: false,
+                stems: [],
                 liked: false,
                 createdAt: new Date().toISOString(),
                 modelId: activeModel.id,
                 lmModelId: activeLmModel.id,
-                taskType: params.taskType,
-                inferenceSteps: params.inferenceSteps,
+                taskType: effectiveParams.taskType,
+                inferenceSteps: effectiveParams.inferenceSteps,
                 seed,
                 source: 'api',
                 audioUrl: rawPath ? buildAceAudioUrl(apiConfig.baseUrl, rawPath) : undefined,
@@ -712,27 +1124,303 @@ export default function App() {
     setActiveJob(null);
     setRoute('setup');
     notify('Local ACE-Step engine is not running. Start it from Setup & Control.');
-  }, [songTitle, params, apiConfig, activeModel.id, activeLmModel.id, notify]);
+  }, [songTitle, params, apiConfig, activeModel, activeLmModel.id, activeTrack, vramGb, notify]);
 
   const handleTriggerStemTask = useCallback(
     (task: 'extract' | 'lego' | 'repaint' | 'complete', trackClass: AceTrackClass) => {
       const meta = TRACK_CLASSES.find((c) => c.id === trackClass);
-      setParams((prev) => ({
-        ...prev,
-        taskType: task,
-        targetTrackClass: trackClass,
-        sourceAudioName: `${activeTrack.title}.wav`,
-      }));
-      if (apiConfig.enabled && apiConfig.status === 'connected') {
-        notify(`Queued ACE-Step ${task} task for ${meta?.label || trackClass}.`);
-        setRoute('create');
-      } else {
+      if (!activeTrack.audioUrl) {
         notify(
-          `Prepared ${task} task for ${meta?.label || trackClass}. Connect your GPU API in Models to run live separation/overdubbing.`
+          'This track has no real audio yet. Generate a track or import audio before stem tasks.'
+        );
+        return;
+      }
+      if (task !== 'repaint' && !activeModel.supportsTasks.includes(task)) {
+        notify(
+          `${task} needs a Base model. Select acestep-v15-base in Models, then try again.`
+        );
+        setRoute('models');
+        return;
+      }
+      // Attach the track's real audio as the source file (fetched through
+      // Rust, CORS-free) instead of a fake filename.
+      void (async () => {
+        const bytes = await audioEngine.fetchAudioBytes(activeTrack.audioUrl as string);
+        if (!bytes) {
+          notify('Could not load this track audio from the backend. Is the service running?');
+          return;
+        }
+        const file = new File([bytes], `${activeTrack.title}.wav`, { type: 'audio/wav' });
+        setParams((prev) => ({
+          ...prev,
+          taskType: task,
+          targetTrackClass: trackClass,
+          sourceAudioName: file.name,
+          sourceAudioFile: file,
+          sourceAudioUrl: undefined,
+          bpm: activeTrack.bpm,
+          keyScale: activeTrack.keyScale,
+          timeSignature: activeTrack.timeSignature,
+          duration: activeTrack.duration || prev.duration,
+          lyrics: activeTrack.lyrics,
+          prompt: activeTrack.prompt,
+          repaintStart: task === 'repaint' ? Math.floor(currentTime) : prev.repaintStart,
+          repaintEnd:
+            task === 'repaint'
+              ? Math.min(activeTrack.duration || prev.repaintEnd, Math.floor(currentTime) + 30)
+              : prev.repaintEnd,
+        }));
+        setRoute('create');
+        notify(
+          `${task} prepared for ${meta?.label || trackClass} with this track as source. Press Generate to run it on the GPU.`
+        );
+      })();
+    },
+    [activeTrack, activeModel, currentTime, notify]
+  );
+
+  /**
+   * Run a confirmed Stem Chat GPU command in place (no trip to Create).
+   * Reuses the same health/submit/poll path as handleGenerate; progress and
+   * real backend errors are reported back into the chat.
+   */
+  const handleRunStemChatCommand = useCallback(
+    async (
+      command: StemChatGpuCommand,
+      onProgress: (message: string) => void
+    ): Promise<StemChatRunResult> => {
+      const fa = command.lang === 'fa';
+      const track = activeTrack;
+      const fail = (message: string): StemChatRunResult => ({ ok: false, message });
+      if (activeJob) {
+        return fail(
+          fa ? 'یک کار دیگر روی GPU در حال اجراست؛ صبر کن تمام شود.' : 'Another GPU job is already running; wait for it to finish.'
+        );
+      }
+      if (!track.audioUrl || track.source === 'demo') {
+        return fail(
+          fa ? 'این ترک صدای واقعی ندارد؛ اول یک ترک بساز یا صدا وارد کن.' : 'This track has no real audio yet; generate a track or import audio first.'
+        );
+      }
+      if (!activeModel.supportsTasks.includes(command.task)) {
+        return fail(
+          fa
+            ? `مدل فعال (${activeModel.id}) کار ${command.task} را ندارد. در Models مدل acestep-v15-base را انتخاب کن؛ Turbo و SFT این قابلیت را ندارند.`
+            : `The active model (${activeModel.id}) cannot do ${command.task}. Select acestep-v15-base in Models; Turbo/SFT do not support it.`
+        );
+      }
+      if (vramGb > 0 && vramGb < activeModel.vramMinGb) {
+        return fail(
+          fa
+            ? `این مدل حداقل ${activeModel.vramMinGb} گیگ VRAM می‌خواهد و کارت تو ${vramGb.toFixed(1)} گیگ است.`
+            : `This model needs at least ${activeModel.vramMinGb} GB VRAM; this GPU has ${vramGb.toFixed(1)} GB.`
+        );
+      }
+      const caps = gpuCapsForVram(vramGb);
+      if (caps && track.duration > maxDuration(caps, false)) {
+        return fail(
+          fa
+            ? `طول ترک (${Math.round(track.duration)} ثانیه) از سقف ${caps.tier} برای این کارت بیشتر است؛ ترک کوتاه‌تری انتخاب کن.`
+            : `Track length (${Math.round(track.duration)}s) exceeds the ${caps.tier} cap for this GPU; pick a shorter track.`
+        );
+      }
+
+      const jobId = `stem-chat-${Date.now()}`;
+      try {
+        onProgress(fa ? 'در حال بررسی بک‌اند…' : 'Checking the backend…');
+        const health = await checkAceHealth(apiConfig);
+        if (!health.ok) {
+          return fail(
+            fa
+              ? `بک‌اند جواب نمی‌دهد (${health.message}). سرویس را از Setup & Control روشن کن.`
+              : `Backend is not answering (${health.message}). Start the service from Setup & Control.`
+          );
+        }
+        setApiConfig((prev) => ({
+          ...prev,
+          enabled: true,
+          status: 'connected',
+          remoteModels: health.models,
+          lastMessage: health.message,
+        }));
+
+        const bytes = await audioEngine.fetchAudioBytes(track.audioUrl);
+        if (!bytes) {
+          return fail(
+            fa ? 'صدای ترک از بک‌اند خوانده نشد؛ سرویس هنوز روشن است؟' : 'Could not load this track audio from the backend. Is the service still running?'
+          );
+        }
+        const file = new File([bytes], `${track.title}.wav`, { type: 'audio/wav' });
+        const classes = command.instruments.map((i) => i.trackClass);
+        const effectiveParams: GenerationParams = {
+          ...params,
+          creationMode: 'custom',
+          taskType: command.task,
+          targetTrackClass: classes[0] || 'guitar',
+          targetTrackClasses: classes,
+          prompt: command.stylePrompt,
+          globalCaption: track.prompt || [track.genre, track.mood, ...track.themes].filter(Boolean).join(', '),
+          genres: [],
+          moods: [],
+          themes: [],
+          lyrics: track.instrumental ? '[Instrumental]' : track.lyrics,
+          instrumental: track.instrumental,
+          language: track.language,
+          bpm: track.bpm,
+          keyScale: track.keyScale,
+          timeSignature: track.timeSignature,
+          duration: track.duration || params.duration,
+          batchSize: 1,
+          thinking: false,
+          inferenceSteps: activeModel.stepsDefault,
+          useRandomSeed: true,
+          repaintStart: command.timingStartSec ?? Math.floor(currentTime),
+          repaintEnd:
+            command.timingEndSec ??
+            Math.min(track.duration || params.repaintEnd, Math.floor(currentTime) + 30),
+          sourceAudioName: file.name,
+          sourceAudioFile: file,
+          sourceAudioUrl: undefined,
+          referenceAudioFile: undefined,
+          referenceAudioUrl: undefined,
+        };
+        const payload = buildReleaseTaskPayload(effectiveParams, activeModel.id);
+        setActiveJob({
+          id: jobId,
+          title: track.title,
+          taskType: command.task,
+          status: 'generating',
+          progress: 30,
+          message: `Stem Chat ${command.task}...`,
+          startedAt: Date.now(),
+        });
+        onProgress(
+          fa
+            ? `در حال ساخت ${command.instruments.map((i) => i.labelFa).join(' و ')} روی GPU…`
+            : `Generating ${command.instruments.map((i) => i.labelEn).join(' and ')} on the GPU…`
+        );
+        const { taskId } = await submitAceReleaseTask(apiConfig, payload, { srcAudio: file });
+
+        const maxAttempts = Math.min(600, Math.max(160, Math.ceil(effectiveParams.duration / 2)));
+        for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+          await new Promise((r) => window.setTimeout(r, 1500));
+          const stats = await getAceStats(apiConfig).catch(() => null);
+          if (stats && attempt % 4 === 0) {
+            onProgress(
+              fa
+                ? `در حال ساخت روی GPU… صف: ${stats.queue_size}`
+                : `Generating on the GPU… queue: ${stats.queue_size}`
+            );
+          }
+          const items = await queryAceTaskResult(apiConfig, [taskId]);
+          const item = items.find((x) => x.task_id === taskId) || items[0];
+          if (!item) continue;
+          if (item.status === 2) {
+            throw new Error(item.error || 'ACE-Step generation task failed.');
+          }
+          if (item.status !== 1) continue;
+
+          const parsed =
+            typeof item.result === 'string'
+              ? (JSON.parse(item.result) as Array<{ file?: string; path?: string; audio_path?: string }>)
+              : item.result || [];
+          const entries = parsed.filter((e) => e.file || e.path || e.audio_path);
+          if (!entries.length) throw new Error('ACE-Step returned no stem audio file.');
+
+          const secPerBar = (60 / track.bpm) * (track.timeSignature === '3/4' ? 3 : track.timeSignature === '6/8' ? 6 : 4);
+          const newStems: StemTrack[] = [];
+          for (let idx = 0; idx < entries.length; idx += 1) {
+            const entry = entries[idx];
+            const rawPath = entry.file || entry.path || entry.audio_path || '';
+            const instrument =
+              command.instruments[Math.min(idx, command.instruments.length - 1)];
+            const meta = TRACK_CLASSES.find((c) => c.id === instrument.trackClass);
+            const sameClass = track.stems.filter((s) => s.trackClass === instrument.trackClass);
+            const takeNumber = command.regenerate ? sameClass.length + 1 : undefined;
+            const baseName = instrument.mapped
+              ? instrument.promptName.split(',')[0]
+              : meta?.label || instrument.labelEn;
+            const audioUrl = buildAceAudioUrl(apiConfig.baseUrl, rawPath);
+            let peaks: number[] = [];
+            try {
+              const stemBytes = await audioEngine.fetchAudioBytes(audioUrl);
+              if (stemBytes) peaks = (await decodePeaks(stemBytes, 96)).peaks;
+            } catch {
+              // Flat waveform until real peaks can be decoded; never invented.
+            }
+            newStems.push({
+              id: `stem-chat-${Date.now()}-${idx}`,
+              name: takeNumber ? `${baseName} Take ${takeNumber}` : baseName,
+              instrument: instrument.promptName,
+              trackClass: instrument.trackClass,
+              color: meta?.color || '#E4E4E7',
+              volume: 0.85,
+              pan: 0,
+              muted: false,
+              solo: false,
+              customAudioUrl: audioUrl,
+              originTask: command.task,
+              originPrompt: command.stylePrompt,
+              takeNumber,
+              clips: [
+                {
+                  id: `stem-chat-clip-${Date.now()}-${idx}`,
+                  label: `${command.task} ${baseName}`,
+                  startBar: 1,
+                  endBar: Math.max(2, Math.round(effectiveParams.duration / secPerBar) + 1),
+                  waveform: peaks,
+                  sourceStartSec: 0,
+                  sourceEndSec: effectiveParams.duration,
+                  timelineStartSec: 0,
+                  gain: 1,
+                  fadeInSec: 0,
+                  fadeOutSec: 0,
+                  pitchSemitones: 0,
+                  pitchCents: 0,
+                  timeStretch: 1,
+                  reverse: false,
+                },
+              ],
+            });
+          }
+
+          setTracks((prev) =>
+            prev.map((t) => {
+              if (t.id !== track.id) return t;
+              // Regenerate: keep the previous take as its own lane, muted so
+              // the new take is what he hears; he can unmute to compare.
+              const previous = command.regenerate
+                ? t.stems.map((s) =>
+                    command.instruments.some((i) => i.trackClass === s.trackClass) &&
+                    s.customAudioUrl
+                      ? { ...s, muted: true }
+                      : s
+                  )
+                : t.stems;
+              return { ...t, stems: [...previous, ...newStems] };
+            })
+          );
+          setActiveJob(null);
+          const names = newStems.map((s) => s.name);
+          return {
+            ok: true,
+            stemNames: names,
+            message: fa
+              ? `تمام شد: ${names.join(' و ')} به‌صورت استم واقعی روی ترک نشست.${command.regenerate ? ' نسخه‌ی قبلی سر جایش هست و برای مقایسه بی‌صدا شد.' : ''}`
+              : `Done: ${names.join(' and ')} landed as a real stem on the track.${command.regenerate ? ' The previous take is kept and muted for comparison.' : ''}`,
+          };
+        }
+        throw new Error('Timed out waiting for ACE-Step API response.');
+      } catch (err) {
+        setActiveJob(null);
+        return fail(
+          fa
+            ? `اجرا نشد: ${err instanceof Error ? err.message : String(err)}`
+            : `Failed: ${err instanceof Error ? err.message : String(err)}`
         );
       }
     },
-    [activeTrack.title, apiConfig, notify]
+    [activeJob, activeTrack, activeModel, apiConfig, params, vramGb, currentTime]
   );
 
   const handleOpenInStems = useCallback((track: StudioTrack) => {
@@ -765,10 +1453,9 @@ export default function App() {
   const handleDeleteTrack = useCallback(
     (id: string) => {
       setTracks((prev) => {
-        if (prev.length <= 1) return prev;
         const next = prev.filter((t) => t.id !== id);
         if (id === activeTrackId) {
-          setActiveTrackId(next[0].id);
+          setActiveTrackId(next[0]?.id || EMPTY_TRACK.id);
           audioEngine.stop();
           setIsPlaying(false);
         }
@@ -1026,6 +1713,7 @@ export default function App() {
                 activeLmModel={activeLmModel}
                 models={models}
                 apiConnected={apiConfig.status === 'connected' && apiConfig.enabled}
+                vramGb={vramGb}
                 onLoadModel={handleLoadModel}
                 onOpenModels={(sec) => {
                   setModelsSection(sec || 'all');
@@ -1069,7 +1757,25 @@ export default function App() {
                 onUpdateStems={handleUpdateStems}
                 onUpdateEffects={handleUpdateEffects}
                 onTriggerStemTask={handleTriggerStemTask}
-                onExportMix={() => handleDownloadWav(activeTrack)}
+                stemChatMessages={stemChats[activeTrack.id] || []}
+                onStemChatMessagesChange={(messages) =>
+                  setStemChats((prev) => ({ ...prev, [activeTrack.id]: messages }))
+                }
+                onRunStemChatCommand={handleRunStemChatCommand}
+                activeModel={activeModel}
+                apiStatus={apiConfig.status}
+                vramGb={vramGb}
+                masterSettings={masterByTrack[activeTrack.id] || defaultMasterSettings()}
+                onMasterSettingsChange={(settings) =>
+                  setMasterByTrack((prev) => ({ ...prev, [activeTrack.id]: settings }))
+                }
+                fxBusSettings={fxBusByTrack[activeTrack.id] || defaultFxBusSettings()}
+                onFxBusSettingsChange={(settings) =>
+                  setFxBusByTrack((prev) => ({ ...prev, [activeTrack.id]: settings }))
+                }
+                fxUserPresets={fxUserPresets}
+                onFxUserPresetsChange={setFxUserPresets}
+                onExportMix={handleExportMix}
                 onImportStemFile={(f) => handleImportAudioFile(f, true)}
                 onNotify={notify}
               />
