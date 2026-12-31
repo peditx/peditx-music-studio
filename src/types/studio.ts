@@ -135,8 +135,20 @@ export interface StemTrack {
   originTask?: AceTaskType;
   originPrompt?: string;
   takeNumber?: number;
-  /** Microphone take / comp lane (Phase 2 recording). */
-  origin?: 'recording' | 'comp';
+  /** Microphone take / comp lane (Phase 2 recording); auto-tuned lane. */
+  origin?: 'recording' | 'comp' | 'autotune';
+  /** Auto-tune provenance for a tuned lane (original lane id + settings). */
+  autoTune?: {
+    sourceStemId: string;
+    presetName?: string;
+    keyLabel: string;
+    strength: number;
+    retuneMs: number;
+    humanize: number;
+    percentCorrected: number;
+    avgCentsBefore: number;
+    avgCentsAfter: number;
+  };
   recording?: {
     takeNumber: number;
     recordedAt: string;
@@ -201,6 +213,10 @@ export interface FxPreset {
   chain: FxInsert[];
   sends: StemSends;
   user?: boolean;
+  /** User-saved vocal variant: auto-tune part of the chain. */
+  tune?: { strength: number; retuneMs: number; humanize: number };
+  scaleMode?: 'auto' | 'chromatic';
+  description?: string;
 }
 
 export interface StemMixSettings {

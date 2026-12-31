@@ -1,4 +1,5 @@
 import type { AceTrackClass, AutomationParam } from '../types/studio';
+import { findVocalPreset } from './vocalPresets';
 
 /**
  * Local FA/EN command parser for Stem Chat.
@@ -159,6 +160,17 @@ export interface StemChatAutomationCommand {
   lang: StemChatLang;
 }
 
+export interface StemChatAutoTuneCommand {
+  kind: 'autotune';
+  action: 'apply' | 'harder' | 'softer' | 'preset';
+  instruments: StemChatInstrument[];
+  /** Vocal preset id when action is 'preset'. */
+  presetId?: string;
+  presetName?: string;
+  raw: string;
+  lang: StemChatLang;
+}
+
 export interface StemChatHelpCommand {
   kind: 'help' | 'unknown';
   raw: string;
@@ -173,6 +185,7 @@ export type StemChatCommand =
   | StemChatMixCommand
   | StemChatFxCommand
   | StemChatAutomationCommand
+  | StemChatAutoTuneCommand
   | StemChatHelpCommand;
 
 export interface StemChatMessage {
@@ -409,6 +422,33 @@ export function parseStemChatCommand(input: string): StemChatCommand {
 
   if (!text || has(text, ['کمک', 'راهنما', 'help', 'چی کار میتونی', 'چه کار میتونی', 'what can you do'])) {
     return { kind: 'help', raw, lang };
+  }
+
+  // --- Auto-tune + artist vocal presets (app-side DSP, no GPU) ---
+  const vocalPreset = findVocalPreset(text);
+  if (
+    vocalPreset &&
+    has(text, ['پریست', 'preset', 'استایل', 'style', 'صدای', 'بزن', 'apply', 'sound like', 'مثل'])
+  ) {
+    return {
+      kind: 'autotune', action: 'preset', instruments,
+      presetId: vocalPreset.id, presetName: vocalPreset.name, raw, lang,
+    };
+  }
+  if (has(text, ['اتوتیون', 'اتو تیون', 'auto tune', 'autotune', 'hard tune', 'هارد تیون'])) {
+    const harder = has(text, ['سخت', 'hard', 'stronger', 'بیشتر']);
+    const softer = has(text, ['نرم', 'soft', 'natural', 'طبیعی', 'کمتر']);
+    return {
+      kind: 'autotune',
+      action: harder ? 'harder' : softer ? 'softer' : 'apply',
+      instruments, raw, lang,
+    };
+  }
+  if (has(text, ['سخت ترش کن', 'سخت‌ترش کن', 'make it harder', 'harder tune'])) {
+    return { kind: 'autotune', action: 'harder', instruments, raw, lang };
+  }
+  if (has(text, ['نرم ترش کن', 'نرم‌ترش کن', 'طبیعی ترش کن', 'make it softer', 'more natural'])) {
+    return { kind: 'autotune', action: 'softer', instruments, raw, lang };
   }
 
   // --- Auto mix/master + FX rack commands (app-side DSP, no GPU) ---

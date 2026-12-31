@@ -50,6 +50,7 @@ import { RecordPanel } from './RecordPanel';
 import { ExportDialog } from './ExportDialog';
 import type {
   StemChatAutomationCommand,
+  StemChatAutoTuneCommand,
   StemChatCommand,
   StemChatEditCommand,
   StemChatMessage,
@@ -95,6 +96,9 @@ import {
 import { RotaryKnob } from './RotaryKnob';
 import { evaluateStemsGate, stemsStudioSummary, type StemTaskKind } from '../lib/stemsGate';
 import { SpectrumAnalyzer } from './SpectrumAnalyzer';
+import { AutoTunePanel, runAutoTuneOnStem } from './AutoTunePanel';
+import { AUTOTUNE_PRESETS, type AutoTuneSettings } from '../lib/autoTune';
+import { instantiateVocalPreset, VOCAL_PRESETS } from '../lib/vocalPresets';
 
 interface StemsStudioViewProps {
   tracks: StudioTrack[];
@@ -222,6 +226,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   const [automationOpen, setAutomationOpen] = useState(false);
   const [automationParam, setAutomationParam] = useState<AutomationParam | 'masterGain'>('gain');
   const [chordsOpen, setChordsOpen] = useState(false);
+  const [autoTuneStemId, setAutoTuneStemId] = useState<string>('');
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const automationScrollRef = useRef<HTMLDivElement | null>(null);
   const [mixReport, setMixReport] = useState<AutoMixChange[] | null>(null);
@@ -853,6 +858,68 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   });
 
+  // --- Chat: auto-tune + artist vocal presets ---
+  const handleChatAutoTune = async (command: StemChatAutoTuneCommand): Promise<string> => {
+    const vocal =
+      targetStem(command.instruments) ||
+      activeTrack.stems.find(
+        (s) => s.customAudioUrl && (s.trackClass === 'vocals' || s.origin === 'recording')
+      );
+    if (!vocal?.customAudioUrl) {
+      return 'No vocal lane with audio yet. Record, import, or extract vocals first, then say "auto tune the vocal".';
+    }
+    let stems = activeTrack.stems;
+    let settings: AutoTuneSettings = {
+      strength: 0.9, retuneMs: 35, humanize: 0.5, keyOverride: null,
+    };
+    let presetName: string | undefined = 'Studio';
+    if (command.action === 'harder') {
+      const hard = AUTOTUNE_PRESETS.find((p) => p.id === 'hard')!;
+      settings = { ...hard.settings, keyOverride: null };
+      presetName = 'Hard Tune';
+    } else if (command.action === 'softer') {
+      const natural = AUTOTUNE_PRESETS.find((p) => p.id === 'natural')!;
+      settings = { ...natural.settings, keyOverride: null };
+      presetName = 'Natural';
+    } else if (command.action === 'preset' && command.presetId) {
+      const preset = VOCAL_PRESETS.find((p) => p.id === command.presetId);
+      if (!preset) return 'That vocal preset was not found.';
+      settings = {
+        ...preset.tune,
+        keyOverride: preset.scaleMode === 'chromatic' ? { rootPc: 0, scale: 'chromatic' } : null,
+      };
+      presetName = preset.name;
+      stems = stems.map((s) =>
+        s.id === vocal.id
+          ? { ...s, fxChain: instantiateVocalPreset(preset), sends: { ...preset.sends } }
+          : s
+      );
+      onFxBusSettingsChange({
+        ...fxBusSettings,
+        reverbType: preset.reverbType,
+        ...REVERB_PRESETS[preset.reverbType],
+        delayDivision: preset.delayDivision,
+      });
+    }
+    const stemNow = stems.find((s) => s.id === vocal.id) || vocal;
+    const { stems: next, outcome } = await runAutoTuneOnStem({
+      stem: stemNow,
+      stems,
+      settings,
+      presetName,
+      trackKeyScale: activeTrack.keyScale,
+      chordBars: chordProgression?.enabled ? chordProgression.bars : null,
+      secPerBar,
+    });
+    if (outcome.stemId) {
+      commitStems(next);
+      setSelectedStemId(outcome.stemId);
+    } else if (stems !== activeTrack.stems) {
+      commitStems(stems);
+    }
+    return outcome.message;
+  };
+
   const addStemTrack = (cls: AceTrackClass, mode: 'new' | 'lego' | 'extract') => {
     const meta = TRACK_CLASSES.find((c) => c.id === cls) || TRACK_CLASSES[0];
     // Empty pending lane only — no invented clip/waveform. The real stem
@@ -1281,10 +1348,39 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
         >
           Chords{chordProgression?.enabled && chordProgression.bars.length ? ` (${chordProgression.bars.length})` : ''}
         </button>
+        <button
+          type="button"
+          onClick={() => selectedStem && setAutoTuneStemId(autoTuneStemId === selectedStem.id ? '' : selectedStem.id)}
+          disabled={!selectedStem?.customAudioUrl}
+          className="px-2 py-1 rounded bg-[#34D399]/15 text-[#6EE7B7] font-semibold disabled:opacity-35"
+          title="Free automatic auto-tune + artist vocal presets for the selected lane"
+        >
+          Auto Tune
+        </button>
         <span className="text-[11px] text-[#71717A] font-mono tabular-nums">
           {activeTrack.keyScale} · {activeTrack.bpm} BPM
         </span>
       </div>
+
+      {autoTuneStemId && activeTrack.stems.find((s) => s.id === autoTuneStemId) && (
+        <div className="shrink-0 overflow-y-auto max-h-[52vh]">
+          <AutoTunePanel
+            stem={activeTrack.stems.find((s) => s.id === autoTuneStemId)!}
+            stems={activeTrack.stems}
+            trackKeyScale={activeTrack.keyScale}
+            chordBars={chordProgression?.enabled ? chordProgression.bars : null}
+            secPerBar={secPerBar}
+            fxBusSettings={fxBusSettings}
+            onFxBusSettingsChange={onFxBusSettingsChange}
+            fxUserPresets={fxUserPresets}
+            onFxUserPresetsChange={onFxUserPresetsChange}
+            onCommitStems={commitStems}
+            onSelectStem={(id) => { setSelectedStemId(id); setAutoTuneStemId(id); }}
+            onNotify={onNotify}
+            onClose={() => setAutoTuneStemId('')}
+          />
+        </div>
+      )}
 
       {chordsOpen && (
         <div className="px-4 py-2 bg-[#0F0F11] border-b border-white/[0.08] shrink-0">
@@ -1449,6 +1545,25 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
+                      {stem.customAudioUrl &&
+                        (stem.trackClass === 'vocals' ||
+                          stem.trackClass === 'backing_vocals' ||
+                          stem.origin === 'recording' ||
+                          stem.origin === 'comp') && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedStemId(stem.id);
+                              setAutoTuneStemId(stem.id);
+                            }}
+                            aria-label={`Auto tune ${stem.name}`}
+                            title="Auto Tune + vocal presets"
+                            className="px-1.5 h-5 rounded text-[9px] font-bold bg-[#34D399]/15 text-[#6EE7B7] hover:bg-[#34D399]/30"
+                          >
+                            TUNE
+                          </button>
+                        )}
                       <button
                         type="button"
                         onClick={(e) => {
@@ -2220,6 +2335,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
             onMixCommand={handleChatMix}
             onFxCommand={handleChatFx}
             onAutomationCommand={handleChatAutomation}
+            onAutoTuneCommand={handleChatAutoTune}
             chordGuidance={chordGuidance}
             activeModel={activeModel}
             apiStatus={apiStatus}

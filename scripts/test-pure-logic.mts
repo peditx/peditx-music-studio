@@ -1340,4 +1340,124 @@ assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
   assert.equal(sum.nextAction.kind, 'import_track');
 }
 
+// Auto-tune: F0 tracking, scale snapping, key estimation, retune curve.
+{
+  const AT = await import('../src/lib/autoTune.ts');
+  const sr = 44100;
+  const tone = (freq: number, sec = 1, vibratoCents = 0) => {
+    const x = new Float32Array(Math.round(sr * sec));
+    let phase = 0;
+    for (let i = 0; i < x.length; i += 1) {
+      const f = freq * Math.pow(2, (vibratoCents * Math.sin((2 * Math.PI * 5 * i) / sr)) / 1200);
+      phase += (2 * Math.PI * f) / sr;
+      x[i] = 0.5 * Math.sin(phase) + 0.2 * Math.sin(2 * phase);
+    }
+    return x;
+  };
+  const medianMidi = (frames: { voiced: boolean; midi: number }[]) => {
+    const v = frames.filter((f) => f.voiced).map((f) => f.midi).sort((a, b) => a - b);
+    return v[Math.floor(v.length / 2)];
+  };
+  // In-tune A4 and 40-cents-sharp A4.
+  assert.ok(Math.abs(medianMidi(AT.trackPitch(tone(440), sr)) - 69) < 0.05);
+  assert.ok(Math.abs(medianMidi(AT.trackPitch(tone(440 * Math.pow(2, 40 / 1200)), sr)) - 69.4) < 0.06);
+  // Vibrato +/-50 cents is tracked, not flattened by the tracker.
+  const vib = AT.trackPitch(tone(440, 2, 50), sr).filter((f) => f.voiced);
+  assert.ok(Math.max(...vib.map((f) => f.midi)) - Math.min(...vib.map((f) => f.midi)) > 0.6);
+  // Silence is unvoiced.
+  assert.equal(AT.trackPitch(new Float32Array(sr), sr).filter((f) => f.voiced).length, 0);
+  // Scale snapping: F# in C major snaps to F or G; in G major stays.
+  assert.ok([65, 67].includes(AT.snapToScale(66, { rootPc: 0, scale: 'major' })));
+  assert.equal(AT.snapToScale(66, { rootPc: 7, scale: 'major' }), 66);
+  assert.equal(AT.snapToScale(66.4, { rootPc: 0, scale: 'chromatic' }), 66);
+  // Key parsing + estimation from a C-major melody.
+  assert.deepEqual(AT.parseKeyScale('F# minor'), { rootPc: 6, scale: 'minor' });
+  assert.deepEqual(AT.parseKeyScale('Eb Major'), { rootPc: 3, scale: 'major' });
+  const parts = [60, 62, 64, 65, 67, 69, 71, 72, 67, 64].map((m) => tone(AT.midiToFreq(m), 0.4));
+  const melody = new Float32Array(parts.reduce((a, p) => a + p.length, 0));
+  let off = 0;
+  for (const part of parts) { melody.set(part, off); off += part.length; }
+  const est = AT.analyzeAutoTune([melody], sr, { strength: 1, retuneMs: 0, humanize: 0, keyOverride: null });
+  assert.equal(AT.keyLabel(est.key), 'C Major');
+  assert.equal(est.keySource, 'vocal');
+  // Track key wins over estimation; chord track is next.
+  const fromTrack = AT.analyzeAutoTune([melody], sr, { strength: 1, retuneMs: 0, humanize: 0, keyOverride: null }, 'A minor');
+  assert.equal(AT.keyLabel(fromTrack.key), 'A Minor');
+  assert.equal(fromTrack.keySource, 'track');
+  // Correction: 40-cents-sharp note, hard tune -> about -40 cents shift.
+  const sharp = AT.analyzeAutoTune([tone(440 * Math.pow(2, 40 / 1200))], sr,
+    { strength: 1, retuneMs: 0, humanize: 0, keyOverride: { rootPc: 9, scale: 'minor' } });
+  const shifts = sharp.correction.shiftCents.filter((_, i) => sharp.frames[i].voiced);
+  const midShift = shifts[Math.floor(shifts.length / 2)];
+  assert.ok(Math.abs(midShift + 40) < 8, `hard shift ${midShift}`);
+  assert.ok(sharp.correction.stats.avgCentsAfter < sharp.correction.stats.avgCentsBefore);
+  assert.ok(sharp.correction.stats.percentCorrected > 90);
+  // Retune speed: slow retune glides (smaller early shift than instant).
+  const stepFrames = Array.from({ length: 100 }, (_, i) => ({
+    timeSec: i * 0.0116, freq: 440, midi: i < 50 ? 69 : 69.4, confidence: 1, voiced: true,
+  }));
+  const instant = AT.computeCorrection(stepFrames, { strength: 1, retuneMs: 0, humanize: 0, keyOverride: null }, { rootPc: 9, scale: 'minor' });
+  const slow = AT.computeCorrection(stepFrames, { strength: 1, retuneMs: 120, humanize: 0, keyOverride: null }, { rootPc: 9, scale: 'minor' });
+  assert.ok(Math.abs(instant.shiftCents[55]) > Math.abs(slow.shiftCents[55]) + 5);
+  // Render: +100 cents on A4 lands near A#4, duration preserved.
+  const frames440 = AT.trackPitch(tone(440), sr);
+  const rendered = AT.renderAutoTuneChannels([tone(440)], frames440, frames440.map(() => 100), sr);
+  assert.equal(rendered[0].length, sr);
+  assert.ok(Math.abs(medianMidi(AT.trackPitch(rendered[0], sr)) - 70) < 0.15);
+  // Presets are sane.
+  for (const preset of AT.AUTOTUNE_PRESETS) {
+    assert.ok(preset.settings.strength >= 0 && preset.settings.strength <= 1);
+    assert.ok(preset.settings.retuneMs >= 0 && preset.settings.retuneMs <= 150);
+    assert.ok(preset.settings.humanize >= 0 && preset.settings.humanize <= 1);
+  }
+}
+
+// Artist vocal presets: every preset resolves to valid tune + FX params.
+{
+  const { VOCAL_PRESETS, VOCAL_PRESET_CATEGORIES, findVocalPreset, instantiateVocalPreset } =
+    await import('../src/lib/vocalPresets.ts');
+  const { FX_DEFS } = await import('../src/lib/fx.ts');
+  assert.ok(VOCAL_PRESETS.length >= 24, `only ${VOCAL_PRESETS.length} vocal presets`);
+  for (const artist of ['A$AP Rocky', 'Juice WRLD', 'XXXTentacion', 'Travis Scott', 'Future',
+    'Lil Uzi Vert', 'Playboi Carti', 'Drake', 'The Weeknd', 'Post Malone', 'Billie Eilish',
+    'Ariana Grande', 'Dua Lipa', 'Bruno Mars', 'Ed Sheeran', 'Adele', 'Eminem',
+    'Kendrick Lamar', 'Kanye West', 'T-Pain', 'Justin Bieber', 'Selena Gomez', 'Halsey', 'Khalid']) {
+    assert.ok(VOCAL_PRESETS.some((p) => p.artist === artist), `missing preset ${artist}`);
+  }
+  const ids = new Set<string>();
+  for (const preset of VOCAL_PRESETS) {
+    assert.ok(!ids.has(preset.id), `duplicate preset ${preset.id}`);
+    ids.add(preset.id);
+    assert.ok(VOCAL_PRESET_CATEGORIES.includes(preset.category));
+    assert.ok(preset.description.length > 10);
+    assert.ok(preset.tune.strength >= 0 && preset.tune.strength <= 1);
+    assert.ok(preset.tune.retuneMs >= 0 && preset.tune.retuneMs <= 150);
+    assert.ok(preset.tune.humanize >= 0 && preset.tune.humanize <= 1);
+    assert.ok(preset.sends.reverb >= 0 && preset.sends.reverb <= 1);
+    assert.ok(preset.sends.delay >= 0 && preset.sends.delay <= 1);
+    assert.ok(preset.chain.length >= 2);
+    for (const insert of instantiateVocalPreset(preset)) {
+      const def = FX_DEFS[insert.type];
+      assert.ok(def, `unknown fx ${insert.type}`);
+      for (const param of def.params) {
+        const value = insert.params[param.key];
+        assert.ok(value >= param.min && value <= param.max,
+          `${preset.id} ${insert.type}.${param.key}=${value} outside ${param.min}..${param.max}`);
+      }
+    }
+  }
+  assert.equal(findVocalPreset('apply the Travis Scott preset')?.id, 'travis-scott');
+  assert.equal(findVocalPreset('پریست جویس ورلد رو بزن')?.id, 'juice-wrld');
+  // Chat parsing for auto-tune commands FA/EN.
+  const { parseStemChatCommand } = await import('../src/lib/stemChat.ts');
+  assert.equal(parseStemChatCommand('اتوتیون بزن').kind, 'autotune');
+  assert.equal(parseStemChatCommand('auto tune the vocal').kind, 'autotune');
+  const hard = parseStemChatCommand('hard tune');
+  assert.ok(hard.kind === 'autotune' && hard.action === 'harder');
+  const presetCmd = parseStemChatCommand('پریست جویس ورلد رو بزن');
+  assert.ok(presetCmd.kind === 'autotune' && presetCmd.action === 'preset' && presetCmd.presetId === 'juice-wrld');
+  const presetEn = parseStemChatCommand('apply the Travis Scott preset');
+  assert.ok(presetEn.kind === 'autotune' && presetEn.presetId === 'travis-scott');
+}
+
 console.log('pure-logic tests: all passed');
