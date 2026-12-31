@@ -6,6 +6,7 @@ import {
   parseStemChatCommand,
   resolveRegenerate,
   stemChatHelp,
+  type StemChatAutomationCommand,
   type StemChatCommand,
   type StemChatEditCommand,
   type StemChatGpuCommand,
@@ -28,6 +29,10 @@ interface StemChatPanelProps {
   onEditCommand?: (command: StemChatEditCommand) => Promise<string> | string;
   onMixCommand?: (command: Extract<StemChatCommand, { kind: 'mix' }>) => Promise<string> | string;
   onFxCommand?: (command: Extract<StemChatCommand, { kind: 'fx' }>) => Promise<string> | string;
+  /** Automation envelope commands handled by Stems Studio (undoable). */
+  onAutomationCommand?: (command: StemChatAutomationCommand) => Promise<string> | string;
+  /** Chord guidance text that will ride along in the Lego prompt/caption. */
+  chordGuidance?: string;
   activeModel: AceModelSpec;
   apiStatus: 'disconnected' | 'checking' | 'connected' | 'error';
   vramGb: number;
@@ -40,6 +45,7 @@ const EXAMPLES = [
   'وکال رو جدا کن',
   'از ثانیه ۱۰ تا ۲۰ رو حذف کن',
   'پیچ گیتار رو دو نیم‌پرده بالا ببر',
+  'صدای گیتار رو آخرش کم کن',
   'add warm acoustic guitar',
 ];
 
@@ -56,6 +62,8 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
   onEditCommand,
   onMixCommand,
   onFxCommand,
+  onAutomationCommand,
+  chordGuidance,
   activeModel,
   apiStatus,
   vramGb,
@@ -203,6 +211,26 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
     }
     if (command.kind === 'mixer') {
       applyMixer(command);
+      return;
+    }
+    if (command.kind === 'automation') {
+      try {
+        const message = onAutomationCommand ? await onAutomationCommand(command) : null;
+        append({
+          role: 'assistant',
+          text:
+            message ||
+            (command.lang === 'fa'
+              ? 'اتومیشن اینجا قابل اجرا نیست؛ اول یک استم واقعی انتخاب کن.'
+              : 'Automation cannot run here yet; select a real stem first.'),
+        });
+      } catch (err) {
+        append({
+          role: 'assistant',
+          text: err instanceof Error ? err.message : String(err),
+          status: 'error',
+        });
+      }
       return;
     }
     if (command.kind === 'mix' || command.kind === 'fx') {
@@ -416,6 +444,14 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
                 )}
               </div>
             </dl>
+            {chordGuidance && (pending.task === 'lego' || pending.task === 'complete') && (
+              <p className="text-[11px] leading-5 text-[#A1A1AA]">
+                {pending.lang === 'fa'
+                  ? 'راهنمای آکورد (تضمین هارمونی نیست، متن راهنما برای مدل است): '
+                  : 'Chord guidance (steers harmony, not a guarantee): '}
+                <span className="font-mono" dir="ltr">{chordGuidance}</span>
+              </p>
+            )}
             {pending.timingNote && (
               <p className="text-[11px] leading-5 text-[#FCD34D]">
                 {pending.lang === 'fa'

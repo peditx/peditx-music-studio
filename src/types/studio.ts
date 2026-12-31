@@ -57,6 +57,63 @@ export interface StemClip {
   muted?: boolean;
 }
 
+/**
+ * Breakpoint automation (Phase 3). An envelope is a sorted list of
+ * (timeSec, value) points with linear interpolation between them; before
+ * the first point and after the last the value holds. `bypass` keeps the
+ * points but renders the static lane value instead. Empty/absent points
+ * mean the parameter is not automated.
+ * Value ranges: gain/masterGain 0..1.5 (multiplier, 1 = unity),
+ * pan -1..1 (absolute), reverbSend/delaySend 0..1 (absolute send amount,
+ * replacing the static send while the envelope is active).
+ */
+export type AutomationParam = 'gain' | 'pan' | 'reverbSend' | 'delaySend';
+
+export interface AutomationPoint {
+  id: string;
+  timeSec: number;
+  value: number;
+}
+
+export interface AutomationEnvelope {
+  bypass?: boolean;
+  points: AutomationPoint[];
+}
+
+export type StemAutomation = Partial<Record<AutomationParam, AutomationEnvelope>>;
+
+/** Chord track (Phase 3): one chord per bar, model guidance only. */
+export type ChordQuality =
+  | 'maj'
+  | 'min'
+  | '7'
+  | 'maj7'
+  | 'min7'
+  | 'dim'
+  | 'dim7'
+  | 'aug'
+  | 'sus2'
+  | 'sus4'
+  | '6'
+  | 'min6'
+  | '9'
+  | 'add9'
+  | 'm7b5'
+  | '5';
+
+export interface ChordBar {
+  /** 1-based bar number. */
+  bar: number;
+  /** Root note name, e.g. 'C', 'F#', 'Eb'. */
+  root: string;
+  quality: ChordQuality;
+}
+
+export interface ChordProgression {
+  enabled: boolean;
+  bars: ChordBar[];
+}
+
 export interface StemTrack {
   id: string;
   name: string;
@@ -68,13 +125,28 @@ export interface StemTrack {
   muted: boolean;
   solo: boolean;
   clips: StemClip[];
+  /** Legacy demo-lane decoration (bar/value); superseded by `automation`. */
   automationPoints?: { bar: number; value: number }[];
-  /** Real stem audio (backend URL or blob:). Absent = lane only, no audio. */
+  /** Breakpoint envelopes per parameter (Phase 3), rendered live + export. */
+  automation?: StemAutomation;
+  /** Real stem audio (backend URL, local-file:<path>, or blob:). Absent = lane only. */
   customAudioUrl?: string;
+  /** Absolute path when this stem was imported into <install>/imports. */
+  localAudioPath?: string;
   /** How this stem was made (Stem Chat / stem task), for takes and honesty. */
   originTask?: AceTaskType;
   originPrompt?: string;
   takeNumber?: number;
+  /** Microphone take / comp lane (Phase 2 recording). */
+  origin?: 'recording' | 'comp';
+  recording?: {
+    takeNumber: number;
+    recordedAt: string;
+    deviceLabel?: string;
+    latencyMs: number;
+    punchInSec?: number;
+    punchOutSec?: number;
+  };
   /** Auto-mix lane processing (app-side DSP, applied in playback/export). */
   mix?: StemMixSettings;
   /** Reorderable per-lane insert FX chain. */
@@ -213,6 +285,12 @@ export interface GenerationParams {
   targetTrackClasses?: AceTrackClass[];
   /** Full-song context for lego/complete (engine global_caption). */
   globalCaption?: string;
+  /**
+   * Chord progression guidance (Phase 3). Injected into the generation
+   * prompt/caption as text for the model — guidance, not a harmony
+   * guarantee; ACE-Step has no chord-conditioning input.
+   */
+  chordProgression?: ChordProgression;
   audioCoverStrength: number;
   repaintStart: number;
   repaintEnd: number;
@@ -254,6 +332,8 @@ export interface StudioTrack {
   seed: number;
   source: 'preview' | 'api' | 'imported' | 'demo';
   audioUrl?: string;
+  /** Absolute path when imported into <install>/imports (audioUrl is local-file:<path>). */
+  localAudioPath?: string;
   notes?: string;
 }
 

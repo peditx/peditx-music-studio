@@ -25,6 +25,10 @@ export interface EnvProbe {
   install_dir: string;
   data_dir: string;
   checkpoints_dir: string;
+  /** torch+fastapi present in .venv site-packages (false = deps missing). */
+  deps_installed?: boolean;
+  /** Model ids with real weights/config on disk in checkpoints. */
+  downloaded_models?: string[];
 }
 
 export interface ServiceStatus {
@@ -304,5 +308,155 @@ export async function saveBinaryFile(
   return invoke<string | null>('save_binary_file', {
     filename,
     dataBase64: btoa(binary),
+  });
+}
+
+/** Phase 1: named projects / autosave / import (install-folder contained). */
+export interface ProjectFileInfo {
+  name: string;
+  path: string;
+  modified_ms: number;
+  size: number;
+}
+
+export async function writeProjectFile(
+  path: string | null,
+  filename: string,
+  content: string
+): Promise<string | null> {
+  const invoke = await getInvoke();
+  if (!invoke) return null;
+  return invoke<string>('write_project_file', { path, filename, content });
+}
+
+export async function saveProjectAs(
+  filename: string,
+  content: string
+): Promise<string | null> {
+  const invoke = await getInvoke();
+  if (!invoke) return null;
+  return invoke<string | null>('save_project_as', { filename, content });
+}
+
+export async function pickProjectFile(): Promise<{ path: string; content: string } | null> {
+  const invoke = await getInvoke();
+  if (!invoke) return null;
+  return invoke<{ path: string; content: string } | null>('pick_project_file');
+}
+
+export async function readProjectFile(path: string): Promise<string | null> {
+  const invoke = await getInvoke();
+  if (!invoke) return null;
+  return invoke<string>('read_project_file', { path });
+}
+
+export async function listProjectFiles(): Promise<ProjectFileInfo[]> {
+  const invoke = await getInvoke();
+  if (!invoke) return [];
+  return invoke<ProjectFileInfo[]>('list_project_files');
+}
+
+export async function saveAutosave(content: string, keep: number): Promise<string | null> {
+  const invoke = await getInvoke();
+  if (!invoke) return null;
+  return invoke<string>('save_autosave', { content, keep });
+}
+
+export async function listAutosaves(): Promise<ProjectFileInfo[]> {
+  const invoke = await getInvoke();
+  if (!invoke) return [];
+  return invoke<ProjectFileInfo[]>('list_autosaves');
+}
+
+export async function clearAutosaves(): Promise<void> {
+  const invoke = await getInvoke();
+  if (!invoke) return;
+  await invoke('clear_autosaves');
+}
+
+export async function readSessionMarker(): Promise<string | null> {
+  const invoke = await getInvoke();
+  if (!invoke) return null;
+  return invoke<string | null>('read_session_marker');
+}
+
+export async function writeSessionMarker(content: string): Promise<void> {
+  const invoke = await getInvoke();
+  if (!invoke) return;
+  await invoke('write_session_marker', { content });
+}
+
+/** Copy an imported audio File into <install>/imports. Null outside desktop. */
+export async function importAudioFile(
+  file: File,
+  storedName: string
+): Promise<{ path: string; filename: string; size: number } | null> {
+  const invoke = await getInvoke();
+  if (!invoke) return null;
+  return invoke<{ path: string; filename: string; size: number }>('import_audio_file', {
+    filename: storedName,
+    dataBase64: await fileToBase64(file),
+  });
+}
+
+/** Bytes for a local-file: reference inside the install folder. */
+export async function readLocalAudio(
+  path: string
+): Promise<{ bytes: ArrayBuffer; contentType: string } | null> {
+  const invoke = await getInvoke();
+  if (!invoke) return null;
+  const res = await invoke<{
+    ok: boolean;
+    data_base64: string;
+    content_type: string;
+  }>('read_local_audio', { path });
+  if (!res.ok || !res.data_base64) return null;
+  const binary = atob(res.data_base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return { bytes: bytes.buffer, contentType: res.content_type || 'audio/wav' };
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Phase 2: save a microphone take / comp WAV into
+ * <install>/recordings. Null outside desktop (caller falls back to a
+ * session blob: URL and says so honestly).
+ */
+export async function saveRecordingFile(
+  filename: string,
+  bytes: Uint8Array
+): Promise<{ path: string; filename: string; size: number } | null> {
+  const invoke = await getInvoke();
+  if (!invoke) return null;
+  return invoke<{ path: string; filename: string; size: number }>(
+    'save_recording_file',
+    { filename, dataBase64: bytesToBase64(bytes) }
+  );
+}
+
+/**
+ * Phase 2: export several files (all stems) into one folder picked
+ * in the native dialog (defaults to <install>/outputs). Returns the
+ * written paths, null when cancelled or outside desktop.
+ */
+export async function saveFilesToFolder(
+  files: { filename: string; bytes: Uint8Array }[]
+): Promise<string[] | null> {
+  const invoke = await getInvoke();
+  if (!invoke) return null;
+  return invoke<string[] | null>('save_files_to_folder', {
+    files: files.map((f) => ({
+      filename: f.filename,
+      data_base64: bytesToBase64(f.bytes),
+    })),
   });
 }

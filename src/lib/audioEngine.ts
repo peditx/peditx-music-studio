@@ -1,12 +1,14 @@
 import type {
   AceTrackClass,
+  AutomationEnvelope,
   FxBusSettings,
   MasterSettings,
   StemTrack,
   StudioTrack,
   SynthEffects,
 } from '../types/studio';
-import { aceFetchBinary } from './tauriBridge';
+import { aceFetchBinary, readLocalAudio } from './tauriBridge';
+import { localFilePath } from './audioImport';
 import {
   clipTimelineDuration,
   clipTimelineEnd,
@@ -26,6 +28,11 @@ import {
 import { masterNormalizationGainDb } from './autoMix';
 import { buildInsertChain, buildMasterChain, buildSendBuses, type SendBuses } from './fxGraph';
 import { defaultFxBusSettings } from './fx';
+import {
+  envelopeIsActive,
+  scheduleEnvelope,
+  stemHasActiveAutomation,
+} from './automation';
 
 const NOTE_FREQS: Record<string, number> = {
   C: 261.63,
@@ -90,6 +97,9 @@ class StudioAudioEngine {
   private glueComp: DynamicsCompressorNode | null = null;
   private limiterComp: DynamicsCompressorNode | null = null;
   private masterSettings: MasterSettings | null = null;
+  /** Master-gain breakpoint envelope for the active track (Phase 3). */
+  private masterAutomation: AutomationEnvelope | null = null;
+  private masterAutoGain: GainNode | null = null;
   private fxBusSettings: FxBusSettings = defaultFxBusSettings();
   private liveBuses: SendBuses | null = null;
 
@@ -175,7 +185,11 @@ class StudioAudioEngine {
       this.masterEqLow.connect(this.masterEqHigh);
       this.masterEqHigh.connect(this.glueComp);
       this.glueComp.connect(this.limiterComp);
-      this.limiterComp.connect(this.masterGain);
+      // Dedicated node so master automation never fights the user's
+      // master level / normalization gain on masterGain.
+      this.masterAutoGain = this.ctx.createGain();
+      this.limiterComp.connect(this.masterAutoGain);
+      this.masterAutoGain.connect(this.masterGain);
       this.applyMasterSettingsToNodes();
 
       this.filter.connect(this.masterEqLow);
@@ -222,6 +236,31 @@ class StudioAudioEngine {
   public setMasterSettings(settings: MasterSettings | null) {
     this.masterSettings = settings;
     this.applyMasterSettingsToNodes();
+  }
+
+  public setMasterAutomation(envelope: AutomationEnvelope | null) {
+    this.masterAutomation = envelope;
+    if (this.playing && this.stemMode && this.activeTrack) {
+      void this.scheduleStemPlayback(this.activeTrack, this.currentTime);
+    } else if (this.playing && this.ctx) {
+      this.scheduleMasterAutomationAt(this.ctx.currentTime, this.currentTime);
+    }
+  }
+
+  /** (Re)schedule the master envelope from a timeline offset. */
+  private scheduleMasterAutomationAt(ctxTime: number, startOffsetSec: number) {
+    if (!this.ctx || !this.masterAutoGain) return;
+    const param = this.masterAutoGain.gain;
+    param.cancelScheduledValues(this.ctx.currentTime);
+    if (
+      !scheduleEnvelope(param, this.masterAutomation || undefined, {
+        ctxTimeAtOffset: ctxTime,
+        startOffsetSec,
+        fallback: 1,
+      })
+    ) {
+      param.setValueAtTime(1, this.ctx.currentTime);
+    }
   }
 
   public setFxBusSettings(settings: FxBusSettings) {
@@ -278,6 +317,18 @@ class StudioAudioEngine {
     if (url.startsWith('blob:') || url.startsWith('data:')) return url;
     const cached = this.blobCache.get(url);
     if (cached) return cached;
+    // Imported audio copied into <install>/imports (local-file:<path>):
+    // read the bytes through Rust, restricted to the install folder.
+    const localPath = localFilePath(url);
+    if (localPath) {
+      const fetched = await readLocalAudio(localPath).catch(() => null);
+      if (!fetched) return url;
+      const blobUrl = URL.createObjectURL(
+        new Blob([fetched.bytes], { type: fetched.contentType })
+      );
+      this.blobCache.set(url, blobUrl);
+      return blobUrl;
+    }
     try {
       const parsed = new URL(url);
       const path = `${parsed.pathname}${parsed.search}`;
@@ -375,15 +426,26 @@ class StudioAudioEngine {
     for (const stem of this.activeTrack.stems) {
       const node = this.stemGainNodes.get(stem.id) || this.stemEls.get(stem.id);
       if (!node) continue;
-      node.gain.gain.value = buildStemGain(stem, anySolo);
-      node.pan.pan.value = Math.max(-1, Math.min(1, stem.pan));
+      // Automated params are owned by their scheduled ramps; a volume/pan
+      // change on such a lane reschedules instead (see updateStems).
+      if (!envelopeIsActive(stem.automation?.gain)) {
+        node.gain.gain.value = buildStemGain(stem, anySolo);
+      }
+      if (!envelopeIsActive(stem.automation?.pan)) {
+        node.pan.pan.value = Math.max(-1, Math.min(1, stem.pan));
+      }
     }
   }
 
   public updateStems(stems: StemTrack[]) {
     if (!this.activeTrack) return;
     const signature = JSON.stringify(
-      stems.map((s) => [s.id, s.customAudioUrl, s.clips, s.mix, s.fxChain, s.sends])
+      stems.map((s) => [
+        s.id, s.customAudioUrl, s.clips, s.mix, s.fxChain, s.sends, s.automation,
+        // Static values feed the automation scale/fallback, so changing
+        // them on an automated lane must reschedule the ramps.
+        stemHasActiveAutomation(s) ? [s.volume, s.pan, s.muted, s.solo] : null,
+      ])
     );
     const structuralChange = signature !== this.stemSignature;
     this.activeTrack = { ...this.activeTrack, stems };
@@ -450,12 +512,12 @@ class StudioAudioEngine {
     return buffer;
   }
 
-  private laneChain(ctx: BaseAudioContext, stem: StemTrack, destination: AudioNode, buses?: SendBuses) {
+  private laneChain(ctx: BaseAudioContext, stem: StemTrack, destination: AudioNode, buses?: SendBuses, withFx = true) {
     const gain = ctx.createGain();
     const pan = ctx.createStereoPanner();
-    pan.pan.value = Math.max(-1, Math.min(1, stem.pan));
+    pan.pan.value = withFx ? Math.max(-1, Math.min(1, stem.pan)) : 0;
     let head: AudioNode = gain;
-    const mix = stem.mix;
+    const mix = withFx ? stem.mix : undefined;
     if (mix && !this.masterSettings?.bypass) {
       if (mix.highPassHz > 0) {
         const hp = ctx.createBiquadFilter();
@@ -491,26 +553,27 @@ class StudioAudioEngine {
       head = comp;
     }
     // Per-lane insert rack (reorderable, bypassable) after auto-mix EQ/comp.
-    const inserts = buildInsertChain(ctx, stem.fxChain || []);
+    const inserts = buildInsertChain(ctx, withFx ? stem.fxChain || [] : []);
     head.connect(inserts.input);
     head = inserts.output;
-    if (buses && stem.sends) {
-      if (stem.sends.reverb > 0) {
-        const send = ctx.createGain();
-        send.gain.value = stem.sends.reverb;
-        head.connect(send);
-        send.connect(buses.reverbInput);
-      }
-      if (stem.sends.delay > 0) {
-        const send = ctx.createGain();
-        send.gain.value = stem.sends.delay;
-        head.connect(send);
-        send.connect(buses.delayInput);
-      }
+    // Send nodes always exist when buses do, so send automation can
+    // raise a send from a static 0. Without FX there are no sends at all.
+    const sendGains: { reverb?: GainNode; delay?: GainNode } = {};
+    if (buses && withFx) {
+      const reverbSend = ctx.createGain();
+      reverbSend.gain.value = stem.sends?.reverb ?? 0;
+      head.connect(reverbSend);
+      reverbSend.connect(buses.reverbInput);
+      sendGains.reverb = reverbSend;
+      const delaySend = ctx.createGain();
+      delaySend.gain.value = stem.sends?.delay ?? 0;
+      head.connect(delaySend);
+      delaySend.connect(buses.delayInput);
+      sendGains.delay = delaySend;
     }
     head.connect(pan);
     pan.connect(destination);
-    return { gain, pan, gateGains: inserts.gateGains };
+    return { gain, pan, gateGains: inserts.gateGains, sendGains };
   }
 
   /**
@@ -556,8 +619,23 @@ class StudioAudioEngine {
       if (!source) continue;
       const clips = normalizeClips(stem.clips, source.duration);
       end = Math.max(end, timelineDuration(clips));
-      const { gain, pan, gateGains } = this.laneChain(ctx, stem, this.filter, buses);
-      gain.gain.value = buildStemGain(stem, anySolo);
+      const { gain, pan, gateGains, sendGains } = this.laneChain(ctx, stem, this.filter, buses);
+      const laneGain = buildStemGain(stem, anySolo);
+      gain.gain.value = laneGain;
+      // Breakpoint automation, same scheduleEnvelope math as export.
+      const autoOpts = { ctxTimeAtOffset: startCtx, startOffsetSec: startOffset };
+      scheduleEnvelope(gain.gain, stem.automation?.gain, { ...autoOpts, scale: laneGain, fallback: 1 });
+      scheduleEnvelope(pan.pan, stem.automation?.pan, { ...autoOpts, fallback: stem.pan });
+      if (sendGains.reverb) {
+        scheduleEnvelope(sendGains.reverb.gain, stem.automation?.reverbSend, {
+          ...autoOpts, fallback: stem.sends?.reverb ?? 0,
+        });
+      }
+      if (sendGains.delay) {
+        scheduleEnvelope(sendGains.delay.gain, stem.automation?.delaySend, {
+          ...autoOpts, fallback: stem.sends?.delay ?? 0,
+        });
+      }
       this.stemGainNodes.set(stem.id, { gain, pan });
       for (const clip of clips) {
         if (clip.muted) continue;
@@ -632,9 +710,13 @@ class StudioAudioEngine {
         this.scheduledSources.push(src);
       }
     }
+    this.scheduleMasterAutomationAt(startCtx, startOffset);
     this.timelineEndSec = end;
     this.stemSignature = JSON.stringify(
-      track.stems.map((s) => [s.id, s.customAudioUrl, s.clips, s.mix, s.fxChain, s.sends])
+      track.stems.map((s) => [
+        s.id, s.customAudioUrl, s.clips, s.mix, s.fxChain, s.sends, s.automation,
+        stemHasActiveAutomation(s) ? [s.volume, s.pan, s.muted, s.solo] : null,
+      ])
     );
     return true;
   }
@@ -659,6 +741,9 @@ class StudioAudioEngine {
         this.audioEl.currentTime = this.currentTime;
       } catch {
         // Ignore seek error before metadata loads
+      }
+      if (this.playing && this.ctx) {
+        this.scheduleMasterAutomationAt(this.ctx.currentTime, this.currentTime);
       }
     }
     this.onTimeUpdate?.(this.currentTime, false);
@@ -718,6 +803,9 @@ class StudioAudioEngine {
           return;
         }
       }
+      if (this.ctx && this.routedEls.has(el)) {
+        this.scheduleMasterAutomationAt(this.ctx.currentTime, this.currentTime);
+      }
       this.startProgressLoop();
       return;
     }
@@ -741,6 +829,10 @@ class StudioAudioEngine {
 
   public pause() {
     this.playing = false;
+    if (this.ctx && this.masterAutoGain) {
+      this.masterAutoGain.gain.cancelScheduledValues(this.ctx.currentTime);
+      this.masterAutoGain.gain.setValueAtTime(1, this.ctx.currentTime);
+    }
     if (this.audioEl) {
       this.audioEl.pause();
     }
@@ -1059,11 +1151,15 @@ class StudioAudioEngine {
   public async renderMixChannels(
     track: StudioTrack,
     master: MasterSettings | null,
-    includeMasterNormalization = true
+    includeMasterNormalization = true,
+    options?: { withFx?: boolean; stems?: StemTrack[]; forceGain?: boolean; masterAutomation?: boolean }
   ): Promise<{ channels: Float32Array[]; sampleRate: number; analysis: AudioAnalysis }> {
+    const withFx = options?.withFx !== false;
     const anySolo = track.stems.some((s) => s.solo);
-    const audible = track.stems.filter(
-      (s) => s.customAudioUrl && buildStemGain(s, anySolo) > 0
+    const audible = (options?.stems || track.stems).filter(
+      (s) =>
+        s.customAudioUrl &&
+        (options?.forceGain || buildStemGain(s, anySolo) > 0)
     );
     if (!audible.length) {
       throw new Error('No real stem audio to mix. Extract or import stems first.');
@@ -1083,7 +1179,16 @@ class StudioAudioEngine {
     const tailSec = 2.5;
     const frames = Math.ceil((duration + tailSec) * sampleRate);
     const off = new OfflineAudioContext(2, frames, sampleRate);
-    const masterInput = buildMasterChain(off, master, off.destination);
+    // Master-gain automation sits after the master chain, exactly like
+    // live playback. Single-stem exports opt out (mix-level move).
+    const masterAuto = off.createGain();
+    masterAuto.connect(off.destination);
+    if (options?.masterAutomation !== false) {
+      scheduleEnvelope(masterAuto.gain, this.masterAutomation || undefined, {
+        ctxTimeAtOffset: 0, startOffsetSec: 0, fallback: 1,
+      });
+    }
+    const masterInput = buildMasterChain(off, master, masterAuto);
     const buses = buildSendBuses(off, this.fxBusSettings, track.bpm, masterInput);
     const vocalStem = audible.find((s) => s.trackClass === 'vocals' && decoded.has(s.id));
     const vocalEnvelope = vocalStem
@@ -1099,8 +1204,24 @@ class StudioAudioEngine {
     for (const stem of audible) {
       const source = decoded.get(stem.id)!;
       const clips = normalizeClips(stem.clips, source.duration);
-      const { gain, gateGains } = this.laneChain(off, stem, masterInput, buses);
-      gain.gain.value = buildStemGain(stem, anySolo);
+      const { gain, pan, gateGains, sendGains } = this.laneChain(off, stem, masterInput, buses, withFx);
+      const laneGain = options?.forceGain && !withFx ? 1 : buildStemGain(stem, anySolo);
+      gain.gain.value = laneGain;
+      if (withFx) {
+        const autoOpts = { ctxTimeAtOffset: 0, startOffsetSec: 0 };
+        scheduleEnvelope(gain.gain, stem.automation?.gain, { ...autoOpts, scale: laneGain, fallback: 1 });
+        scheduleEnvelope(pan.pan, stem.automation?.pan, { ...autoOpts, fallback: stem.pan });
+        if (sendGains.reverb) {
+          scheduleEnvelope(sendGains.reverb.gain, stem.automation?.reverbSend, {
+            ...autoOpts, fallback: stem.sends?.reverb ?? 0,
+          });
+        }
+        if (sendGains.delay) {
+          scheduleEnvelope(sendGains.delay.gain, stem.automation?.delaySend, {
+            ...autoOpts, fallback: stem.sends?.delay ?? 0,
+          });
+        }
+      }
       for (const clip of clips) {
         if (clip.muted) continue;
         const buffer = this.processedSegmentBuffer(off, stem, clip, source);
@@ -1120,7 +1241,7 @@ class StudioAudioEngine {
           clipGain.gain.setValueAtTime(clip.gain, clipEnd - clip.fadeOutSec);
           clipGain.gain.linearRampToValueAtTime(0, clipEnd);
         }
-        const duckDb = stem.mix?.duckDb || 0;
+        const duckDb = withFx ? stem.mix?.duckDb || 0 : 0;
         if (duckDb > 0 && vocalEnvelope.length && stem.trackClass !== 'vocals') {
           vocalEnvelope.forEach((level, i) => {
             const timelineSec = i * 0.1;
@@ -1170,6 +1291,48 @@ class StudioAudioEngine {
       channels = applyLookaheadLimiter(channels, master.ceilingDbTp, sampleRate).map((ch) => new Float32Array(ch));
     }
     return { channels, sampleRate, analysis: analyzeChannels(channels, sampleRate) };
+  }
+
+  /**
+   * Render one stem lane's edited timeline for stem export.
+   * withFx: lane gain/pan, auto-mix, inserts and sends applied.
+   * Without FX: edited clips only, unity gain, centered.
+   */
+  public async renderStemChannels(
+    track: StudioTrack,
+    stem: StemTrack,
+    withFx: boolean
+  ): Promise<{ channels: Float32Array[]; sampleRate: number }> {
+    if (!stem.customAudioUrl) {
+      throw new Error(`Stem "${stem.name}" has no audio to export.`);
+    }
+    const { channels, sampleRate } = await this.renderMixChannels(
+      track,
+      null,
+      false,
+      { withFx, stems: [stem], forceGain: true, masterAutomation: false }
+    );
+    return { channels, sampleRate };
+  }
+
+  /** Decode any stem/track audio reference to channels (comp render). */
+  public async decodeChannels(
+    url: string
+  ): Promise<{ channels: Float32Array[]; sampleRate: number } | null> {
+    const bytes = await this.fetchAudioBytes(url);
+    if (!bytes) return null;
+    const ctx = this.ensureContext();
+    try {
+      const buffer = await ctx.decodeAudioData(bytes.slice(0));
+      return {
+        channels: Array.from({ length: buffer.numberOfChannels }, (_, ch) =>
+          new Float32Array(buffer.getChannelData(ch))
+        ),
+        sampleRate: buffer.sampleRate,
+      };
+    } catch {
+      return null;
+    }
   }
 
   public async analyzeMix(

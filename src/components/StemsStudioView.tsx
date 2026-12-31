@@ -18,6 +18,9 @@ import { TRACK_CLASSES, formatDawTimecode } from '../data/aceCatalog';
 import type {
   AceTrackClass,
   AceModelSpec,
+  AutomationEnvelope,
+  AutomationParam,
+  ChordProgression,
   FxBusSettings,
   FxPreset,
   FxType,
@@ -28,7 +31,25 @@ import type {
   SynthEffects,
 } from '../types/studio';
 import { StemChatPanel } from './StemChatPanel';
+import { AutomationLane } from './AutomationLane';
+import { ChordTrackEditor } from './ChordTrackEditor';
+import {
+  buildEndRampEnvelope,
+  buildStartRampEnvelope,
+  buildSweepEnvelope,
+  envelopeIsActive,
+  formatAutomationValue,
+  sampleEnvelope,
+  setEnvelopeBypass,
+  staticParamValue,
+  withStemEnvelope,
+  AUTOMATION_PARAMS,
+  AUTOMATION_RANGES,
+} from '../lib/automation';
+import { RecordPanel } from './RecordPanel';
+import { ExportDialog } from './ExportDialog';
 import type {
+  StemChatAutomationCommand,
   StemChatCommand,
   StemChatEditCommand,
   StemChatMessage,
@@ -105,6 +126,14 @@ interface StemsStudioViewProps {
   fxUserPresets: FxPreset[];
   onFxUserPresetsChange: (presets: FxPreset[]) => void;
   onExportMix: (withMaster?: boolean) => Promise<void>;
+  /** Master-gain automation envelope for the active track (Phase 3). */
+  masterAutomation?: AutomationEnvelope;
+  onMasterAutomationChange: (envelope: AutomationEnvelope | undefined) => void;
+  /** Chord progression for the active track (Phase 3, Lego guidance). */
+  chordProgression?: ChordProgression;
+  onChordProgressionChange: (progression: ChordProgression | undefined) => void;
+  /** Effective Lego chord guidance (track progression, else Create's). */
+  chordGuidance?: string;
   onImportStemFile: (file: File) => void;
   onNotify: (msg: string) => void;
 }
@@ -145,6 +174,11 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   fxUserPresets,
   onFxUserPresetsChange,
   onExportMix,
+  masterAutomation,
+  onMasterAutomationChange,
+  chordProgression,
+  onChordProgressionChange,
+  chordGuidance,
   onImportStemFile,
   onNotify,
 }) => {
@@ -157,11 +191,21 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   const [exporting, setExporting] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [chatOpen, setChatOpen] = useState(true);
+  const [recordOpen, setRecordOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const [selection, setSelection] = useState<{ start: number; end: number } | null>(null);
   const [selectedClipId, setSelectedClipId] = useState<string>('');
   const [clipboard, setClipboard] = useState<NormalizedClip[]>([]);
-  const [undoStack, setUndoStack] = useState<StemTrack[][]>([]);
-  const [redoStack, setRedoStack] = useState<StemTrack[][]>([]);
+  // Undo snapshots carry stems + master automation together, so envelope
+  // edits (lane and master) undo through the same stack as clip edits.
+  type UndoSnapshot = { stems: StemTrack[]; masterAutomation?: AutomationEnvelope };
+  const [undoStack, setUndoStack] = useState<UndoSnapshot[]>([]);
+  const [redoStack, setRedoStack] = useState<UndoSnapshot[]>([]);
+  const [automationOpen, setAutomationOpen] = useState(false);
+  const [automationParam, setAutomationParam] = useState<AutomationParam | 'masterGain'>('gain');
+  const [chordsOpen, setChordsOpen] = useState(false);
+  const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const automationScrollRef = useRef<HTMLDivElement | null>(null);
   const [mixReport, setMixReport] = useState<AutoMixChange[] | null>(null);
   const [mixBusy, setMixBusy] = useState(false);
   const [newFxType, setNewFxType] = useState<FxType>('eq4');
@@ -202,35 +246,48 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   const cloneStems = (stems: StemTrack[]): StemTrack[] =>
     JSON.parse(JSON.stringify(stems)) as StemTrack[];
 
-  /** Every edit/mixer/auto-mix/FX change goes through here so undo works. */
+  const snapshotNow = useCallback(
+    (): UndoSnapshot => ({
+      stems: cloneStems(activeTrack.stems),
+      masterAutomation: masterAutomation
+        ? (JSON.parse(JSON.stringify(masterAutomation)) as AutomationEnvelope)
+        : undefined,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeTrack.stems, masterAutomation]
+  );
+
+  /** Every edit/mixer/auto-mix/FX/automation change goes through here so undo works. */
   const commitStems = useCallback(
     (next: StemTrack[]) => {
-      setUndoStack((prev) => [...prev.slice(-49), cloneStems(activeTrack.stems)]);
+      setUndoStack((prev) => [...prev.slice(-49), snapshotNow()]);
       setRedoStack([]);
       onUpdateStems(next);
     },
-    [activeTrack.stems, onUpdateStems]
+    [snapshotNow, onUpdateStems]
   );
 
   const undo = useCallback(() => {
     setUndoStack((prev) => {
       if (!prev.length) return prev;
       const previous = prev[prev.length - 1];
-      setRedoStack((r) => [...r, cloneStems(activeTrack.stems)]);
-      onUpdateStems(previous);
+      setRedoStack((r) => [...r, snapshotNow()]);
+      onUpdateStems(previous.stems);
+      onMasterAutomationChange(previous.masterAutomation);
       return prev.slice(0, -1);
     });
-  }, [activeTrack.stems, onUpdateStems]);
+  }, [snapshotNow, onUpdateStems, onMasterAutomationChange]);
 
   const redo = useCallback(() => {
     setRedoStack((prev) => {
       if (!prev.length) return prev;
       const next = prev[prev.length - 1];
-      setUndoStack((u) => [...u, cloneStems(activeTrack.stems)]);
-      onUpdateStems(next);
+      setUndoStack((u) => [...u, snapshotNow()]);
+      onUpdateStems(next.stems);
+      onMasterAutomationChange(next.masterAutomation);
       return prev.slice(0, -1);
     });
-  }, [activeTrack.stems, onUpdateStems]);
+  }, [snapshotNow, onUpdateStems, onMasterAutomationChange]);
 
   const stemClips = (stem: StemTrack): NormalizedClip[] =>
     normalizeClips(stem.clips, activeTrack.duration || 0);
@@ -557,6 +614,165 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
     }
   };
 
+  // --- Automation envelopes (Phase 3) ---
+  const applyEnvelopePreview = (envelope: AutomationEnvelope) => {
+    if (automationParam === 'masterGain') {
+      onMasterAutomationChange(envelope.points.length ? envelope : undefined);
+      return;
+    }
+    if (!selectedStem) return;
+    onUpdateStems(
+      activeTrack.stems.map((x) =>
+        x.id === selectedStem.id ? withStemEnvelope(x, automationParam, envelope) : x
+      )
+    );
+  };
+
+  const applyEnvelopeCommit = (
+    envelope: AutomationEnvelope,
+    original: AutomationEnvelope | undefined
+  ) => {
+    // Undo snapshot = state with the pre-gesture envelope restored.
+    if (automationParam === 'masterGain') {
+      setUndoStack((prev) => [
+        ...prev.slice(-49),
+        { stems: cloneStems(activeTrack.stems), masterAutomation: original },
+      ]);
+      setRedoStack([]);
+      onMasterAutomationChange(envelope.points.length ? envelope : undefined);
+      return;
+    }
+    if (!selectedStem) return;
+    const originalStems = activeTrack.stems.map((x) =>
+      x.id === selectedStem.id ? withStemEnvelope(x, automationParam, original) : x
+    );
+    setUndoStack((prev) => [
+      ...prev.slice(-49),
+      { stems: cloneStems(originalStems), masterAutomation },
+    ]);
+    setRedoStack([]);
+    onUpdateStems(
+      activeTrack.stems.map((x) =>
+        x.id === selectedStem.id ? withStemEnvelope(x, automationParam, envelope) : x
+      )
+    );
+  };
+
+  // --- Chat: automation commands ---
+  const handleChatAutomation = async (
+    command: StemChatAutomationCommand
+  ): Promise<string> => {
+    const fa = command.lang === 'fa';
+    const stem = targetStem(command.instruments) || selectedStem;
+    if (!stem) {
+      return fa
+        ? 'استیمی برای اتومیشن پیدا نکردم؛ اول یک استم واقعی بساز یا انتخاب کن.'
+        : 'No stem to automate; create or select a real stem first.';
+    }
+    const duration = activeTrack.duration || 0;
+    if (!duration) {
+      return fa ? 'طول ترک مشخص نیست.' : 'Track duration is unknown.';
+    }
+    const param = command.param;
+    const existing = stem.automation?.[param];
+    const staticValue = staticParamValue(stem, param);
+    const fadeSec = command.fadeSec && command.fadeSec > 0 ? command.fadeSec : 8;
+    const name = stem.name;
+    const paramLabel = AUTOMATION_RANGES[param].label;
+    const commitEnvelope = (envelope: AutomationEnvelope | undefined) => {
+      commitStems(
+        activeTrack.stems.map((x) => (x.id === stem.id ? withStemEnvelope(x, param, envelope) : x))
+      );
+      setAutomationParam(param);
+      setAutomationOpen(true);
+      setSelectedStemId(stem.id);
+    };
+
+    switch (command.action) {
+      case 'fade_out_end': {
+        const envelope = buildEndRampEnvelope(existing, param, duration, {
+          fadeSec,
+          fromValue: param === 'gain' ? 1 : staticValue,
+          toValue: 0,
+        });
+        commitEnvelope(envelope);
+        return fa
+          ? `اتومیشن ${paramLabel} برای ${name}: از ثانیه‌ی ${(duration - Math.min(fadeSec, duration)).toFixed(0)} تا آخر کم می‌شود و به صفر می‌رسد. با «برگردون» قابل برگشت است.`
+          : `${paramLabel} automation on ${name}: ramps down over the last ${Math.min(fadeSec, duration).toFixed(0)}s to zero. Say "undo" to revert.`;
+      }
+      case 'ramp_up_end': {
+        const from = param === 'gain' ? 1 : staticValue;
+        const to = param === 'gain' ? Math.min(1.5, from + 0.4) : Math.min(1, from + 0.35);
+        const envelope = buildEndRampEnvelope(existing, param, duration, {
+          fadeSec,
+          fromValue: from,
+          toValue: to,
+        });
+        commitEnvelope(envelope);
+        return fa
+          ? `اتومیشن ${paramLabel} برای ${name}: آخرش تا ${formatAutomationValue(param, to)} بالا می‌رود.`
+          : `${paramLabel} automation on ${name}: rises to ${formatAutomationValue(param, to)} at the end.`;
+      }
+      case 'fade_in_start': {
+        const to = param === 'gain' ? 1 : staticValue > 0 ? staticValue : 0.3;
+        const envelope = buildStartRampEnvelope(existing, param, duration, {
+          fadeSec,
+          fromValue: 0,
+          toValue: to,
+        });
+        commitEnvelope(envelope);
+        return fa
+          ? `اتومیشن ${paramLabel} برای ${name}: از صفر شروع می‌شود و در ${Math.min(fadeSec, duration).toFixed(0)} ثانیه به ${formatAutomationValue(param, to)} می‌رسد.`
+          : `${paramLabel} automation on ${name}: fades in from zero over ${Math.min(fadeSec, duration).toFixed(0)}s.`;
+      }
+      case 'pan_sweep':
+      case 'pan_left':
+      case 'pan_right': {
+        const from = command.action === 'pan_sweep' ? -0.8 : stem.pan;
+        const to = command.action === 'pan_left' ? -0.7 : 0.7;
+        commitEnvelope(buildSweepEnvelope('pan', duration, from, to));
+        return fa
+          ? `پن ${name} از ${formatAutomationValue('pan', from)} به ${formatAutomationValue('pan', to)} حرکت می‌کند.`
+          : `${name} pan sweeps ${formatAutomationValue('pan', from)} to ${formatAutomationValue('pan', to)}.`;
+      }
+      case 'clear_automation': {
+        if (param !== 'gain') {
+          commitEnvelope(undefined);
+          return fa
+            ? `اتومیشن ${paramLabel}ی ${name} حذف شد.`
+            : `Cleared ${paramLabel} automation on ${name}.`;
+        }
+        commitStems(
+          activeTrack.stems.map((x) => (x.id === stem.id ? { ...x, automation: undefined } : x))
+        );
+        return fa
+          ? `همه‌ی اتومیشن‌های ${name} حذف شد.`
+          : `Cleared all automation on ${name}.`;
+      }
+      case 'bypass_automation': {
+        if (param !== 'gain' && existing) {
+          commitEnvelope(setEnvelopeBypass(existing, true));
+        } else {
+          commitStems(
+            activeTrack.stems.map((x) => {
+              if (x.id !== stem.id || !x.automation) return x;
+              const automation = { ...x.automation };
+              for (const key of AUTOMATION_PARAMS) {
+                if (automation[key]) automation[key] = setEnvelopeBypass(automation[key], true);
+              }
+              return { ...x, automation };
+            })
+          );
+        }
+        return fa
+          ? `اتومیشن ${name} بایپس شد؛ نقطه‌ها ماندند و مقدار ثابت پخش می‌شود.`
+          : `${name} automation bypassed; points kept, static values render.`;
+      }
+      default:
+        return fa ? 'این دستور اتومیشن را نفهمیدم.' : 'I did not understand that automation command.';
+    }
+  };
+
   const editMainTrackAsStem = () => {
     if (!activeTrack.audioUrl) return;
     const stem: StemTrack = {
@@ -702,7 +918,10 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       if (drag) {
-        setUndoStack((prev) => [...prev.slice(-49), drag.original]);
+        setUndoStack((prev) => [
+          ...prev.slice(-49),
+          { stems: drag.original, masterAutomation },
+        ]);
         setRedoStack([]);
       }
     };
@@ -832,6 +1051,18 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
 
           <button
             type="button"
+            onClick={() => setRecordOpen((v) => !v)}
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+              recordOpen
+                ? 'bg-[#E5484D]/20 border-[#E5484D]/50 text-white'
+                : 'bg-white/[0.04] border-white/[0.08] text-[#7E7E87] hover:text-white'
+            }`}
+            title="Record microphone takes over this track"
+          >
+            ● Record
+          </button>
+          <button
+            type="button"
             onClick={() => setChatOpen((v) => !v)}
             className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
               chatOpen
@@ -843,9 +1074,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => {
-              void handleExport();
-            }}
+            onClick={() => setExportOpen(true)}
             disabled={exporting || realStemCount === 0}
             title={
               realStemCount === 0
@@ -855,10 +1084,32 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-semibold bg-[#F4F4F5] hover:bg-white text-[#09090B] transition-colors whitespace-nowrap disabled:opacity-40"
           >
             <Download className="w-3.5 h-3.5" />
-            {exporting ? 'Rendering...' : `Export Mix (${realStemCount} real)`}
+            {`Export (${realStemCount} real)`}
           </button>
         </div>
       </header>
+
+      {recordOpen && (
+        <RecordPanel
+          activeTrack={activeTrack}
+          selection={selection}
+          currentTime={currentTime}
+          isPlaying={isPlaying}
+          secPerBar={secPerBar}
+          onSeek={onSeek}
+          onTogglePlay={onTogglePlay}
+          onCommitStems={commitStems}
+          onNotify={onNotify}
+        />
+      )}
+      {exportOpen && (
+        <ExportDialog
+          activeTrack={activeTrack}
+          masterSettings={masterSettings}
+          onClose={() => setExportOpen(false)}
+          onNotify={onNotify}
+        />
+      )}
 
       {isDemo && (
         <div className="px-4 py-2 bg-[#F59E0B]/10 border-b border-[#F59E0B]/30 text-xs text-[#FCD34D]">
@@ -931,7 +1182,40 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
             Edit Main Track
           </button>
         )}
+        <span className="w-px h-4 bg-white/10 mx-1" />
+        <button
+          type="button"
+          onClick={() => setAutomationOpen((v) => !v)}
+          className={`px-2 py-1 rounded ${automationOpen ? 'bg-white/[0.14] text-white border border-white/25' : 'bg-white/[0.06]'}`}
+          title="Breakpoint automation: lane gain/pan/sends + master gain"
+        >
+          Automation
+        </button>
+        <button
+          type="button"
+          onClick={() => setChordsOpen((v) => !v)}
+          className={`px-2 py-1 rounded ${chordsOpen ? 'bg-white/[0.14] text-white border border-white/25' : 'bg-white/[0.06]'}`}
+          title="Chord progression guidance for Lego/Complete prompts"
+        >
+          Chords{chordProgression?.enabled && chordProgression.bars.length ? ` (${chordProgression.bars.length})` : ''}
+        </button>
+        <span className="text-[11px] text-[#71717A] font-mono tabular-nums">
+          {activeTrack.keyScale} · {activeTrack.bpm} BPM
+        </span>
       </div>
+
+      {chordsOpen && (
+        <div className="px-4 py-2 bg-[#0F0F11] border-b border-white/[0.08] shrink-0">
+          <ChordTrackEditor
+            progression={chordProgression}
+            onChange={onChordProgressionChange}
+            keyScale={activeTrack.keyScale}
+            bpm={activeTrack.bpm}
+            appliesTo="the Stem Chat Lego/Complete prompt and caption"
+            compact
+          />
+        </div>
+      )}
 
       <div className="flex flex-1 min-h-0 overflow-hidden">
       <div className="flex flex-col flex-1 min-w-0 min-h-0">
@@ -1013,7 +1297,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
           <input
             ref={fileRef}
             type="file"
-            accept="audio/*"
+            accept=".wav,.mp3,.flac,.ogg,.m4a"
             className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -1199,7 +1483,16 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
           </div>
 
           {/* Scrollable Bars + Colored Audio Clips Timeline */}
-          <div className="flex-1 overflow-auto relative daw-timeline-bg">
+          <div
+            ref={timelineScrollRef}
+            onScroll={(e) => {
+              const el = automationScrollRef.current;
+              if (el && Math.abs(el.scrollLeft - e.currentTarget.scrollLeft) > 1) {
+                el.scrollLeft = e.currentTarget.scrollLeft;
+              }
+            }}
+            className="flex-1 overflow-auto relative daw-timeline-bg"
+          >
             <div style={{ width: timelineWidth, minWidth: '100%' }} className="relative">
               {/* Bar Ruler */}
               <div
@@ -1300,33 +1593,26 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
                         );
                       })}
 
-                      {/* Automation line on FX track matching Reference 2 */}
-                      {stem.automationPoints && stem.automationPoints.length > 1 && (
+                      {/* Real gain-automation mini-line (Phase 3) */}
+                      {envelopeIsActive(stem.automation?.gain) && (
                         <svg
-                          className="absolute inset-0 pointer-events-none"
+                          className="absolute inset-0 pointer-events-none z-10"
                           width={timelineWidth}
                           height={76}
                         >
                           <polyline
                             fill="none"
-                            stroke="#F472B6"
-                            strokeWidth="2"
-                            strokeOpacity="0.9"
-                            points={stem.automationPoints
-                              .map((pt) => `${(pt.bar - 1) * pxPerBar},${70 - pt.value * 58}`)
+                            stroke="#F4F4F5"
+                            strokeWidth="1.5"
+                            strokeOpacity="0.85"
+                            points={Array.from({ length: 65 })
+                              .map((_, i) => {
+                                const t = (i / 64) * (activeTrack.duration || 1);
+                                const v = sampleEnvelope(stem.automation?.gain, t, 1);
+                                return `${(i / 64) * timelineWidth},${70 - (v / 1.5) * 58}`;
+                              })
                               .join(' ')}
                           />
-                          {stem.automationPoints.map((pt, idx) => (
-                            <circle
-                              key={idx}
-                              cx={(pt.bar - 1) * pxPerBar}
-                              cy={70 - pt.value * 58}
-                              r="3.5"
-                              fill="#F9A8D4"
-                              stroke="#0D0D0F"
-                              strokeWidth="1.5"
-                            />
-                          ))}
                         </svg>
                       )}
                     </div>
@@ -1345,6 +1631,87 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
           </div>
         </div>
       </div>
+
+      {automationOpen && (
+        <section className="bg-[#0F0F11] border-t border-white/[0.08] shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 px-4 pt-2 text-xs">
+            <span className="font-semibold text-white mr-1">Automation</span>
+            <span className="text-[#71717A] mr-2">
+              {automationParam === 'masterGain'
+                ? 'Master bus'
+                : `Lane: ${selectedStem?.name || '—'}`}
+            </span>
+            {([...AUTOMATION_PARAMS, 'masterGain'] as const).map((param) => {
+              const env =
+                param === 'masterGain' ? masterAutomation : selectedStem?.automation?.[param];
+              const has = Boolean(env?.points.length);
+              return (
+                <button
+                  key={param}
+                  type="button"
+                  onClick={() => setAutomationParam(param)}
+                  className={`px-2 py-1 rounded ${
+                    automationParam === param
+                      ? 'bg-white/[0.14] text-white border border-white/25'
+                      : 'bg-white/[0.05] text-[#A1A1AA] border border-white/[0.06]'
+                  }`}
+                >
+                  {AUTOMATION_RANGES[param].label}
+                  {has ? (env?.bypass ? ' · bypassed' : ` · ${env?.points.length}`) : ''}
+                </button>
+              );
+            })}
+            <span className="text-[11px] text-[#63636C]">
+              Select a lane on the left, then draw. Export renders the same curves.
+            </span>
+          </div>
+          <div className="flex">
+            <div className="hidden md:block w-[164px] shrink-0" />
+            <div className="w-[196px] sm:w-[216px] shrink-0 px-3 py-2 text-[11px] text-[#71717A]">
+              {automationParam === 'masterGain'
+                ? 'Master gain envelope'
+                : `${selectedStem?.name || 'No lane'} — ${AUTOMATION_RANGES[automationParam].label}`}
+              <div className="mt-1 text-[10px] leading-snug">
+                Chat: «صدای گیتار رو آخرش کم کن»
+              </div>
+            </div>
+            <div
+              ref={automationScrollRef}
+              onScroll={(e) => {
+                const el = timelineScrollRef.current;
+                if (el && Math.abs(el.scrollLeft - e.currentTarget.scrollLeft) > 1) {
+                  el.scrollLeft = e.currentTarget.scrollLeft;
+                }
+              }}
+              className="flex-1 overflow-x-auto px-0 py-2 pr-4"
+            >
+              <div style={{ width: timelineWidth, minWidth: '100%' }}>
+                <AutomationLane
+                  param={automationParam}
+                  envelope={
+                    automationParam === 'masterGain'
+                      ? masterAutomation
+                      : selectedStem?.automation?.[automationParam]
+                  }
+                  staticValue={
+                    automationParam === 'masterGain'
+                      ? 1
+                      : selectedStem
+                        ? staticParamValue(selectedStem, automationParam)
+                        : 1
+                  }
+                  durationSec={activeTrack.duration || 0}
+                  timelineWidth={timelineWidth}
+                  currentTime={currentTime}
+                  color={automationParam === 'masterGain' ? '#F4F4F5' : selectedStem?.color || '#F4F4F5'}
+                  onPreview={applyEnvelopePreview}
+                  onCommit={applyEnvelopeCommit}
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Bottom Inspector Dock matching Reference 2 (3 zones) */}
       <footer className="grid grid-cols-1 lg:grid-cols-12 gap-4 px-4 py-3 bg-[#111113] border-t border-white/[0.08] shrink-0">
@@ -1767,6 +2134,8 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
             onEditCommand={handleChatEdit}
             onMixCommand={handleChatMix}
             onFxCommand={handleChatFx}
+            onAutomationCommand={handleChatAutomation}
+            chordGuidance={chordGuidance}
             activeModel={activeModel}
             apiStatus={apiStatus}
             vramGb={vramGb}

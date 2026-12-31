@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronDown,
   Cpu,
   FileText,
+  FolderOpen,
   Heart,
   Layers,
   Library,
@@ -14,6 +16,7 @@ import {
   SkipBack,
   SkipForward,
   Sparkles,
+  Upload,
   Volume2,
   VolumeX,
   Wrench,
@@ -51,9 +54,49 @@ import {
   submitAceReleaseTask,
 } from './lib/aceApi';
 import { audioEngine } from './lib/audioEngine';
-import { aceRequest, isDesktopRuntime, loadUiState, openProjectFile, probeEnvironment, saveBinaryFile, saveProjectFile, saveUiState } from './lib/tauriBridge';
+import { injectChordGuidance, progressionToPrompt } from './lib/chords';
+import {
+  aceRequest,
+  clearAutosaves,
+  importAudioFile,
+  isDesktopRuntime,
+  listAutosaves,
+  loadUiState,
+  pickProjectFile,
+  probeEnvironment,
+  readProjectFile,
+  readSessionMarker,
+  saveAutosave,
+  saveBinaryFile,
+  saveProjectAs,
+  saveUiState,
+  writeProjectFile,
+  writeSessionMarker,
+} from './lib/tauriBridge';
+import {
+  AUTOSAVE_KEEP,
+  parseProject,
+  projectFileName,
+  serializeParams,
+  serializeProject,
+  shouldOfferRecovery,
+  stripDeadBlobUrls,
+  upsertRecentProject,
+  type ProjectState,
+  type RecentProject,
+  type StudioProjectFile,
+} from './lib/projectFile';
+import {
+  AUDIO_ACCEPT,
+  classifyAudioFile,
+  importFileName,
+  localFileUrl,
+  titleFromFileName,
+} from './lib/audioImport';
 import type {
   AceModelSpec,
+  AutomationEnvelope,
+  ChordProgression,
   AceTrackClass,
   ActiveJob,
   ApiConnectionConfig,
@@ -94,6 +137,22 @@ interface SavedState {
   masterByTrack?: Record<string, MasterSettings>;
   fxBusByTrack?: Record<string, FxBusSettings>;
   fxUserPresets?: FxPreset[];
+  /** Phase 3: master automation + chord progressions. */
+  masterAutomationByTrack?: Record<string, AutomationEnvelope>;
+  chordProgression?: ChordProgression;
+  chordByTrack?: Record<string, ChordProgression>;
+  /** Phase 1 named-project session (the project file itself is separate). */
+  projectName?: string;
+  projectPath?: string | null;
+  projectCreatedAt?: string | null;
+  recentProjects?: RecentProject[];
+  lastManualSaveAtMs?: number | null;
+  setupWizardSeen?: boolean;
+  songTitle?: string;
+  notes?: string;
+  params?: ProjectState['params'];
+  effects?: SynthEffects;
+  activeTrackId?: string;
 }
 
 function loadSavedState(): SavedState {
@@ -215,6 +274,43 @@ export default function App() {
     saved.fxBusByTrack || {}
   );
   const [fxUserPresets, setFxUserPresets] = useState<FxPreset[]>(saved.fxUserPresets || []);
+  const [masterAutomationByTrack, setMasterAutomationByTrack] = useState<
+    Record<string, AutomationEnvelope>
+  >(saved.masterAutomationByTrack || {});
+  const [chordProgression, setChordProgression] = useState<ChordProgression | undefined>(
+    saved.chordProgression
+  );
+  const [chordByTrack, setChordByTrack] = useState<Record<string, ChordProgression>>(
+    saved.chordByTrack || {}
+  );
+  // ---- Phase 1: named projects, autosave, crash recovery ----
+  const [projectName, setProjectName] = useState<string>(saved.projectName || 'Untitled Project');
+  const [projectPath, setProjectPath] = useState<string | null>(saved.projectPath || null);
+  const [projectCreatedAt, setProjectCreatedAt] = useState<string | null>(
+    saved.projectCreatedAt || null
+  );
+  const [recentProjects, setRecentProjects] = useState<RecentProject[]>(
+    saved.recentProjects || []
+  );
+  const [setupWizardSeen, setSetupWizardSeen] = useState<boolean>(
+    Boolean(saved.setupWizardSeen)
+  );
+  const [projectDirty, setProjectDirty] = useState(false);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [recoveryOffer, setRecoveryOffer] = useState<{
+    path: string;
+    name: string;
+    modifiedMs: number;
+  } | null>(null);
+  const [importChoice, setImportChoice] = useState<File[] | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const savedHashRef = useRef<string | null>(null);
+  const lastManualSaveAtRef = useRef<number | null>(saved.lastManualSaveAtMs ?? null);
+  const projectFileInputRef = useRef<HTMLInputElement | null>(null);
+  const audioImportInputRef = useRef<HTMLInputElement | null>(null);
+  const audioImportTargetRef = useRef<'track' | 'stem'>('track');
+  const dragDepthRef = useRef(0);
+
   const [vramGb, setVramGb] = useState<number>(0); // filled from the real hardware probe, never guessed
   const [stateHydrated, setStateHydrated] = useState<boolean>(!isDesktopRuntime());
 
@@ -327,8 +423,28 @@ export default function App() {
           if (parsed.masterByTrack) setMasterByTrack(parsed.masterByTrack);
           if (parsed.fxBusByTrack) setFxBusByTrack(parsed.fxBusByTrack);
           if (parsed.fxUserPresets) setFxUserPresets(parsed.fxUserPresets);
+          if (parsed.masterAutomationByTrack) {
+            setMasterAutomationByTrack(parsed.masterAutomationByTrack);
+          }
+          if (parsed.chordProgression) setChordProgression(parsed.chordProgression);
+          if (parsed.chordByTrack) setChordByTrack(parsed.chordByTrack);
           if (parsed.activeModelId) setActiveModelId(parsed.activeModelId);
           if (parsed.activeLmId) setActiveLmId(parsed.activeLmId);
+          if (parsed.projectName) setProjectName(parsed.projectName);
+          if (parsed.projectPath !== undefined) setProjectPath(parsed.projectPath);
+          if (parsed.projectCreatedAt !== undefined) setProjectCreatedAt(parsed.projectCreatedAt);
+          if (parsed.recentProjects) setRecentProjects(parsed.recentProjects);
+          if (parsed.lastManualSaveAtMs !== undefined) {
+            lastManualSaveAtRef.current = parsed.lastManualSaveAtMs;
+          }
+          if (parsed.setupWizardSeen) setSetupWizardSeen(true);
+          if (parsed.songTitle) setSongTitle(parsed.songTitle);
+          if (parsed.notes !== undefined) setNotes(parsed.notes);
+          if (parsed.params && Object.keys(parsed.params).length) {
+            setParams((prev) => ({ ...prev, ...parsed.params }));
+          }
+          if (parsed.effects) setEffects(parsed.effects);
+          if (parsed.activeTrackId) setActiveTrackId(parsed.activeTrackId);
           setApiConfig((prev) => ({
             ...prev,
             baseUrl:
@@ -390,7 +506,7 @@ export default function App() {
   useEffect(() => {
     if (!stateHydrated) return;
     const payload: SavedState = {
-      tracks,
+      tracks: stripDeadBlobUrls(tracks),
       models,
       loras,
       activeModelId,
@@ -402,6 +518,20 @@ export default function App() {
       masterByTrack,
       fxBusByTrack,
       fxUserPresets,
+      masterAutomationByTrack,
+      chordProgression,
+      chordByTrack,
+      projectName,
+      projectPath,
+      projectCreatedAt,
+      recentProjects,
+      lastManualSaveAtMs: lastManualSaveAtRef.current,
+      setupWizardSeen,
+      songTitle,
+      notes,
+      params: serializeParams(params),
+      effects,
+      activeTrackId,
     };
     const raw = JSON.stringify(payload);
     if (isDesktopRuntime()) {
@@ -413,14 +543,15 @@ export default function App() {
         // Ignore quota exceeded
       }
     }
-  }, [stateHydrated, tracks, models, loras, activeModelId, activeLmId, vramGb, apiConfig.baseUrl, apiConfig.enabled, stemChats, masterByTrack, fxBusByTrack, fxUserPresets]);
+  }, [stateHydrated, tracks, models, loras, activeModelId, activeLmId, vramGb, apiConfig.baseUrl, apiConfig.enabled, stemChats, masterByTrack, fxBusByTrack, fxUserPresets, masterAutomationByTrack, chordProgression, chordByTrack, projectName, projectPath, projectCreatedAt, recentProjects, setupWizardSeen, songTitle, notes, params, effects, activeTrackId]);
 
   // Master chain + FX buses follow the active track's saved settings.
   useEffect(() => {
     audioEngine.setMasterSettings(masterByTrack[activeTrack.id] || defaultMasterSettings());
     audioEngine.setFxBusSettings(fxBusByTrack[activeTrack.id] || defaultFxBusSettings());
+    audioEngine.setMasterAutomation(masterAutomationByTrack[activeTrack.id] || null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTrack.id, masterByTrack, fxBusByTrack]);
+  }, [activeTrack.id, masterByTrack, fxBusByTrack, masterAutomationByTrack]);
 
   // Wire Web Audio engine listener
   useEffect(() => {
@@ -659,25 +790,62 @@ export default function App() {
     }
   }, [activeTrack, notify, downloadBytes, masterByTrack]);
 
-  const handleImportAudioFile = useCallback(
-    (file: File, addAsStem = false) => {
-      const url = URL.createObjectURL(file);
-      const cleanName = file.name.replace(/\.[^.]+$/, '');
-      if (addAsStem) {
-        void (async () => {
-          let peaks: number[] = [];
-          let endBar = 33;
-          try {
-            const decoded = await decodePeaks(await file.arrayBuffer(), 80);
-            peaks = decoded.peaks;
-            const bars = Math.max(1, Math.round(decoded.duration / (240 / activeTrack.bpm)));
-            endBar = 1 + bars;
-          } catch {
-            // Keep empty waveform rather than inventing one.
+  /**
+   * Phase 1 audio import: validate format, decode for real waveform +
+   * duration, copy into <install>/imports on desktop (persistent
+   * local-file: reference), then land as a new track or a stem lane.
+   * A file that cannot be decoded is rejected honestly, never added as
+   * a silent track. Browser preview falls back to a session blob: URL.
+   */
+  const importOneAudioFile = useCallback(
+    async (
+      file: File,
+      target: 'track' | 'stem'
+    ): Promise<{ ok: boolean; message: string }> => {
+      const classified = classifyAudioFile(file.name, file.type);
+      if (!classified.ok) return { ok: false, message: `${file.name}: ${classified.reason}` };
+      let peaks: number[] = [];
+      let duration = 0;
+      try {
+        const decoded = await decodePeaks(await file.arrayBuffer(), target === 'stem' ? 80 : 148);
+        peaks = decoded.peaks;
+        duration = decoded.duration;
+      } catch {
+        return {
+          ok: false,
+          message: `${file.name}: this WebView could not decode .${classified.ext} audio (codec missing?). Convert to wav/mp3 and retry.`,
+        };
+      }
+      if (!duration || !peaks.length) {
+        return { ok: false, message: `${file.name}: decoded audio is empty.` };
+      }
+      let audioUrl = URL.createObjectURL(file);
+      let localAudioPath: string | undefined;
+      let copied = false;
+      if (isDesktopRuntime()) {
+        try {
+          const stored = await importAudioFile(file, importFileName(file.name, classified.ext));
+          if (stored) {
+            localAudioPath = stored.path;
+            audioUrl = localFileUrl(stored.path);
+            copied = true;
           }
-          const newStem: StemTrack = {
-          id: `imp-${Date.now()}`,
-          name: cleanName.slice(0, 18),
+        } catch {
+          // Fall through to blob with an honest warning below.
+        }
+      }
+      const title = titleFromFileName(file.name);
+      if (target === 'stem') {
+        if (!tracks.some((t) => t.id === activeTrack.id)) {
+          return {
+            ok: false,
+            message: 'No track to attach a stem lane to yet — import as a new track first.',
+          };
+        }
+        const bars = Math.max(1, Math.round(duration / (240 / (activeTrack.bpm || 120))));
+        const newStem: StemTrack = {
+          id: `imp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name: title.slice(0, 18),
           instrument: 'Imported Audio',
           trackClass: 'fx',
           color: '#E4E4E7',
@@ -685,22 +853,112 @@ export default function App() {
           pan: 0,
           muted: false,
           solo: false,
-          customAudioUrl: url,
+          customAudioUrl: audioUrl,
+          localAudioPath,
           clips: [
             {
-              id: `imp-c-${Date.now()}`,
-              label: cleanName,
+              id: `imp-c-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              label: title,
               startBar: 1,
-              endBar,
+              endBar: 1 + bars,
               waveform: peaks,
+              sourceStartSec: 0,
+              sourceEndSec: duration,
+              timelineStartSec: 0,
             },
           ],
-          };
-          handleUpdateStems([...activeTrack.stems, newStem]);
-          notify(`Imported "${cleanName}" as a stem track.`);
-        })();
+        };
+        setTracks((prev) =>
+          prev.map((t) =>
+            t.id === activeTrack.id ? { ...t, stems: [...t.stems, newStem] } : t
+          )
+        );
+        return {
+          ok: true,
+          message: copied
+            ? `Imported "${title}" as a stem lane (copied to imports).`
+            : `Imported "${title}" as a stem lane (session only — copy to imports failed).`,
+        };
+      }
+      const newTrack: StudioTrack = {
+        id: `imported-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        title,
+        genre: 'Imported',
+        mood: '—',
+        themes: [],
+        bpm: params.bpm || 120,
+        keyScale: params.keyScale,
+        timeSignature: params.timeSignature,
+        duration: Math.round(duration),
+        language: params.language,
+        instrumental: false,
+        coverUrl: COVER_IMAGES[0],
+        prompt: '',
+        lyrics: '',
+        waveform: peaks,
+        waveformReal: true,
+        stems: [],
+        liked: false,
+        createdAt: new Date().toISOString(),
+        modelId: activeModelId,
+        lmModelId: activeLmId,
+        taskType: 'text2music',
+        inferenceSteps: params.inferenceSteps,
+        seed: 0,
+        source: 'imported',
+        audioUrl,
+        localAudioPath,
+        notes: copied
+          ? `Imported from ${file.name} (copied into the install imports folder).`
+          : `Imported from ${file.name} (session only).`,
+      };
+      setTracks((prev) => [newTrack, ...prev]);
+      setActiveTrackId(newTrack.id);
+      return {
+        ok: true,
+        message: copied
+          ? `Imported "${title}" as a new track (${Math.round(duration)}s, copied to imports).`
+          : `Imported "${title}" as a new track (${Math.round(duration)}s, session only).`,
+      };
+    },
+    [tracks, activeTrack.id, activeTrack.bpm, params.bpm, params.keyScale, params.timeSignature, params.language, params.inferenceSteps, activeModelId, activeLmId]
+  );
+
+  const handleImportFiles = useCallback(
+    async (files: File[], target: 'track' | 'stem') => {
+      if (!files.length) return;
+      const failures: string[] = [];
+      let okCount = 0;
+      let lastMessage = '';
+      for (const file of files) {
+        const res = await importOneAudioFile(file, target);
+        lastMessage = res.message;
+        if (res.ok) okCount++;
+        else failures.push(res.message);
+      }
+      notify(
+        files.length === 1
+          ? lastMessage
+          : `Imported ${okCount}/${files.length} file(s).${failures.length ? ` Failed: ${failures.join(' ')}` : ''}`
+      );
+      if (okCount && target === 'track') setRoute('library');
+      if (okCount && target === 'stem') setRoute('stems');
+    },
+    [importOneAudioFile, notify]
+  );
+
+  const handleImportAudioFile = useCallback(
+    (file: File, addAsStem = false) => {
+      if (addAsStem) {
+        void handleImportFiles([file], 'stem');
         return;
       }
+      const classified = classifyAudioFile(file.name, file.type);
+      if (!classified.ok) {
+        notify(classified.reason);
+        return;
+      }
+      const url = URL.createObjectURL(file);
       setParams((prev) => ({
         ...prev,
         sourceAudioName: file.name,
@@ -710,7 +968,7 @@ export default function App() {
       }));
       notify(`Loaded source audio: ${file.name}`);
     },
-    [activeTrack.stems, handleUpdateStems, notify]
+    [handleImportFiles, notify]
   );
 
   const handleImportRefAudioFile = useCallback(
@@ -968,6 +1226,7 @@ export default function App() {
             notify(`GPU ${caps.tier} limits applied: ${clamped.join(', ')}.`);
           }
         }
+        effectiveParams = { ...effectiveParams, chordProgression };
         const payload = buildReleaseTaskPayload(effectiveParams, activeModel.id);
         const { taskId } = await submitAceReleaseTask(apiConfig, payload, {
           srcAudio: effectiveParams.sourceAudioFile,
@@ -1103,6 +1362,13 @@ export default function App() {
             });
 
             setTracks((prev) => [...generated, ...prev]);
+            if (chordProgression?.enabled && chordProgression.bars.length) {
+              setChordByTrack((prev) => {
+                const next = { ...prev };
+                for (const g of generated) next[g.id] = chordProgression;
+                return next;
+              });
+            }
             setActiveTrackId(generated[0].id);
             setCurrentTime(0);
             audioEngine.play(generated[0], 0);
@@ -1124,7 +1390,7 @@ export default function App() {
     setActiveJob(null);
     setRoute('setup');
     notify('Local ACE-Step engine is not running. Start it from Setup & Control.');
-  }, [songTitle, params, apiConfig, activeModel, activeLmModel.id, activeTrack, vramGb, notify]);
+  }, [songTitle, params, apiConfig, activeModel, activeLmModel.id, activeTrack, vramGb, notify, chordProgression]);
 
   const handleTriggerStemTask = useCallback(
     (task: 'extract' | 'lego' | 'repaint' | 'complete', trackClass: AceTrackClass) => {
@@ -1170,13 +1436,16 @@ export default function App() {
               ? Math.min(activeTrack.duration || prev.repaintEnd, Math.floor(currentTime) + 30)
               : prev.repaintEnd,
         }));
+        if (chordByTrack[activeTrack.id]) {
+          setChordProgression(chordByTrack[activeTrack.id]);
+        }
         setRoute('create');
         notify(
           `${task} prepared for ${meta?.label || trackClass} with this track as source. Press Generate to run it on the GPU.`
         );
       })();
     },
-    [activeTrack, activeModel, currentTime, notify]
+    [activeTrack, activeModel, currentTime, notify, chordByTrack]
   );
 
   /**
@@ -1259,6 +1528,7 @@ export default function App() {
           targetTrackClass: classes[0] || 'guitar',
           targetTrackClasses: classes,
           prompt: command.stylePrompt,
+          chordProgression: chordByTrack[track.id] || chordProgression,
           globalCaption: track.prompt || [track.genre, track.mood, ...track.themes].filter(Boolean).join(', '),
           genres: [],
           moods: [],
@@ -1360,7 +1630,11 @@ export default function App() {
               solo: false,
               customAudioUrl: audioUrl,
               originTask: command.task,
-              originPrompt: command.stylePrompt,
+              originPrompt: injectChordGuidance(
+                command.stylePrompt,
+                chordByTrack[track.id] || chordProgression,
+                { keyScale: track.keyScale, bpm: track.bpm }
+              ),
               takeNumber,
               clips: [
                 {
@@ -1420,7 +1694,7 @@ export default function App() {
         );
       }
     },
-    [activeJob, activeTrack, activeModel, apiConfig, params, vramGb, currentTime]
+    [activeJob, activeTrack, activeModel, apiConfig, params, vramGb, currentTime, chordByTrack, chordProgression]
   );
 
   const handleOpenInStems = useCallback((track: StudioTrack) => {
@@ -1466,34 +1740,316 @@ export default function App() {
     [activeTrackId, notify]
   );
 
-  const handleSaveProject = useCallback(async () => {
-    const projectJson = JSON.stringify(
-      {
-        title: songTitle,
-        model: activeModel.id,
-        lmModel: activeLmModel.id,
-        params,
-        activeTrack,
-        exportedAt: new Date().toISOString(),
-      },
-      null,
-      2
-    );
-    const filename = `${songTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'project'}.peditx.json`;
-    const savedPath = await saveProjectFile(filename, projectJson);
-    if (savedPath) {
-      notify(`Project saved to ${savedPath}`);
+  const collectProjectState = useCallback((): ProjectState => ({
+    tracks,
+    activeTrackId,
+    songTitle,
+    notes,
+    params: serializeParams(params),
+    effects,
+    models,
+    loras,
+    activeModelId,
+    activeLmId,
+    stemChats,
+    masterByTrack,
+    fxBusByTrack,
+    fxUserPresets,
+    masterAutomationByTrack,
+    chordProgression,
+    chordByTrack,
+    apiBaseUrl: apiConfig.baseUrl,
+    apiEnabled: apiConfig.enabled,
+  }), [tracks, activeTrackId, songTitle, notes, params, effects, models, loras, activeModelId, activeLmId, stemChats, masterByTrack, fxBusByTrack, fxUserPresets, masterAutomationByTrack, chordProgression, chordByTrack, apiConfig.baseUrl, apiConfig.enabled]);
+
+  const projectHash = useCallback(
+    (name: string, state: ProjectState) => JSON.stringify({ name, state: { ...state, tracks: stripDeadBlobUrls(state.tracks) } }),
+    []
+  );
+
+  const applyProject = useCallback(
+    (project: StudioProjectFile, path: string | null) => {
+      const st = project.state;
+      const cleanTracks = sanitizeSavedTracks(st.tracks) as StudioTrack[];
+      audioEngine.stop();
+      setIsPlaying(false);
+      setTracks(cleanTracks.length ? cleanTracks : INITIAL_TRACKS);
+      setActiveTrackId(
+        cleanTracks.some((t) => t.id === st.activeTrackId)
+          ? (st.activeTrackId as string)
+          : cleanTracks[0]?.id || INITIAL_TRACKS[0].id
+      );
+      setSongTitle(st.songTitle || project.name);
+      setNotes(st.notes || '');
+      if (st.params && Object.keys(st.params).length) {
+        setParams((prev) => ({
+          ...prev,
+          ...st.params,
+          sourceAudioFile: undefined,
+          referenceAudioFile: undefined,
+        }));
+      }
+      if (st.effects) setEffects(st.effects);
+      if (st.models?.length) setModels(sanitizeSavedModels(st.models) as AceModelSpec[]);
+      setLoras(sanitizeSavedLoras(st.loras));
+      if (st.activeModelId) setActiveModelId(st.activeModelId);
+      if (st.activeLmId) setActiveLmId(st.activeLmId);
+      setStemChats(st.stemChats || {});
+      setMasterByTrack(st.masterByTrack || {});
+      setFxBusByTrack(st.fxBusByTrack || {});
+      setFxUserPresets(st.fxUserPresets || []);
+      setMasterAutomationByTrack(st.masterAutomationByTrack || {});
+      setChordProgression(st.chordProgression);
+      setChordByTrack(st.chordByTrack || {});
+      setProjectName(project.name);
+      setProjectPath(path);
+      setProjectCreatedAt(project.createdAt);
+      savedHashRef.current = projectHash(project.name, { ...st, tracks: cleanTracks });
+      setProjectDirty(false);
+    },
+    [projectHash]
+  );
+
+  const markSaved = useCallback(
+    (name: string, path: string, createdAt: string, state: ProjectState) => {
+      const now = Date.now();
+      lastManualSaveAtRef.current = now;
+      savedHashRef.current = projectHash(name, state);
+      setProjectDirty(false);
+      setProjectPath(path);
+      setProjectCreatedAt(createdAt);
+      setRecentProjects((prev) =>
+        upsertRecentProject(prev, { name, path, openedAt: new Date(now).toISOString() })
+      );
+      if (isDesktopRuntime()) {
+        void writeSessionMarker(
+          JSON.stringify({ cleanExit: false, lastManualSaveAtMs: now })
+        ).catch(() => undefined);
+      }
+    },
+    [projectHash]
+  );
+
+  const handleSaveProjectAs = useCallback(async () => {
+    setProjectMenuOpen(false);
+    const name = projectName.trim() || songTitle.trim() || 'Untitled Project';
+    const state = collectProjectState();
+    const project = serializeProject(name, state, projectCreatedAt ? { createdAt: projectCreatedAt } : null);
+    const json = JSON.stringify(project, null, 2);
+    if (isDesktopRuntime()) {
+      try {
+        const path = await saveProjectAs(projectFileName(name), json);
+        if (!path) return; // cancelled in dialog
+        markSaved(name, path, project.createdAt, state);
+        notify(`Project saved · پروژه ذخیره شد: ${path}`);
+      } catch (err) {
+        notify(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
       return;
     }
-    const blob = new Blob([projectJson], { type: 'application/json' });
+    const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = filename;
+    a.download = projectFileName(name);
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 3000);
-    notify('Project snapshot saved as JSON.');
-  }, [songTitle, activeModel.id, activeLmModel.id, params, activeTrack, notify]);
+    savedHashRef.current = projectHash(name, state);
+    setProjectDirty(false);
+    notify('Project downloaded as JSON (browser preview).');
+  }, [projectName, songTitle, collectProjectState, projectCreatedAt, markSaved, notify, projectHash]);
+
+  const handleSaveProject = useCallback(async () => {
+    setProjectMenuOpen(false);
+    if (!isDesktopRuntime()) {
+      await handleSaveProjectAs();
+      return;
+    }
+    const name = projectName.trim() || songTitle.trim() || 'Untitled Project';
+    const state = collectProjectState();
+    const project = serializeProject(name, state, projectCreatedAt ? { createdAt: projectCreatedAt } : null);
+    try {
+      // First save (no path yet) lands in <install>/projects/<name>.peditx.json;
+      // later saves write the same file in place.
+      const path = await writeProjectFile(projectPath, projectFileName(name), JSON.stringify(project, null, 2));
+      if (!path) throw new Error('Desktop runtime not detected.');
+      markSaved(name, path, project.createdAt, state);
+      notify(`Project saved · پروژه ذخیره شد: ${path}`);
+    } catch (err) {
+      notify(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [projectName, songTitle, collectProjectState, projectCreatedAt, projectPath, markSaved, notify, handleSaveProjectAs]);
+
+  const openProjectFromText = useCallback(
+    (raw: string, path: string | null) => {
+      const parsed = parseProject(raw);
+      if (!parsed.ok) {
+        notify(parsed.error);
+        return false;
+      }
+      applyProject(parsed.project, path);
+      if (path) {
+        setRecentProjects((prev) =>
+          upsertRecentProject(prev, {
+            name: parsed.project.name,
+            path,
+            openedAt: new Date().toISOString(),
+          })
+        );
+      }
+      notify(
+        parsed.migratedFrom
+          ? `Project opened (migrated from ${parsed.migratedFrom}) · پروژه باز شد: ${parsed.project.name}`
+          : `Project opened · پروژه باز شد: ${parsed.project.name}`
+      );
+      return true;
+    },
+    [applyProject, notify]
+  );
+
+  const handleOpenProject = useCallback(async () => {
+    setProjectMenuOpen(false);
+    if (!isDesktopRuntime()) {
+      projectFileInputRef.current?.click();
+      return;
+    }
+    try {
+      const picked = await pickProjectFile();
+      if (!picked) return;
+      openProjectFromText(picked.content, picked.path);
+    } catch (err) {
+      notify(`Open failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [openProjectFromText, notify]);
+
+  const handleOpenRecent = useCallback(
+    async (recent: RecentProject) => {
+      setProjectMenuOpen(false);
+      try {
+        const raw = await readProjectFile(recent.path);
+        if (!raw) throw new Error('Desktop runtime not detected.');
+        openProjectFromText(raw, recent.path);
+      } catch (err) {
+        notify(
+          `Could not open "${recent.name}" (${recent.path}): ${err instanceof Error ? err.message : String(err)}`
+        );
+        setRecentProjects((prev) => prev.filter((r) => r.path !== recent.path));
+      }
+    },
+    [openProjectFromText, notify]
+  );
+
+  // Dirty tracking against the last manual save/open.
+  useEffect(() => {
+    if (!stateHydrated) return;
+    const hash = projectHash(projectName, collectProjectState());
+    if (savedHashRef.current === null) {
+      savedHashRef.current = hash;
+      return;
+    }
+    setProjectDirty(hash !== savedHashRef.current);
+  }, [stateHydrated, projectName, collectProjectState, projectHash]);
+
+  // Rotating autosave inside <install>/projects/.autosave (desktop only;
+  // browser preview has no install folder to contain it).
+  const maybeAutosave = useCallback(async () => {
+    if (!isDesktopRuntime() || !stateHydrated) return;
+    const name = projectName.trim() || 'Untitled Project';
+    const project = serializeProject(
+      name,
+      collectProjectState(),
+      projectCreatedAt ? { createdAt: projectCreatedAt } : null
+    );
+    await saveAutosave(JSON.stringify(project), AUTOSAVE_KEEP).catch(() => null);
+  }, [stateHydrated, projectName, collectProjectState, projectCreatedAt]);
+
+  useEffect(() => {
+    if (!projectDirty) return;
+    const timer = window.setTimeout(() => void maybeAutosave(), 8000);
+    return () => window.clearTimeout(timer);
+  }, [projectDirty, maybeAutosave]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (projectDirty) void maybeAutosave();
+    }, 60000);
+    return () => window.clearInterval(timer);
+  }, [projectDirty, maybeAutosave]);
+
+  // Session marker + crash-recovery offer + one-time first-run routing.
+  useEffect(() => {
+    if (!stateHydrated || !isDesktopRuntime()) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const markerRaw = await readSessionMarker();
+        const marker = markerRaw ? (JSON.parse(markerRaw) as Record<string, unknown>) : null;
+        const autosaves = await listAutosaves();
+        const latest = autosaves[0];
+        if (
+          alive &&
+          latest &&
+          shouldOfferRecovery({
+            previousCleanExit: marker ? marker.cleanExit === true : null,
+            latestAutosaveAtMs: latest.modified_ms || null,
+            lastManualSaveAtMs:
+              typeof marker?.lastManualSaveAtMs === 'number'
+                ? marker.lastManualSaveAtMs
+                : lastManualSaveAtRef.current,
+          })
+        ) {
+          setRecoveryOffer({ path: latest.path, name: latest.name, modifiedMs: latest.modified_ms });
+        }
+        await writeSessionMarker(
+          JSON.stringify({
+            cleanExit: false,
+            startedAt: new Date().toISOString(),
+            lastManualSaveAtMs: lastManualSaveAtRef.current,
+          })
+        );
+      } catch {
+        // Marker/autosave trouble must never block startup.
+      }
+      // First run: engine not prepared yet -> land on the guided wizard once.
+      if (!setupWizardSeen) {
+        const probe = await probeEnvironment().catch(() => null);
+        if (alive && probe && (!probe.venv.exists || !(probe.downloaded_models?.length))) {
+          setRoute('setup');
+          notify('First run · راه‌اندازی اولیه: follow the guided setup to prepare the engine.');
+        }
+        if (alive) setSetupWizardSeen(true);
+      }
+    })();
+    const onUnload = () => {
+      void writeSessionMarker(
+        JSON.stringify({ cleanExit: true, lastManualSaveAtMs: lastManualSaveAtRef.current })
+      ).catch(() => undefined);
+    };
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      alive = false;
+      window.removeEventListener('beforeunload', onUnload);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stateHydrated]);
+
+  // Ctrl/Cmd+S save, Ctrl/Cmd+O open.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const key = e.key.toLowerCase();
+      if (key === 's') {
+        e.preventDefault();
+        void handleSaveProject();
+      } else if (key === 'o') {
+        e.preventDefault();
+        void handleOpenProject();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleSaveProject, handleOpenProject]);
+
 
   const variations = useMemo(() => {
     if (activeTrack.parentId) {
@@ -1521,7 +2077,29 @@ export default function App() {
     activeTrack.duration > 0 ? Math.min(100, (currentTime / activeTrack.duration) * 100) : 0;
 
   return (
-    <div className="flex flex-col h-screen bg-[#0A0A0B] text-[#F4F4F5] overflow-hidden">
+    <div
+      className="flex flex-col h-screen bg-[#0A0A0B] text-[#F4F4F5] overflow-hidden"
+      onDragEnter={(e) => {
+        if (Array.from(e.dataTransfer.types).includes('Files')) {
+          dragDepthRef.current++;
+          setDragActive(true);
+        }
+      }}
+      onDragOver={(e) => {
+        if (Array.from(e.dataTransfer.types).includes('Files')) e.preventDefault();
+      }}
+      onDragLeave={() => {
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) setDragActive(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        dragDepthRef.current = 0;
+        setDragActive(false);
+        const files = Array.from(e.dataTransfer.files || []);
+        if (files.length) setImportChoice(files);
+      }}
+    >
       {/* Main Horizontal Frame: Console Sidebar + Workspace */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* Left Vertical Studio Navigation Rail */}
@@ -1665,34 +2243,125 @@ export default function App() {
               </span>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="hidden lg:flex items-center gap-1.5" title={projectPath || 'Not saved to a project file yet'}>
+                <input
+                  value={projectName}
+                  onChange={(e) => setProjectName(e.target.value)}
+                  aria-label="Project name"
+                  className="w-[150px] bg-transparent border border-transparent hover:border-white/[0.12] focus:border-white/[0.25] rounded-md px-2 py-1.5 text-xs font-medium text-[#ECECEF] outline-none"
+                />
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${projectDirty ? 'bg-[#E5A03B]' : 'bg-[#30A46C]'}`}
+                  title={projectDirty ? 'Unsaved changes · تغییرات ذخیره‌نشده' : 'Saved · ذخیره شده'}
+                />
+              </div>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setProjectMenuOpen((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium bg-[#1B1B1E] hover:bg-[#29292E] border border-white/[0.1] text-[#F4F4F5] transition-colors whitespace-nowrap"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" /> Project <ChevronDown className="w-3 h-3" />
+                </button>
+                {projectMenuOpen && (
+                  <>
+                    <div className="fixed inset-0 z-40" onClick={() => setProjectMenuOpen(false)} />
+                    <div className="absolute right-0 top-full mt-1.5 z-50 w-[260px] rounded-lg bg-[#18181B] border border-white/[0.14] shadow-2xl p-1.5 text-xs">
+                      <button type="button" onClick={() => void handleSaveProject()} className="w-full text-left px-2.5 py-2 rounded-md hover:bg-white/[0.06] text-[#ECECEF]">
+                        Save project · ذخیره <span className="float-right font-mono text-[#71717A]">Ctrl+S</span>
+                      </button>
+                      <button type="button" onClick={() => void handleSaveProjectAs()} className="w-full text-left px-2.5 py-2 rounded-md hover:bg-white/[0.06] text-[#ECECEF]">
+                        Save as… · ذخیره با نام دیگر
+                      </button>
+                      <button type="button" onClick={() => void handleOpenProject()} className="w-full text-left px-2.5 py-2 rounded-md hover:bg-white/[0.06] text-[#ECECEF]">
+                        Open project… · باز کردن <span className="float-right font-mono text-[#71717A]">Ctrl+O</span>
+                      </button>
+                      <div className="border-t border-white/[0.08] my-1.5" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProjectMenuOpen(false);
+                          audioImportTargetRef.current = 'track';
+                          audioImportInputRef.current?.click();
+                        }}
+                        className="w-full text-left px-2.5 py-2 rounded-md hover:bg-white/[0.06] text-[#ECECEF]"
+                      >
+                        <Upload className="w-3.5 h-3.5 inline mr-1.5" /> Import audio as track · وارد کردن ترک
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProjectMenuOpen(false);
+                          audioImportTargetRef.current = 'stem';
+                          audioImportInputRef.current?.click();
+                        }}
+                        className="w-full text-left px-2.5 py-2 rounded-md hover:bg-white/[0.06] text-[#ECECEF]"
+                      >
+                        <Upload className="w-3.5 h-3.5 inline mr-1.5" /> Import audio as stem lane · وارد کردن استم
+                      </button>
+                      {recentProjects.length > 0 && (
+                        <>
+                          <div className="border-t border-white/[0.08] my-1.5" />
+                          <div className="px-2.5 py-1 text-[10px] font-mono uppercase tracking-wider text-[#71717A]">
+                            Recent · اخیر
+                          </div>
+                          {recentProjects.slice(0, 6).map((r) => (
+                            <button
+                              key={r.path}
+                              type="button"
+                              title={r.path}
+                              onClick={() => void handleOpenRecent(r)}
+                              className="w-full text-left px-2.5 py-1.5 rounded-md hover:bg-white/[0.06] text-[#ECECEF] truncate"
+                            >
+                              {r.name}
+                              <span className="block text-[10px] font-mono text-[#71717A] truncate">{r.path}</span>
+                            </button>
+                          ))}
+                        </>
+                      )}
+                      <div className="border-t border-white/[0.08] my-1.5" />
+                      <div className="px-2.5 py-1 text-[10px] text-[#71717A]">
+                        {projectPath
+                          ? projectPath
+                          : 'First save goes to <install>/projects · ذخیره‌ی اول داخل پوشه‌ی نصب'}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
               <button
                 type="button"
-                onClick={async () => {
-                  const raw = await openProjectFile();
-                  if (!raw) return;
-                  try {
-                    const snap = JSON.parse(raw);
-                    if (Array.isArray(snap.tracks) && snap.tracks.length) setTracks(snap.tracks);
-                    if (snap.params) setParams((prev) => ({ ...prev, ...snap.params }));
-                    if (typeof snap.songTitle === 'string') setSongTitle(snap.songTitle);
-                    notify('Project loaded from file.');
-                  } catch {
-                    notify('Invalid project JSON file.');
-                  }
-                }}
-                className="inline-flex items-center gap-2 px-3 py-2 rounded-md text-xs font-medium bg-[#1B1B1E] hover:bg-[#29292E] border border-white/[0.1] text-[#F4F4F5] transition-colors whitespace-nowrap"
-              >
-                Open
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveProject}
+                onClick={() => void handleSaveProject()}
                 className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs font-medium bg-[#1B1B1E] hover:bg-[#29292E] border border-white/[0.1] text-[#F4F4F5] transition-colors whitespace-nowrap"
               >
                 <Save className="w-3.5 h-3.5 text-[#F4F4F5]" />
-                Save Project
+                Save{projectDirty ? ' •' : ''}
               </button>
+              <input
+                ref={projectFileInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!f) return;
+                  void f.text().then((raw) => openProjectFromText(raw, null));
+                }}
+              />
+              <input
+                ref={audioImportInputRef}
+                type="file"
+                multiple
+                accept={AUDIO_ACCEPT}
+                className="hidden"
+                onChange={(e) => {
+                  const files = Array.from(e.target.files || []);
+                  e.target.value = '';
+                  void handleImportFiles(files, audioImportTargetRef.current);
+                }}
+              />
             </div>
           </header>
 
@@ -1734,6 +2403,8 @@ export default function App() {
                 onImportAudioFile={(f) => handleImportAudioFile(f, false)}
                 onImportRefAudioFile={handleImportRefAudioFile}
                 onNotify={notify}
+                chordProgression={chordProgression}
+                onChordProgressionChange={setChordProgression}
               />
             )}
 
@@ -1776,6 +2447,28 @@ export default function App() {
                 fxUserPresets={fxUserPresets}
                 onFxUserPresetsChange={setFxUserPresets}
                 onExportMix={handleExportMix}
+                masterAutomation={masterAutomationByTrack[activeTrack.id]}
+                onMasterAutomationChange={(envelope) =>
+                  setMasterAutomationByTrack((prev) => {
+                    const next = { ...prev };
+                    if (envelope?.points.length) next[activeTrack.id] = envelope;
+                    else delete next[activeTrack.id];
+                    return next;
+                  })
+                }
+                chordProgression={chordByTrack[activeTrack.id]}
+                chordGuidance={progressionToPrompt(
+                  chordByTrack[activeTrack.id] || chordProgression,
+                  { keyScale: activeTrack.keyScale, bpm: activeTrack.bpm }
+                )}
+                onChordProgressionChange={(progression) =>
+                  setChordByTrack((prev) => {
+                    const next = { ...prev };
+                    if (progression) next[activeTrack.id] = progression;
+                    else delete next[activeTrack.id];
+                    return next;
+                  })
+                }
                 onImportStemFile={(f) => handleImportAudioFile(f, true)}
                 onNotify={notify}
               />
@@ -1887,6 +2580,8 @@ export default function App() {
             {route === 'setup' && (
               <SetupView
                 apiConfig={apiConfig}
+                activeModelId={activeModelId}
+                activeLmId={activeLmId}
                 onUpdateApiConfig={(patch) => setApiConfig((prev) => ({ ...prev, ...patch }))}
                 onTestApiConnection={handleTestApiConnection}
                 onRefreshModels={handleRefreshModels}
@@ -2044,6 +2739,113 @@ export default function App() {
           </div>
         </div>
       </footer>
+
+      {/* Drag & drop import overlay */}
+      {dragActive && (
+        <div className="fixed inset-0 z-[60] bg-black/70 flex items-center justify-center pointer-events-none">
+          <div className="rounded-xl border-2 border-dashed border-[#67CE9A]/60 bg-[#141416] px-10 py-8 text-center">
+            <Upload className="w-8 h-8 mx-auto text-[#67CE9A]" />
+            <div className="mt-2 text-sm font-medium text-white">Drop audio to import · صدا رو بنداز اینجا</div>
+            <div className="text-[11px] font-mono text-[#71717A] mt-1">wav · mp3 · flac · ogg · m4a</div>
+          </div>
+        </div>
+      )}
+
+      {/* Import target choice */}
+      {importChoice && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => setImportChoice(null)}>
+          <div className="w-full max-w-md rounded-lg bg-[#18181B] border border-white/[0.14] p-5 space-y-4 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <h3 className="font-display text-base font-semibold text-white">
+              Import {importChoice.length} audio file(s) · وارد کردن صدا
+            </h3>
+            <p className="text-[12px] text-[#A1A1AA] truncate">
+              {importChoice.map((f) => f.name).join(', ')}
+            </p>
+            <p className="text-[11.5px] text-[#71717A]">
+              Files are copied into the install imports folder so the project keeps playing.
+              فایل‌ها داخل پوشه‌ی نصب کپی می‌شن.
+            </p>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button type="button" onClick={() => setImportChoice(null)} className="px-4 py-2 rounded-md text-xs bg-[#222226] border border-white/[0.1] text-[#ECECEF]">
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const files = importChoice;
+                  setImportChoice(null);
+                  void handleImportFiles(files, 'stem');
+                }}
+                className="px-4 py-2 rounded-md text-xs bg-[#222226] border border-white/[0.14] text-[#ECECEF]"
+              >
+                As stem lane on “{activeTrack.title}”
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const files = importChoice;
+                  setImportChoice(null);
+                  void handleImportFiles(files, 'track');
+                }}
+                className="px-4 py-2 rounded-md text-xs font-medium bg-[#F4F4F5] text-[#0A0A0B] hover:bg-white"
+              >
+                As new track(s) · ترک جدید
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Crash recovery offer */}
+      {recoveryOffer && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-lg bg-[#18181B] border border-[#E5A03B]/40 p-5 space-y-4 shadow-2xl">
+            <h3 className="font-display text-base font-semibold text-white">
+              Recover unsaved work? · بازیابی کار ذخیره‌نشده؟
+            </h3>
+            <p className="text-[12.5px] text-[#D4D4D8]">
+              The app did not exit cleanly last time. An autosave from{' '}
+              {new Date(recoveryOffer.modifiedMs).toLocaleString()} is newer than your last
+              manual save. برنامه دفعه‌ی قبل تمیز بسته نشده؛ یک ذخیره‌ی خودکار جدیدتر داری.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setRecoveryOffer(null);
+                  void clearAutosaves().catch(() => undefined);
+                }}
+                className="px-4 py-2 rounded-md text-xs bg-[#222226] border border-white/[0.1] text-[#ECECEF]"
+              >
+                Discard autosave
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const offer = recoveryOffer;
+                  setRecoveryOffer(null);
+                  void (async () => {
+                    try {
+                      const raw = await readProjectFile(offer.path);
+                      if (!raw) throw new Error('Autosave could not be read.');
+                      if (openProjectFromText(raw, projectPath)) {
+                        savedHashRef.current = 'recovered-unsaved';
+                        setProjectDirty(true);
+                        notify('Autosave restored — save the project to keep it · بازیابی شد؛ ذخیره‌اش کن.');
+                      }
+                    } catch (err) {
+                      notify(`Recovery failed: ${err instanceof Error ? err.message : String(err)}`);
+                    }
+                  })();
+                }}
+                className="px-4 py-2 rounded-md text-xs font-medium bg-[#F4F4F5] text-[#0A0A0B] hover:bg-white"
+              >
+                Restore autosave · بازیابی
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Subtle Toast Notification */}
       {toast && (

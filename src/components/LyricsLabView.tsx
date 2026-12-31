@@ -12,6 +12,7 @@ import {
   Undo2,
 } from 'lucide-react';
 import { TAG_CATEGORIES, countSyllablesInLine } from '../data/aceCatalog';
+import { analyzeLyrics, hasPersian, rhymeSuggestions } from '../lib/persianLyrics';
 import { buildReleaseTaskPayload } from '../lib/aceApi';
 import { isDesktopRuntime, saveBinaryFile } from '../lib/tauriBridge';
 import type { AceModelSpec, GenerationParams, InferMethod } from '../types/studio';
@@ -28,7 +29,7 @@ interface LyricsLabViewProps {
   onNotify: (msg: string) => void;
 }
 
-type WorkspaceTab = 'tags' | 'vars' | 'prompt' | 'notes';
+type WorkspaceTab = 'tags' | 'meter' | 'vars' | 'prompt' | 'notes';
 
 export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
   songTitle,
@@ -60,7 +61,28 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const lines = useMemo(() => params.lyrics.split('\n'), [params.lyrics]);
-  const syllableCounts = useMemo(() => lines.map((l) => countSyllablesInLine(l)), [lines]);
+  // Persian-aware analysis (syllables/meter/rhyme); English lines keep the
+  // existing counter in the gutter.
+  const analysis = useMemo(() => analyzeLyrics(params.lyrics), [params.lyrics]);
+  const syllableCounts = useMemo(
+    () =>
+      lines.map((l, i) =>
+        hasPersian(l) ? analysis.lines[i]?.syllables ?? 0 : countSyllablesInLine(l)
+      ),
+    [lines, analysis]
+  );
+  const [selectedLine, setSelectedLine] = useState<number | null>(null);
+  const suggestionLine = useMemo(() => {
+    if (selectedLine !== null && analysis.lines[selectedLine]?.kind === 'lyric') {
+      return analysis.lines[selectedLine];
+    }
+    const lyric = analysis.lines.filter((l) => l.kind === 'lyric' && l.rhymeKey);
+    return lyric.length ? lyric[lyric.length - 1] : null;
+  }, [selectedLine, analysis]);
+  const suggestions = useMemo(
+    () => (suggestionLine ? rhymeSuggestions(suggestionLine.text) : []),
+    [suggestionLine]
+  );
   const totalSyllables = useMemo(() => syllableCounts.reduce((a, b) => a + b, 0), [syllableCounts]);
   const wordCount = useMemo(
     () => params.lyrics.replace(/\[[^\]]+\]/g, '').trim().split(/\s+/).filter(Boolean).length,
@@ -273,11 +295,26 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
               aria-hidden="true"
               className="w-10 shrink-0 py-4 pr-2.5 text-right font-mono text-[12px] leading-[24px] tabular-nums text-[#52525B] select-none border-r border-white/[0.05] bg-[#09090A]/70"
             >
-              {syllableCounts.map((count, i) => (
-                <div key={i} className="h-[24px]">
-                  {count}
-                </div>
-              ))}
+              {syllableCounts.map((count, i) => {
+                const info = analysis.lines[i];
+                const flagged = info?.flagged;
+                return (
+                  <div
+                    key={i}
+                    className={`h-[24px] ${flagged ? 'text-amber-400 font-semibold' : ''}`}
+                    title={
+                      info?.kind === 'lyric'
+                        ? `${count} syllables${info.rhymeLetter ? ` · rhyme ${info.rhymeLetter}` : ''}${flagged ? ` · deviation ${info.deviation > 0 ? '+' : ''}${info.deviation}` : ''}`
+                        : undefined
+                    }
+                  >
+                    {info?.kind === 'lyric' ? count : '·'}
+                    {info?.rhymeLetter ? (
+                      <span className="text-[9px] align-super text-[#8B8B94]">{info.rhymeLetter}</span>
+                    ) : null}
+                  </div>
+                );
+              })}
             </div>
 
             {viewMode === 'edit' ? (
@@ -286,6 +323,7 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
                 value={params.lyrics}
                 onChange={(e) => pushLyrics(e.target.value)}
                 spellCheck={false}
+                dir="auto"
                 placeholder="[Intro]&#10;[Verse 1]&#10;Start writing your lyrics..."
                 className="relative z-10 flex-1 min-w-0 min-h-full bg-transparent py-4 px-4 font-mono text-[13px] leading-[24px] text-[#ECECEF] placeholder-[#4A4A52] resize-none focus:outline-none whitespace-pre"
               />
@@ -301,6 +339,7 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
                   return (
                     <div
                       key={i}
+                      dir="auto"
                       className={`min-h-[24px] whitespace-pre-wrap ${
                         isSection
                           ? 'text-[#E4E4E7] font-semibold'
@@ -310,6 +349,18 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
                       }`}
                     >
                       {line || '\u00A0'}
+                      {analysis.lines[i]?.kind === 'lyric' && (
+                        <span
+                          className={`ms-2 inline-block px-1.5 py-px rounded text-[10px] font-mono tabular-nums align-middle border ${
+                            analysis.lines[i].flagged
+                              ? 'text-amber-300 border-amber-400/40 bg-amber-400/10'
+                              : 'text-[#94949D] border-white/[0.1] bg-white/[0.04]'
+                          }`}
+                        >
+                          {syllableCounts[i]}
+                          {analysis.lines[i].rhymeLetter ? ` · ${analysis.lines[i].rhymeLetter}` : ''}
+                        </span>
+                      )}
                     </div>
                   );
                 })}
@@ -354,6 +405,7 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
             {(
               [
                 { id: 'tags', label: 'Tags' },
+                { id: 'meter', label: 'وزن و قافیه' },
                 { id: 'vars', label: 'Vars' },
                 { id: 'prompt', label: 'API Payload' },
                 { id: 'notes', label: 'Notes' },
@@ -450,6 +502,151 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
                   })}
                 </div>
               </>
+            )}
+
+
+            {tab === 'meter' && (
+              <div dir="rtl" className="space-y-5 text-right">
+                <div>
+                  <h3 className="text-sm font-semibold text-white">وزن و قافیهٔ فارسی</h3>
+                  <p className="text-[11px] leading-relaxed text-[#94949D] mt-1">
+                    شمارش هجا، هم‌خوانی وزن هر بخش، الگوی قافیه و پیشنهاد قافیه — فقط برای
+                    راهنمایی هنگام نوشتن؛ متن ترانه دست نمی‌خورد و چیزی خودکار بازنویسی نمی‌شود.
+                  </p>
+                </div>
+
+                {analysis.sections.length === 0 ||
+                analysis.lines.every((l) => l.kind !== 'lyric') ? (
+                  <p className="text-xs text-[#7E7E87]">
+                    هنوز خطی نوشته نشده است. ترانه را بنویس تا وزن و قافیه‌اش بررسی شود.
+                  </p>
+                ) : (
+                  analysis.sections.map((section) => (
+                    <div
+                      key={section.index}
+                      className="bg-[#141416] border border-white/[0.07] rounded-xl p-4 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-white" dir="auto">
+                          {section.label || 'بخش آغازین'}
+                        </span>
+                        <span className="text-[11px] font-mono tabular-nums text-[#94949D]">
+                          وزن غالب: {section.modeSyllables} هجا · میانه: {section.medianSyllables}
+                          {section.rhymePattern && (
+                            <span dir="ltr" className="ms-2 text-[#DCDCE0]">
+                              {section.rhymePattern}
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                      <div className="divide-y divide-white/[0.05]">
+                        {section.lyricLineIndices.map((i) => {
+                          const info = analysis.lines[i];
+                          const isSelected = suggestionLine?.index === i;
+                          return (
+                            <button
+                              key={i}
+                              type="button"
+                              onClick={() => setSelectedLine(i)}
+                              className={`w-full flex items-center gap-2.5 py-1.5 px-1.5 rounded-md text-right transition-colors ${
+                                isSelected ? 'bg-white/[0.07]' : 'hover:bg-white/[0.04]'
+                              }`}
+                              title="برای پیشنهاد قافیه انتخاب کن"
+                            >
+                              <span className="text-[10px] font-mono tabular-nums text-[#63636C] w-6 shrink-0">
+                                {i + 1}
+                              </span>
+                              <span
+                                dir="auto"
+                                className="flex-1 min-w-0 truncate text-xs text-[#ECECEF]"
+                              >
+                                {info.text.trim()}
+                              </span>
+                              {info.rhymeLetter && (
+                                <span className="shrink-0 px-1.5 py-px rounded text-[10px] font-mono border border-white/[0.12] bg-white/[0.05] text-[#DCDCE0]">
+                                  {info.rhymeLetter}
+                                  {info.rhymeKey ? ` · ${info.rhymeKey}` : ''}
+                                </span>
+                              )}
+                              <span
+                                className={`shrink-0 px-1.5 py-px rounded text-[10px] font-mono tabular-nums border ${
+                                  info.flagged
+                                    ? 'text-amber-300 border-amber-400/40 bg-amber-400/10'
+                                    : 'text-[#94949D] border-white/[0.1] bg-white/[0.04]'
+                                }`}
+                              >
+                                {info.syllables} هجا
+                                {info.deviation !== 0
+                                  ? ` (${info.deviation > 0 ? '+' : ''}${info.deviation})`
+                                  : ''}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))
+                )}
+
+                {analysis.warnings.length > 0 && (
+                  <div className="space-y-1.5">
+                    <h4 className="text-xs font-semibold text-white">هشدارها</h4>
+                    <ul className="space-y-1">
+                      {analysis.warnings.map((w, i) => (
+                        <li
+                          key={i}
+                          className="text-[11px] leading-relaxed text-amber-200/90 bg-amber-400/[0.06] border border-amber-400/20 rounded-lg px-3 py-1.5"
+                        >
+                          {w.messageFa}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {suggestionLine && (
+                  <div className="space-y-2">
+                    <h4 className="text-xs font-semibold text-white">
+                      پیشنهاد قافیه برای پایان خط {suggestionLine.index + 1}
+                      {suggestionLine.rhymeKey ? ` («${suggestionLine.rhymeKey}»)` : ''}
+                    </h4>
+                    {suggestions.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {suggestions.map((word) => (
+                          <button
+                            key={word}
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(word).catch(() => {});
+                              onNotify(`«${word}» کپی شد.`);
+                            }}
+                            title="کپی کن (متن ترانه تغییر نمی‌کند)"
+                            className="px-2.5 py-1 rounded-full text-[11px] font-medium border bg-[#1B1B1E] text-[#DCDCE0] border-white/[0.08] hover:border-white/25 hover:text-white transition-colors"
+                          >
+                            {word}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[#7E7E87]">
+                        در فهرست آغازین، واژهٔ هم‌قافیه‌ای برای این پایان پیدا نشد.
+                      </p>
+                    )}
+                    <p className="text-[10px] text-[#63636C]">
+                      پیشنهادها از یک فهرست کوچک و آغازینِ واژه‌های رایج می‌آیند، نه فرهنگ کامل
+                      قافیه. روی هر خط کلیک کن تا پیشنهادهای همان خط را ببینی؛ کلیک روی واژه فقط
+                      آن را کپی می‌کند.
+                    </p>
+                  </div>
+                )}
+
+                <p className="text-[10px] leading-relaxed text-[#63636C] border-t border-white/[0.06] pt-3">
+                  محدودیت صادقانه: این شمارش یک حدس بر پایهٔ املاست، نه موتور عروض. مصوت‌های
+                  کوتاه (ـَ ـِ ـُ) و اضافه در نوشتار فارسی نمی‌آیند، پس بعضی خط‌ها یک هجا کم یا
+                  زیاد شمرده می‌شوند و حذف و ادغام هنگام خواندن هم با متن نوشته فرق دارد. برای
+                  هم‌وزن نگه داشتن خط‌ها راهنمای خوبی است، داور نهایی گوش خودت است.
+                </p>
+              </div>
             )}
 
             {tab === 'vars' && (

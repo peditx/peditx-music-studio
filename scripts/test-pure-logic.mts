@@ -274,4 +274,714 @@ assert.notEqual(applied.chain[0].id, popVocal.chain[0].id); // fresh ids
 assert.ok(applied.sends.reverb > 0);
 
 
+
+
+// --- Phase 1: project file serialize / version guard / migration ---
+import {
+  autosaveFileName, autosavesToRotate, isAutosaveFileName, parseProject,
+  projectFileName, projectNameFromPath, serializeParams, serializeProject,
+  shouldOfferRecovery, stripDeadBlobUrls, upsertRecentProject,
+  PROJECT_VERSION, type ProjectState,
+} from '../src/lib/projectFile.ts';
+import {
+  deriveSetupSteps, missingModels, nextSetupStep, planPrepareEverything,
+  type SetupSnapshot,
+} from '../src/lib/setupWizard.ts';
+import {
+  classifyAudioFile, importFileName, isSupportedAudioFile, localFilePath,
+  localFileUrl, titleFromFileName, uniqueImportName,
+} from '../src/lib/audioImport.ts';
+
+const projectState = {
+  tracks: [{
+    id: 't1', title: 'Song', genre: 'Pop', mood: '—', themes: [], bpm: 120,
+    keyScale: 'C Major', timeSignature: '4/4', duration: 60, language: 'Persian',
+    instrumental: false, coverUrl: '', prompt: 'p', lyrics: '[Verse] la',
+    waveform: [0.5], waveformReal: true, liked: false,
+    createdAt: '2026-12-31T00:00:00.000Z', modelId: 'acestep-v15-turbo',
+    lmModelId: 'acestep-5Hz-lm-0.6B', taskType: 'text2music',
+    inferenceSteps: 8, seed: 1, source: 'imported',
+    audioUrl: 'local-file:E:\\AI\\imports\\song.wav',
+    localAudioPath: 'E:\\AI\\imports\\song.wav',
+    stems: [{
+      id: 's1', name: 'vox', instrument: 'Imported Audio', trackClass: 'vocals',
+      color: '#fff', volume: 0.8, pan: 0, muted: false, solo: false,
+      customAudioUrl: 'blob:http://tauri.localhost/dead',
+      clips: [{ id: 'c1', label: 'vox', startBar: 1, endBar: 9, waveform: [0.4],
+        sourceStartSec: 2, sourceEndSec: 30, timelineStartSec: 0, pitchSemitones: 2 }],
+      fxChain: [{ id: 'f1', type: 'eq4', bypass: false, params: {} }],
+      sends: { reverb: 0.3, delay: 0 },
+    }],
+  }],
+  activeTrackId: 't1', songTitle: 'Song', notes: 'n',
+  params: { ...params, sourceAudioFile: undefined },
+  stemChats: { t1: [{ id: 'm1', role: 'user', text: 'سلام', at: 1 }] },
+  masterByTrack: { t1: { enabled: true, targetLufs: -14, ceilingDbTp: -1,
+    warmthDb: 1, glueThresholdDb: -12, glueRatio: 2, bypass: false } },
+} as unknown as ProjectState;
+
+const serialized = serializeProject('آهنگ من', projectState, null, new Date('2026-12-31T10:00:00Z'));
+assert.equal(serialized.version, PROJECT_VERSION);
+assert.equal(serialized.name, 'آهنگ من');
+// dead blob stem URL stripped, local-file reference kept
+assert.equal(serialized.state.tracks[0].stems[0].customAudioUrl, undefined);
+assert.equal(serialized.state.tracks[0].audioUrl, 'local-file:E:\\AI\\imports\\song.wav');
+const roundTrip = parseProject(JSON.stringify(serialized));
+assert.equal(roundTrip.ok, true);
+if (roundTrip.ok) {
+  assert.equal(roundTrip.migratedFrom, null);
+  assert.equal(roundTrip.project.state.tracks[0].stems[0].clips[0].pitchSemitones, 2);
+  assert.equal(roundTrip.project.state.stemChats?.t1[0].text, 'سلام');
+  assert.equal(roundTrip.project.state.masterByTrack?.t1.targetLufs, -14);
+}
+// future version refused, not guessed
+const future = parseProject(JSON.stringify({ ...serialized, version: PROJECT_VERSION + 1 }));
+assert.equal(future.ok, false);
+if (!future.ok) assert.match(future.error, /newer version/);
+// legacy snapshot + legacy ui-state migrate
+const legacySnap = parseProject(JSON.stringify({
+  title: 'Old', model: 'acestep-v15-base', lmModel: 'acestep-5Hz-lm-0.6B',
+  params, activeTrack: projectState.tracks[0],
+}));
+assert.equal(legacySnap.ok, true);
+if (legacySnap.ok) {
+  assert.equal(legacySnap.migratedFrom, 'legacy snapshot');
+  assert.equal(legacySnap.project.state.activeModelId, 'acestep-v15-base');
+}
+const legacyUi = parseProject(JSON.stringify({ tracks: projectState.tracks, songTitle: 'UI' }));
+assert.equal(legacyUi.ok, true);
+if (legacyUi.ok) assert.equal(legacyUi.migratedFrom, 'studio-ui-state');
+assert.equal(parseProject('not json').ok, false);
+assert.equal(parseProject('{"hello":1}').ok, false);
+assert.equal(parseProject(JSON.stringify({ format: serialized.format, version: 1, state: {} })).ok, false);
+// params serialization drops File handles + blob urls
+const serParams = serializeParams({
+  ...params, sourceAudioUrl: 'blob:x', sourceAudioFile: new File(['a'], 'a.wav'),
+} as GenerationParams);
+assert.equal(serParams.sourceAudioUrl, undefined);
+assert.equal('sourceAudioFile' in serParams, false);
+assert.equal(stripDeadBlobUrls(projectState.tracks)[0].stems[0].customAudioUrl, undefined);
+// filenames keep Persian, strip path chars
+assert.equal(projectFileName('آهنگ من'), 'آهنگ من.peditx.json');
+assert.equal(projectFileName('a/b:c*?'), 'a b c.peditx.json');
+assert.equal(projectFileName('  '), 'Untitled Project.peditx.json');
+assert.equal(projectNameFromPath('E:\\AI\\projects\\آهنگ من.peditx.json'), 'آهنگ من');
+// recents dedupe + cap
+let recents = upsertRecentProject([], { name: 'A', path: '/a.json', openedAt: '1' });
+recents = upsertRecentProject(recents, { name: 'B', path: '/b.json', openedAt: '2' });
+recents = upsertRecentProject(recents, { name: 'A2', path: '/a.json', openedAt: '3' });
+assert.deepEqual(recents.map((r) => r.path), ['/a.json', '/b.json']);
+assert.equal(recents[0].name, 'A2');
+// autosave rotation + recovery decision
+assert.equal(isAutosaveFileName(autosaveFileName(new Date(123))), true);
+assert.deepEqual(
+  autosavesToRotate(['autosave-1.peditx.json', 'autosave-2.peditx.json', 'autosave-3.peditx.json', 'x.json'], 2),
+  ['autosave-1.peditx.json']
+);
+assert.equal(shouldOfferRecovery({ previousCleanExit: false, latestAutosaveAtMs: 200, lastManualSaveAtMs: 100 }), true);
+assert.equal(shouldOfferRecovery({ previousCleanExit: true, latestAutosaveAtMs: 200, lastManualSaveAtMs: 100 }), false);
+assert.equal(shouldOfferRecovery({ previousCleanExit: false, latestAutosaveAtMs: 50, lastManualSaveAtMs: 100 }), false);
+assert.equal(shouldOfferRecovery({ previousCleanExit: null, latestAutosaveAtMs: 200, lastManualSaveAtMs: null }), false);
+assert.equal(shouldOfferRecovery({ previousCleanExit: false, latestAutosaveAtMs: null, lastManualSaveAtMs: null }), false);
+
+// --- Phase 1: setup wizard derivation ---
+const sel = { ditModelId: 'acestep-v15-turbo', ditSizeGb: 4.8, lmModelId: 'acestep-5Hz-lm-0.6B', lmSizeGb: 1.4 };
+const fresh: SetupSnapshot = {
+  desktop: true, pythonFound: true, pythonVersion: 'Python 3.12.4',
+  venvExists: false, depsInstalled: false, downloadedModelIds: [],
+  serviceRunning: false, serviceState: 'stopped', healthReachable: false,
+  modelInitialized: null, llmInitialized: null, diskFreeGb: 200,
+};
+assert.deepEqual(missingModels(fresh, sel), ['acestep-v15-turbo', 'acestep-5Hz-lm-0.6B']);
+let steps = deriveSetupSteps(fresh, sel);
+assert.equal(steps[0].status, 'done'); // python
+assert.equal(nextSetupStep(steps)?.id, 'venv');
+let plan = planPrepareEverything(fresh, sel);
+assert.deepEqual(plan.actions.map((a) => a.kind),
+  ['create_venv', 'download_models', 'start_service', 'wait_health', 'init_model']);
+assert.ok(Math.abs(plan.downloadGb - 6.2) < 0.01);
+assert.equal(plan.blocker, null);
+// no python = hard blocker, no actions
+const noPy = { ...fresh, pythonFound: false, pythonVersion: null };
+assert.equal(nextSetupStep(deriveSetupSteps(noPy, sel))?.status, 'blocked');
+plan = planPrepareEverything(noPy, sel);
+assert.equal(plan.actions.length, 0);
+assert.match(plan.blocker || '', /Python 3\.11/);
+// venv without deps still needs install step
+const noDeps = { ...fresh, venvExists: true, depsInstalled: false,
+  downloadedModelIds: ['acestep-v15-turbo', 'acestep-5Hz-lm-0.6B'] };
+plan = planPrepareEverything(noDeps, sel);
+assert.deepEqual(plan.actions.map((a) => a.kind),
+  ['create_venv', 'start_service', 'wait_health', 'init_model']);
+assert.equal(plan.downloadGb, 0);
+// ready machine: no actions
+const ready: SetupSnapshot = { ...fresh, venvExists: true, depsInstalled: true,
+  downloadedModelIds: ['acestep-v15-turbo', 'acestep-5Hz-lm-0.6B'],
+  serviceRunning: true, serviceState: 'running', healthReachable: true,
+  modelInitialized: true, llmInitialized: true };
+steps = deriveSetupSteps(ready, sel);
+assert.ok(steps.every((s) => s.status === 'done'));
+plan = planPrepareEverything(ready, sel);
+assert.equal(plan.alreadyReady, true);
+assert.equal(plan.actions.length, 0);
+// service up but LM not initialized -> only init
+const lmMissing = { ...ready, llmInitialized: false };
+assert.equal(nextSetupStep(deriveSetupSteps(lmMissing, sel))?.id, 'init');
+assert.deepEqual(planPrepareEverything(lmMissing, sel).actions.map((a) => a.kind), ['init_model']);
+// disk too small for download -> blocker
+plan = planPrepareEverything({ ...fresh, diskFreeGb: 3 }, sel);
+assert.equal(plan.actions.length, 0);
+assert.match(plan.blocker || '', /free/);
+// browser preview: unknown steps, blocked plan
+const browserSnap = { ...fresh, desktop: false };
+assert.ok(deriveSetupSteps(browserSnap, sel).every((s) => s.status === 'unknown'));
+assert.match(planPrepareEverything(browserSnap, sel).blocker || '', /desktop app/);
+
+// --- Phase 1: audio import classification ---
+assert.deepEqual(classifyAudioFile('song.WAV'), { ok: true, ext: 'wav', mime: 'audio/wav' });
+assert.equal(classifyAudioFile('a.mp3', '').ok, true);
+assert.equal(classifyAudioFile('a.flac').ok, true);
+assert.equal(classifyAudioFile('a.ogg').ok, true);
+assert.equal(classifyAudioFile('a.m4a').ok, true);
+assert.equal(classifyAudioFile('noext', 'audio/mpeg').ok, true);
+assert.equal(classifyAudioFile('a.aac').ok, false);
+assert.equal(classifyAudioFile('a.txt', 'text/plain').ok, false);
+assert.equal(isSupportedAudioFile('x.opus'), false);
+assert.equal(titleFromFileName('my_song-final.mp3'), 'my song final');
+assert.equal(importFileName('a/b:c.wav', 'wav'), 'b c.wav');
+assert.equal(uniqueImportName(['song.wav'], 'song.wav'), 'song-1.wav');
+assert.equal(uniqueImportName(['song.wav', 'song-1.wav'], 'song.wav'), 'song-2.wav');
+assert.equal(uniqueImportName([], 'song.wav'), 'song.wav');
+assert.equal(localFilePath(localFileUrl('E:\\AI\\imports\\s.wav')), 'E:\\AI\\imports\\s.wav');
+assert.equal(localFilePath('blob:x'), null);
+
+// --- Phase 2: WAV encode ---
+import { encodeWav, parseWavHeader } from '../src/lib/wavEncode.ts';
+import { buildId3v23Tag, prependId3, sniffCoverArt } from '../src/lib/id3.ts';
+import { crc8Flac, crc16Flac, encodeFlac, md5 } from '../src/lib/flacEncode.ts';
+import { encodeMp3Layer2, mp3FrameHeader } from '../src/lib/mp3Encode.ts';
+import {
+  addCompSegment, clampLatencyMs, compDurationSec, countInClicks,
+  countInDurationSec, micErrorMessage, punchRange, renderCompChannels,
+  takePlacementSec, takeToStem, type RecordedTake,
+} from '../src/lib/recording.ts';
+import { exportSlug, mixFileName, stemFileName } from '../src/lib/exportAudio.ts';
+
+{
+  const left = new Float32Array([0, 0.5, -0.5, 1, -1]);
+  const right = new Float32Array([0.25, -0.25, 0, 0, 0]);
+  const wav = encodeWav([left, right], 44100, 16, { title: 'Test', artist: 'PeDitX' });
+  const header = parseWavHeader(wav);
+  assert.equal(header?.channels, 2);
+  assert.equal(header?.sampleRate, 44100);
+  assert.equal(header?.bitDepth, 16);
+  assert.equal(header?.frames, 5);
+  assert.equal(String.fromCharCode(...wav.subarray(0, 4)), 'RIFF');
+  // sample values: frame1 left 0.5 -> 16384 (0.5*32767 rounded)
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  assert.equal(view.getInt16(44 + 4, true), Math.round(0.5 * 32767));
+  assert.equal(view.getInt16(44 + 12, true), 32767);
+  assert.equal(view.getInt16(44 + 16, true), -32767);
+  // LIST/INFO present after data
+  const text = new TextDecoder('latin1').decode(wav);
+  assert.ok(text.includes('LIST') && text.includes('INAM') && text.includes('Test'));
+  const wav24 = encodeWav([left], 48000, 24);
+  assert.equal(parseWavHeader(wav24)?.bitDepth, 24);
+  assert.equal(parseWavHeader(wav24)?.frames, 5);
+  assert.equal(parseWavHeader(new Uint8Array(10)), null);
+}
+
+// --- Phase 2: ID3v2.3 ---
+{
+  const tag = buildId3v23Tag({ title: 'سلام', artist: 'Peditx', album: 'X' });
+  assert.equal(String.fromCharCode(...tag.subarray(0, 3)), 'ID3');
+  assert.equal(tag[3], 3);
+  const size = (tag[6] << 21) | (tag[7] << 14) | (tag[8] << 7) | tag[9];
+  assert.equal(size, tag.length - 10);
+  const text = new TextDecoder('latin1').decode(tag);
+  assert.ok(text.includes('TIT2') && text.includes('TPE1') && text.includes('TALB'));
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  const cover = sniffCoverArt(jpeg);
+  assert.equal(cover?.mime, 'image/jpeg');
+  assert.equal(sniffCoverArt(new Uint8Array([1, 2, 3])), null);
+  const withCover = buildId3v23Tag({ title: 'T' }, cover);
+  assert.ok(new TextDecoder('latin1').decode(withCover).includes('APIC'));
+  assert.equal(buildId3v23Tag({}).length, 0);
+  const mp3 = new Uint8Array([0xff, 0xfb, 0x90, 0x00]);
+  const tagged = prependId3(mp3, { title: 'T' });
+  assert.deepEqual([...tagged.subarray(tagged.length - 4)], [...mp3]);
+}
+
+// --- Phase 2: FLAC structure / CRC / MD5 ---
+{
+  // MD5 known vector: md5("abc")
+  const digest = md5(new TextEncoder().encode('abc'));
+  const hex = [...digest].map((b) => b.toString(16).padStart(2, '0')).join('');
+  assert.equal(hex, '900150983cd24fb0d6963f7d28e17f72');
+  assert.equal(crc8Flac(new Uint8Array([0x31, 0x32, 0x33])), crc8Flac(new Uint8Array([0x31, 0x32, 0x33])));
+  assert.notEqual(crc16Flac(new Uint8Array([1, 2, 3])), crc16Flac(new Uint8Array([1, 2, 4])));
+
+  const sr = 44100;
+  const sine = new Float32Array(sr / 10);
+  for (let i = 0; i < sine.length; i++) sine[i] = 0.5 * Math.sin((2 * Math.PI * 440 * i) / sr);
+  const flac = encodeFlac([sine, sine], sr, { title: 'T', artist: 'A' });
+  assert.equal(String.fromCharCode(...flac.subarray(0, 4)), 'fLaC');
+  // first metadata block: STREAMINFO (type 0), length 34
+  assert.equal(flac[4] & 0x7f, 0);
+  assert.equal((flac[5] << 16) | (flac[6] << 8) | flac[7], 34);
+  // frame sync after metadata blocks: search for 0xFF 0xF8/0xF9 pattern
+  let syncAt = -1;
+  for (let i = 4; i < flac.length - 1; i++) {
+    if (flac[i] === 0xff && (flac[i + 1] & 0xfe) === 0xf8) { syncAt = i; break; }
+  }
+  assert.ok(syncAt > 0, 'FLAC frame sync present');
+  // silence compresses far below PCM size
+  const silence = encodeFlac([new Float32Array(sr)], sr);
+  assert.ok(silence.length < sr / 4, `silence FLAC small (${silence.length})`);
+}
+
+// --- Phase 2: MP3 (Layer II) frame header + encode shape ---
+{
+  const header = mp3FrameHeader(256, 2, false);
+  assert.equal(header >>> 20, 0xfff); // sync
+  assert.equal((header >> 19) & 1, 1); // MPEG-1
+  assert.equal((header >> 17) & 3, 2); // Layer II
+  assert.equal((header >> 12) & 15, 12); // 256 kbps
+  assert.equal((header >> 10) & 3, 0); // 44.1 kHz
+  assert.equal((header >> 6) & 3, 0); // stereo
+  const monoHeader = mp3FrameHeader(128, 1, true);
+  assert.equal((monoHeader >> 6) & 3, 3);
+  assert.equal((monoHeader >> 9) & 1, 1); // padding
+
+  const sr = 44100;
+  const tone = new Float32Array(sr / 2);
+  for (let i = 0; i < tone.length; i++) tone[i] = 0.6 * Math.sin((2 * Math.PI * 1000 * i) / sr);
+  const mp3 = encodeMp3Layer2([tone, tone], sr, 256);
+  // 0.5s at 256 kbps ~= 16000 bytes, frame-aligned
+  assert.ok(Math.abs(mp3.length - 16000) < 2000, `mp3 size ${mp3.length}`);
+  assert.equal(mp3[0], 0xff);
+  assert.equal(mp3[1] & 0xe6, 0xe4); // sync + Layer II bits
+  assert.throws(() => encodeMp3Layer2([tone], 48000, 128));
+}
+
+// --- Phase 2: recording / takes / comp / latency ---
+{
+  assert.equal(takePlacementSec(10, 120), 9.88);
+  assert.equal(takePlacementSec(0.05, 200), 0);
+  assert.equal(clampLatencyMs(5000), 1000);
+  assert.equal(clampLatencyMs(Number.NaN), 0);
+  const clicks = countInClicks(120, 4);
+  assert.equal(clicks.length, 4);
+  assert.equal(clicks[0].atSec, 0);
+  assert.ok(Math.abs(clicks[1].atSec - 0.5) < 1e-9);
+  assert.equal(clicks[0].accent, true);
+  assert.equal(countInDurationSec(120, 4), 2);
+  assert.deepEqual(punchRange({ start: 5, end: 9 }, 30), { start: 5, end: 9 });
+  assert.equal(punchRange({ start: 5, end: 5.05 }, 30), null);
+  assert.equal(punchRange(null, 30), null);
+  assert.match(micErrorMessage({ name: 'NotAllowedError' }), /permission was denied/);
+  assert.match(micErrorMessage({ name: 'NotFoundError' }), /No microphone/);
+
+  const take: RecordedTake = {
+    id: 'take-1', takeNumber: 2, stemId: 'rec-1', name: 'Vocals Take 2',
+    trackClass: 'vocals', audioUrl: 'local-file:E:\\AI\\recordings\\t.wav',
+    localAudioPath: 'E:\\AI\\recordings\\t.wav', startSec: 4, durationSec: 8,
+    sampleRate: 44100, latencyMs: 80, punchInSec: 4, punchOutSec: 12,
+    recordedAt: '2026-12-31T00:00:00.000Z', waveform: [0.1, 0.5],
+  };
+  const stem = takeToStem(take, '#F6B73C', 2);
+  assert.equal(stem.origin, 'recording');
+  assert.equal(stem.customAudioUrl, take.audioUrl);
+  assert.equal(stem.clips[0].timelineStartSec, 4);
+  assert.equal(stem.clips[0].sourceEndSec, 8);
+  assert.equal(stem.recording?.latencyMs, 80);
+
+  // Comp: overlapping segment replaces, sorted by timeline
+  let segments = addCompSegment([], {
+    id: 'a', takeId: 'take-1', sourceStartSec: 0, sourceEndSec: 4, timelineStartSec: 4,
+  });
+  segments = addCompSegment(segments, {
+    id: 'b', takeId: 'take-2', sourceStartSec: 2, sourceEndSec: 6, timelineStartSec: 6,
+  });
+  assert.equal(segments.length, 1);
+  assert.equal(segments[0].id, 'b');
+  segments = addCompSegment(segments, {
+    id: 'c', takeId: 'take-1', sourceStartSec: 0, sourceEndSec: 2, timelineStartSec: 4,
+  });
+  assert.deepEqual(segments.map((s) => s.id), ['c', 'b']);
+  assert.equal(compDurationSec(segments), 10);
+
+  // Comp render places samples at the right timeline offset
+  const sr = 1000;
+  const takeA = new Float32Array(4000).fill(0.5);
+  const rendered = renderCompChannels(
+    [{ id: 'x', takeId: 'take-1', sourceStartSec: 1, sourceEndSec: 2, timelineStartSec: 3 }],
+    new Map([['take-1', [takeA]]]),
+    sr,
+    1
+  );
+  assert.equal(rendered[0].length, 4000);
+  assert.equal(rendered[0][100], 0);
+  assert.ok(Math.abs(rendered[0][3500] - 0.5) < 0.01);
+}
+
+// --- Phase 2: export naming ---
+{
+  assert.equal(exportSlug('My Song: Final!'), 'My-Song-Final');
+  assert.equal(mixFileName('My Song', 'flac'), 'My-Song-mix.flac');
+  assert.equal(stemFileName('My Song', 'Vocals Take 2', 'mp3', 0), '01-My-Song-Vocals-Take-2.mp3');
+}
+
+
+// --- Phase 3: automation envelopes ---
+import {
+  addAutomationPoint, buildEndRampEnvelope, buildStartRampEnvelope,
+  buildSweepEnvelope, clampAutomationValue, deleteAutomationPoint,
+  envelopeIsActive, formatAutomationValue, moveAutomationPoint,
+  normalizeEnvelope, sampleEnvelope, sanitizeEnvelope, scheduleEnvelope,
+  setEnvelopeBypass, staticParamValue, withStemEnvelope,
+} from '../src/lib/automation.ts';
+{
+  const env = {
+    points: [
+      { id: 'a', timeSec: 10, value: 1 },
+      { id: 'b', timeSec: 20, value: 0 },
+      { id: 'c', timeSec: 30, value: 0.5 },
+    ],
+  };
+  // hold before first / after last, linear between
+  assert.equal(sampleEnvelope(env, 0, 9), 1);
+  assert.equal(sampleEnvelope(env, 10, 9), 1);
+  assert.equal(sampleEnvelope(env, 15, 9), 0.5);
+  assert.equal(sampleEnvelope(env, 25, 9), 0.25);
+  assert.equal(sampleEnvelope(env, 99, 9), 0.5);
+  // bypass / empty / absent -> fallback
+  assert.equal(sampleEnvelope(setEnvelopeBypass(env, true), 15, 9), 9);
+  assert.equal(sampleEnvelope({ points: [] }, 15, 9), 9);
+  assert.equal(sampleEnvelope(undefined, 15, 9), 9);
+  assert.equal(envelopeIsActive(env), true);
+  assert.equal(envelopeIsActive(setEnvelopeBypass(env, true)), false);
+  // clamping per parameter
+  assert.equal(clampAutomationValue('gain', 3), 1.5);
+  assert.equal(clampAutomationValue('pan', -4), -1);
+  assert.equal(clampAutomationValue('reverbSend', 2), 1);
+  // add / move / delete points
+  let e2 = addAutomationPoint(undefined, 'gain', 5, 0.5);
+  assert.equal(e2.points.length, 1);
+  e2 = addAutomationPoint(e2, 'gain', 15, 1);
+  assert.equal(sampleEnvelope(e2, 10, 0), 0.75);
+  const firstId = e2.points[0].id;
+  e2 = moveAutomationPoint(e2, 'gain', firstId, 0, 0);
+  assert.equal(sampleEnvelope(e2, 7.5, 9), 0.5);
+  e2 = deleteAutomationPoint(e2, firstId);
+  assert.equal(e2.points.length, 1);
+  // normalize sorts + dedupes + clamps
+  const norm = normalizeEnvelope(
+    { points: [
+      { id: 'x', timeSec: 20, value: 9 },
+      { id: 'y', timeSec: 10, value: 0.2 },
+      { id: 'z', timeSec: 10, value: 0.4 },
+    ] },
+    'gain'
+  );
+  assert.deepEqual(norm.points.map((pt) => pt.id), ['z', 'x']);
+  assert.equal(norm.points[1].value, 1.5);
+  // fade builders keep earlier points, anchor correctly
+  const fadeOut = buildEndRampEnvelope(env, 'gain', 40, { fadeSec: 8, fromValue: 1, toValue: 0 });
+  assert.equal(sampleEnvelope(fadeOut, 32, 9), 0.5); // held value at fade start
+  assert.equal(sampleEnvelope(fadeOut, 36, 9), 0.25);
+  assert.equal(sampleEnvelope(fadeOut, 40, 9), 0);
+  assert.equal(sampleEnvelope(fadeOut, 15, 9), 0.5); // earlier curve untouched
+  const fadeIn = buildStartRampEnvelope(undefined, 'gain', 60, { fadeSec: 8, fromValue: 0, toValue: 1 });
+  assert.equal(sampleEnvelope(fadeIn, 0, 9), 0);
+  assert.equal(sampleEnvelope(fadeIn, 4, 9), 0.5);
+  assert.equal(sampleEnvelope(fadeIn, 60, 9), 1);
+  const sweep = buildSweepEnvelope('pan', 60, -0.8, 0.8);
+  assert.ok(Math.abs(sampleEnvelope(sweep, 30, 9)) < 1e-9);
+  // scheduling: exact linearRamp segments, scale + start offset honored
+  const calls: [string, number, number][] = [];
+  const fakeParam = {
+    setValueAtTime: (v: number, t: number) => calls.push(['set', v, t]),
+    linearRampToValueAtTime: (v: number, t: number) => calls.push(['ramp', v, t]),
+  };
+  assert.equal(
+    scheduleEnvelope(fakeParam, env, { ctxTimeAtOffset: 100, startOffsetSec: 15, scale: 0.8, fallback: 1 }),
+    true
+  );
+  assert.deepEqual(calls, [
+    ['set', 0.4, 100],       // sampled 0.5 at 15s, scaled by lane gain 0.8
+    ['ramp', 0, 105],        // point b at 20s
+    ['ramp', 0.4, 115],      // point c at 30s
+  ]);
+  assert.equal(
+    scheduleEnvelope(fakeParam, setEnvelopeBypass(env, true), { ctxTimeAtOffset: 0, startOffsetSec: 0, fallback: 1 }),
+    false
+  );
+  // stem envelope attach/detach + static values + readout
+  const stem = {
+    id: 's', name: 'Gtr', instrument: '', trackClass: 'guitar', color: '#fff',
+    volume: 0.8, pan: -0.3, muted: false, solo: false, clips: [],
+    sends: { reverb: 0.25, delay: 0.1 },
+  } as StemTrack;
+  assert.equal(staticParamValue(stem, 'gain'), 1);
+  assert.equal(staticParamValue(stem, 'pan'), -0.3);
+  assert.equal(staticParamValue(stem, 'reverbSend'), 0.25);
+  const withEnv = withStemEnvelope(stem, 'gain', env);
+  assert.equal(withEnv.automation?.gain?.points.length, 3);
+  assert.equal(withStemEnvelope(withEnv, 'gain', { points: [] }).automation, undefined);
+  assert.equal(formatAutomationValue('pan', -0.5), 'L50');
+  assert.equal(formatAutomationValue('gain', 1), '+0.0 dB');
+  assert.equal(formatAutomationValue('reverbSend', 0.25), '25%');
+  // sanitize untrusted project JSON
+  assert.equal(sanitizeEnvelope({ points: [{ timeSec: 'x', value: 1 }] }, 'gain'), undefined);
+  assert.equal(sanitizeEnvelope(null, 'gain'), undefined);
+  const clean = sanitizeEnvelope({ bypass: true, points: [{ timeSec: 5, value: 99 }] }, 'gain');
+  assert.equal(clean?.bypass, true);
+  assert.equal(clean?.points[0].value, 1.5);
+}
+
+// --- Phase 3: chord track ---
+import {
+  chordName, estimateKeyFromProgression, injectChordGuidance, parseChord,
+  parseChordProgressionText, parseKeyScale, progressionToPrompt,
+  sanitizeChordProgression, setBarChord, suggestProgression,
+  transposeProgression,
+} from '../src/lib/chords.ts';
+{
+  assert.deepEqual(parseChord('Am'), { root: 'A', quality: 'min' });
+  assert.deepEqual(parseChord('F#m7'), { root: 'F#', quality: 'min7' });
+  assert.deepEqual(parseChord('Eb'), { root: 'Eb', quality: 'maj' });
+  assert.deepEqual(parseChord('G7'), { root: 'G', quality: '7' });
+  assert.deepEqual(parseChord('Bdim'), { root: 'B', quality: 'dim' });
+  assert.deepEqual(parseChord('Dsus4'), { root: 'D', quality: 'sus4' });
+  assert.deepEqual(parseChord('Cmaj7'), { root: 'C', quality: 'maj7' });
+  assert.equal(parseChord('H7'), null);
+  assert.equal(parseChord('Amxyz'), null);
+  assert.equal(chordName({ root: 'A', quality: 'min7' }), 'Am7');
+  const prog = parseChordProgressionText('Am F C G')!;
+  assert.equal(prog?.bars.length, 4);
+  assert.deepEqual(prog?.bars.map(chordName), ['Am', 'F', 'C', 'G']);
+  assert.equal(parseChordProgressionText('Am F H G'), null);
+  assert.deepEqual(
+    parseChordProgressionText('| C | G | Am | F |')?.bars.map(chordName),
+    ['C', 'G', 'Am', 'F']
+  );
+  // transpose keeps spelling family
+  assert.deepEqual(transposeProgression(prog, 2).bars.map(chordName), ['Bm', 'G', 'D', 'A']);
+  assert.deepEqual(transposeProgression(prog, -2).bars.map(chordName), ['Gm', 'Eb', 'Bb', 'F']);
+  const flatProg = parseChordProgressionText('Eb Bb Cm Ab')!;
+  assert.deepEqual(transposeProgression(flatProg, 1).bars.map(chordName), ['E', 'B', 'C#m', 'A']);
+  // set / clear a bar
+  const edited = setBarChord(prog, 2, { root: 'D', quality: 'min' });
+  assert.equal(edited.bars.length, 4);
+  assert.equal(setBarChord(prog, 2, null).bars.length, 3);
+  // key parsing + suggestion from track metadata
+  assert.deepEqual(parseKeyScale('C Major'), { root: 'C', pitchClass: 0, minor: false, label: 'C Major' });
+  assert.equal(parseKeyScale('A minor')?.minor, true);
+  assert.equal(parseKeyScale('F# Minor')?.pitchClass, 6);
+  assert.equal(parseKeyScale(''), null);
+  assert.deepEqual(suggestProgression('C Major')?.bars.map(chordName), ['C', 'G', 'Am', 'F']);
+  assert.deepEqual(suggestProgression('A Minor')?.bars.map(chordName), ['Am', 'F', 'C', 'G']);
+  assert.deepEqual(suggestProgression('Eb Major')?.bars.map(chordName), ['Eb', 'Bb', 'Cm', 'Ab']);
+  assert.equal(suggestProgression(undefined), null);
+  assert.equal(estimateKeyFromProgression(prog)?.label, 'A Minor');
+  assert.equal(estimateKeyFromProgression(parseChordProgressionText('C G Am F')!)?.label, 'C Major');
+  // prompt text + idempotent injection + disabled = untouched
+  const guidance = progressionToPrompt(prog, { keyScale: 'A Minor', bpm: 120 });
+  assert.match(guidance, /\| Am \| F \| C \| G \|/);
+  assert.match(guidance, /A Minor/);
+  assert.match(guidance, /120 BPM/);
+  const injected = injectChordGuidance('warm guitar', prog, { keyScale: 'A Minor', bpm: 120 });
+  assert.match(injected, /^warm guitar, chord progression/);
+  assert.equal(injectChordGuidance(injected, prog, {}), injected);
+  assert.equal(injectChordGuidance('warm guitar', { enabled: false, bars: prog.bars }, {}), 'warm guitar');
+  assert.equal(progressionToPrompt(undefined), '');
+  // payload carries the guidance in prompt + caption
+  const chordPayload = buildReleaseTaskPayload(
+    { ...params, prompt: 'pop', globalCaption: 'full song', chordProgression: prog },
+    'acestep-v15-base'
+  );
+  assert.match(chordPayload.prompt, /chord progression, one chord per bar: \| Am/);
+  assert.match(chordPayload.global_caption || '', /chord progression/);
+  // sanitize untrusted JSON
+  assert.equal(sanitizeChordProgression({ bars: [{ bar: 1, root: 'H', quality: 'maj' }] }), undefined);
+  assert.equal(
+    sanitizeChordProgression({ enabled: false, bars: [{ bar: 2, root: 'C', quality: 'bogus' }] })?.bars[0].quality,
+    'maj'
+  );
+}
+
+// --- Phase 3: project format v2 + v1 migration guard ---
+{
+  assert.equal(PROJECT_VERSION, 2);
+  const v2State = {
+    ...projectState,
+    masterAutomationByTrack: {
+      t1: { points: [{ id: 'm1', timeSec: 0, value: 1 }, { id: 'm2', timeSec: 60, value: 0 }] },
+    },
+    chordProgression: { enabled: true, bars: [{ bar: 1, root: 'A', quality: 'min' }] },
+    chordByTrack: { t1: { enabled: true, bars: [{ bar: 1, root: 'C', quality: 'maj' }] } },
+  } as unknown as ProjectState;
+  const v2 = parseProject(JSON.stringify(serializeProject('V2', v2State)));
+  assert.equal(v2.ok, true);
+  if (v2.ok) {
+    assert.equal(v2.migratedFrom, null);
+    assert.equal(v2.project.state.masterAutomationByTrack?.t1.points[1].value, 0);
+    assert.equal(v2.project.state.chordProgression?.bars[0].root, 'A');
+    assert.equal(v2.project.state.chordByTrack?.t1.bars[0].root, 'C');
+  }
+  // a v1 file (Phase 1/2) still loads, fields absent, migration reported
+  const v1File = { ...serializeProject('V1', projectState), version: 1 };
+  const v1 = parseProject(JSON.stringify(v1File));
+  assert.equal(v1.ok, true);
+  if (v1.ok) {
+    assert.equal(v1.migratedFrom, 'v1');
+    assert.equal(v1.project.version, 2);
+    assert.equal(v1.project.state.masterAutomationByTrack, undefined);
+    assert.equal(v1.project.state.tracks[0].id, 't1');
+  }
+  // malformed Phase 3 fields are sanitized away, project still opens
+  const dirty = parseProject(JSON.stringify({
+    ...serializeProject('Dirty', projectState),
+    state: {
+      ...projectState,
+      masterAutomationByTrack: { t1: { points: [{ timeSec: 'x', value: 1 }] }, t2: 'nope' },
+      chordProgression: { bars: 'nope' },
+    },
+  }));
+  assert.equal(dirty.ok, true);
+  if (dirty.ok) {
+    assert.equal(dirty.project.state.masterAutomationByTrack, undefined);
+    assert.equal(dirty.project.state.chordProgression, undefined);
+  }
+}
+
+// --- Phase 3: Stem Chat automation commands (FA/EN) ---
+{
+  const faFade = parseStemChatCommand('صدای گیتار رو آخرش کم کن');
+  assert.equal(faFade.kind, 'automation');
+  if (faFade.kind === 'automation') {
+    assert.equal(faFade.action, 'fade_out_end');
+    assert.equal(faFade.param, 'gain');
+    assert.equal(faFade.instruments[0].trackClass, 'guitar');
+  }
+  const enFade = parseStemChatCommand('fade the guitar out at the end');
+  assert.equal(enFade.kind, 'automation');
+  if (enFade.kind === 'automation') assert.equal(enFade.action, 'fade_out_end');
+  const faFadeIn = parseStemChatCommand('وکال رو اولش فید این کن');
+  assert.equal(faFadeIn.kind, 'automation');
+  if (faFadeIn.kind === 'automation') assert.equal(faFadeIn.action, 'fade_in_start');
+  const faReverbRamp = parseStemChatCommand('ریورب وکال رو آخرش زیاد کن');
+  assert.equal(faReverbRamp.kind, 'automation');
+  if (faReverbRamp.kind === 'automation') {
+    assert.equal(faReverbRamp.action, 'ramp_up_end');
+    assert.equal(faReverbRamp.param, 'reverbSend');
+  }
+  const faPan = parseStemChatCommand('پن گیتار رو از چپ به راست ببر');
+  assert.equal(faPan.kind, 'automation');
+  if (faPan.kind === 'automation') assert.equal(faPan.action, 'pan_sweep');
+  const faClear = parseStemChatCommand('اتومیشن گیتار رو حذف کن');
+  assert.equal(faClear.kind, 'automation');
+  if (faClear.kind === 'automation') assert.equal(faClear.action, 'clear_automation');
+  const enClear = parseStemChatCommand('clear guitar automation');
+  assert.equal(enClear.kind, 'automation');
+  // plain commands keep their old meaning (no automation hijack)
+  assert.equal(parseStemChatCommand('گیتار رو کمتر کن').kind, 'mixer');
+  const clipFade = parseStemChatCommand('فید اوت');
+  assert.equal(clipFade.kind, 'edit');
+  assert.equal(parseStemChatCommand('به وکال ریورب سالن بده').kind, 'fx');
+  assert.equal(parseStemChatCommand('ریورب رو کمتر کن').kind, 'fx');
+}
+
+
+
+// --- Phase 4: Persian lyrics (syllables / meter / rhyme) ---
+import {
+  analyzeLyrics, countPersianLineSyllables, normalizePersian,
+  rhymeKeyOfLine, rhymeSuggestions,
+} from '../src/lib/persianLyrics.ts';
+{
+  // known lines, exact counts under the documented heuristic
+  assert.equal(countPersianLineSyllables('من تو را دوست دارم'), 6); // man to râ dust dâ-ram
+  assert.equal(countPersianLineSyllables('شب آمد و ستاره درخشید'), 10);
+  assert.equal(countPersianLineSyllables('نمی‌دانم چرا'), 6); // ZWNJ morphemes
+  assert.equal(countPersianLineSyllables('دل به تو دادم'), 5);
+  assert.equal(countPersianLineSyllables('باران آمد'), 4);
+  assert.equal(countPersianLineSyllables('خورشید و ماه'), 4);
+  assert.equal(countPersianLineSyllables('زندگی زیباست'), 5);
+  assert.equal(countPersianLineSyllables('خانه‌ها'), 3);
+  assert.equal(countPersianLineSyllables('می‌خواهم'), 3);
+  // final ه: /e/ nucleus vs /h/ coda; diphthongs; silent خوا
+  assert.equal(countPersianLineSyllables('خانه'), 2);
+  assert.equal(countPersianLineSyllables('بچه'), 2);
+  assert.equal(countPersianLineSyllables('ماه'), 1);
+  assert.equal(countPersianLineSyllables('کوه'), 1);
+  assert.equal(countPersianLineSyllables('جای من'), 2); // ای diphthong
+  assert.equal(countPersianLineSyllables('ایمان'), 2);
+  assert.equal(countPersianLineSyllables('اوج'), 1); // او diphthong
+  assert.equal(countPersianLineSyllables('موی تو'), 2);
+  assert.equal(countPersianLineSyllables('خواب'), 1); // silent و
+  assert.equal(countPersianLineSyllables('خواهر'), 2);
+  assert.equal(countPersianLineSyllables('دنیا'), 2); // ی glide before ا
+  assert.equal(countPersianLineSyllables('بیا'), 2); // ی stays vocalic
+  assert.equal(countPersianLineSyllables('نوشته'), 3);
+  assert.equal(countPersianLineSyllables('دختر'), 2); // no written vowel
+  // Arabic ي/ك normalization + written short vowels count exactly
+  assert.equal(normalizePersian('كتاب يار'), 'کتاب یار');
+  assert.equal(countPersianLineSyllables('كتاب يار'), countPersianLineSyllables('کتاب یار'));
+  assert.equal(countPersianLineSyllables('کِتابِ من'), 4); // ke-tâ-be man
+  assert.equal(countPersianLineSyllables('[Verse 1]'), 0);
+  assert.equal(countPersianLineSyllables(''), 0);
+  assert.equal(countPersianLineSyllables('hello دنیا'), 4); // mixed line
+
+  // rhyme keys: pairs that rhyme share a key, non-rhymes differ
+  const key = rhymeKeyOfLine;
+  assert.equal(key('دلم پر از باران'), key('تو جان منی جان'));
+  assert.equal(key('رفتم به خانه'), key('دلم بهانه'));
+  assert.equal(key('نگاه به ماه'), key('رفتم به راه'));
+  assert.equal(key('دلم پر از نور'), key('رفتم به دور'));
+  assert.equal(key('شکست دلم دل'), key('چیدم یک گل'));
+  assert.equal(key('در این شب'), key('دارم تب'));
+  assert.equal(key('آمدم'), key('شدم'));
+  assert.equal(key('دوست دارم'), key('این کارم'));
+  assert.equal(key('خورشید'), key('امید'));
+  assert.equal(key('دوست'), key('راست'));
+  assert.equal(key('درد'), key('مرد'));
+  assert.notEqual(key('باران'), key('ماه'));
+  assert.notEqual(key('خانه'), key('نور'));
+
+  // suggestions come from the starter dictionary, own word excluded
+  const sug = rhymeSuggestions('دلم پر از باران');
+  assert.ok(sug.includes('جان') && sug.includes('آسمان') && !sug.includes('باران'));
+  assert.ok(rhymeSuggestions('نگاه به ماه').includes('راه'));
+  assert.ok(rhymeSuggestions('رفتم به خانه').includes('بهانه'));
+  assert.deepEqual(rhymeSuggestions('[Chorus]'), []);
+
+  // section parsing + meter deviation + rhyme pattern + warnings
+  const a = analyzeLyrics(
+    '[Verse 1]\nمن تو را دوست دارم\nدل به تو دادم\nباران آمد و ماه آمد و ستاره درخشید\nدل به تو دادم\n\n[Chorus]\nدلم پر از باران\nنگاه به ماه\nتو جان منی جان\nرفتم به راه'
+  );
+  assert.equal(a.sections.length, 2);
+  assert.equal(a.sections[0].label, 'Verse 1');
+  assert.equal(a.sections[1].label, 'Chorus');
+  assert.equal(a.sections[1].rhymePattern, 'ABAB');
+  assert.equal(a.lines[3].flagged, true); // the long line deviates >= 2
+  assert.equal(a.lines[1].flagged, false);
+  assert.ok(a.warnings.some((w) => w.type === 'meter' && w.lineIndices[0] === 3));
+  assert.ok(a.warnings.some((w) => w.type === 'length' && w.lineIndices[0] === 3));
+  assert.ok(a.warnings.some((w) => w.type === 'repeat' && w.lineIndices.join(',') === '2,4'));
+  assert.equal(a.persianLyricLines, 8);
+  // AA pattern + Persian header + opening block without header
+  const b = analyzeLyrics('دلم پر از باران\nتو جان منی جان\n[ترجیع‌بند]\nزندگی زیباست\nدنیا زیباست');
+  assert.equal(b.sections.length, 2);
+  assert.equal(b.sections[0].label, '');
+  assert.equal(b.sections[0].rhymePattern, 'AA');
+  assert.equal(b.sections[1].label, 'ترجیع‌بند');
+  // cue lines neither break sections nor count
+  const c = analyzeLyrics('[Verse]\nدل به تو دادم\n[whisper]\nمن تو را دوست دارم');
+  assert.equal(c.sections.length, 1);
+  assert.equal(c.lines[2].kind, 'cue');
+  assert.equal(c.sections[0].lyricLineIndices.length, 2);
+}
+
 console.log('pure-logic tests: all passed');

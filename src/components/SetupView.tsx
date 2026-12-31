@@ -5,7 +5,7 @@
  * auto-downloaded, auto-installed, or auto-started. Before any heavy action the
  * exact command/size/VRAM/risk is shown and the user can cancel at any time.
  */
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -20,8 +20,10 @@ import {
   Server,
   ShieldCheck,
   Square,
+  ListChecks,
   Terminal,
   Trash2,
+  Wand2,
   XCircle,
 } from 'lucide-react';
 import { ACE_MODELS } from '../data/aceCatalog';
@@ -42,9 +44,19 @@ import {
 } from '../lib/tauriBridge';
 import type { ApiConnectionConfig } from '../types/studio';
 import { gpuCapsForVram } from '../lib/gpuCaps';
+import {
+  deriveSetupSteps,
+  nextSetupStep,
+  planPrepareEverything,
+  type PrepareAction,
+  type SetupSnapshot,
+  type SetupStepId,
+} from '../lib/setupWizard';
 
 interface SetupViewProps {
   apiConfig: ApiConnectionConfig;
+  activeModelId?: string;
+  activeLmId?: string;
   onUpdateApiConfig: (patch: Partial<ApiConnectionConfig>) => void;
   onTestApiConnection: () => Promise<boolean>;
   onRefreshModels: () => Promise<void>;
@@ -79,6 +91,8 @@ function statusPill(ok: boolean | null, label?: string) {
 
 export const SetupView: React.FC<SetupViewProps> = ({
   apiConfig,
+  activeModelId,
+  activeLmId,
   onUpdateApiConfig,
   onTestApiConnection,
   onRefreshModels,
@@ -182,6 +196,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
         if (action.kind === 'stop_service') {
           onUpdateApiConfig({ status: 'disconnected', enabled: false, lastMessage: 'Service stopped.' });
         }
+        return res;
       } finally {
         setBusy(null);
         setConfirmAction(null);
@@ -249,6 +264,213 @@ export const SetupView: React.FC<SetupViewProps> = ({
     } finally {
       setBusy(null);
     }
+  };
+
+  // ---- Guided first-run wizard (Phase 1) ----
+  // Read-only detection first; "Prepare everything" runs the derived plan
+  // sequentially through the same commands as the panels below, with a
+  // visible log, and stops honestly on the first failure.
+  const [healthState, setHealthState] = useState<{
+    reachable: boolean;
+    modelsInitialized: boolean | null;
+    llmInitialized: boolean | null;
+  } | null>(null);
+  const [inventoryIds, setInventoryIds] = useState<string[]>([]);
+  const [wizardDit, setWizardDit] = useState(activeModelId || 'acestep-v15-turbo');
+  const [wizardLm, setWizardLm] = useState<string | null>(activeLmId || 'acestep-5Hz-lm-0.6B');
+  const [confirmPrepare, setConfirmPrepare] = useState(false);
+  const [wizardRunning, setWizardRunning] = useState<string | null>(null);
+  const [wizardLog, setWizardLog] = useState<string[]>([]);
+  const [wizardError, setWizardError] = useState<string | null>(null);
+  const wizardCancelRef = useRef(false);
+
+  const refreshHealth = useCallback(async () => {
+    const res = await aceRequest('GET', '/health', undefined, apiConfig.baseUrl).catch(
+      () => ({ ok: false, status: 0, data: null as unknown })
+    );
+    if (!res.ok) {
+      setHealthState({ reachable: false, modelsInitialized: null, llmInitialized: null });
+      return null;
+    }
+    const data = ((res.data as any)?.data ?? res.data ?? {}) as Record<string, unknown>;
+    const state = {
+      reachable: true,
+      modelsInitialized: Boolean(data.models_initialized),
+      llmInitialized: Boolean(data.llm_initialized),
+    };
+    setHealthState(state);
+    const inv = await aceRequest('GET', '/v1/models', undefined, apiConfig.baseUrl).catch(
+      () => null
+    );
+    const invData = ((inv?.data as any)?.data ?? (inv?.data as any) ?? {}) as Record<string, any>;
+    const ids: string[] = [];
+    for (const list of [invData.models, invData.lm_models]) {
+      if (Array.isArray(list)) {
+        for (const m of list) if (m?.name) ids.push(String(m.name));
+      }
+    }
+    if (ids.length) setInventoryIds(ids);
+    return state;
+  }, [apiConfig.baseUrl]);
+
+  useEffect(() => {
+    void refreshHealth();
+  }, [refreshHealth]);
+
+  const wizardSelection = useMemo(() => {
+    const dit = ACE_MODELS.find((m) => m.id === wizardDit);
+    const lm = wizardLm ? ACE_MODELS.find((m) => m.id === wizardLm) : undefined;
+    return {
+      ditModelId: wizardDit,
+      ditSizeGb: dit?.sizeGb ?? 0,
+      lmModelId: wizardLm,
+      lmSizeGb: lm?.sizeGb ?? 0,
+    };
+  }, [wizardDit, wizardLm]);
+
+  const wizardSnapshot = useMemo<SetupSnapshot>(
+    () => ({
+      desktop: desktopRuntime === true,
+      pythonFound: Boolean(probe?.python.found),
+      pythonVersion: probe?.python.version ?? null,
+      venvExists: Boolean(probe?.venv.exists),
+      depsInstalled: probe ? probe.deps_installed ?? null : null,
+      downloadedModelIds: Array.from(
+        new Set([...(probe?.downloaded_models ?? []), ...inventoryIds])
+      ),
+      serviceRunning: Boolean(service?.running),
+      serviceState: service?.state ?? null,
+      healthReachable: healthState ? healthState.reachable : null,
+      modelInitialized: healthState?.modelsInitialized ?? null,
+      llmInitialized: healthState?.llmInitialized ?? null,
+      diskFreeGb: probe?.disk_free_gb ?? null,
+    }),
+    [desktopRuntime, probe, service, healthState, inventoryIds]
+  );
+
+  const wizardSteps = useMemo(
+    () => deriveSetupSteps(wizardSnapshot, wizardSelection),
+    [wizardSnapshot, wizardSelection]
+  );
+  const wizardNext = nextSetupStep(wizardSteps);
+  const preparePlan = useMemo(
+    () => planPrepareEverything(wizardSnapshot, wizardSelection),
+    [wizardSnapshot, wizardSelection]
+  );
+
+  const wizardSay = useCallback((line: string) => {
+    setWizardLog((prev) => [...prev.slice(-80), line]);
+  }, []);
+
+  const describePrepareAction = (action: PrepareAction): string => {
+    switch (action.kind) {
+      case 'create_venv':
+        return 'Create .venv inside the install folder and install Python dependencies (pip install -r requirements.txt)';
+      case 'download_models':
+        return `Download ${action.modelIds.join(' + ')} (${action.totalGb.toFixed(1)} GB from ${SOURCE_LABELS[downloadSource]}) into the checkpoints folder`;
+      case 'start_service':
+        return 'Start the local ACE-Step service on 127.0.0.1:8001';
+      case 'wait_health':
+        return 'Wait until GET /health answers';
+      case 'init_model':
+        return `Load ${action.ditModelId}${action.lmModelId ? ` + ${action.lmModelId}` : ''} into the service (POST /v1/init)`;
+    }
+  };
+
+  const runPrepareEverything = useCallback(async () => {
+    setConfirmPrepare(false);
+    setWizardError(null);
+    setWizardLog([]);
+    wizardCancelRef.current = false;
+    const plan = preparePlan;
+    try {
+      for (const action of plan.actions) {
+        if (wizardCancelRef.current) throw new Error('Cancelled by user.');
+        setWizardRunning(action.kind);
+        wizardSay(`▶ ${describePrepareAction(action)}`);
+        if (action.kind === 'wait_health') {
+          let ok = false;
+          for (let attempt = 0; attempt < 40 && !ok; attempt++) {
+            if (wizardCancelRef.current) throw new Error('Cancelled by user.');
+            ok = Boolean(await refreshHealth());
+            if (!ok) await new Promise((r) => window.setTimeout(r, 3000));
+          }
+          if (!ok) {
+            throw new Error(
+              'Service process started but /health never answered. Check the live log in Panel 4 · Service Control.'
+            );
+          }
+          await onTestApiConnection();
+          wizardSay('✓ /health OK');
+          continue;
+        }
+        let aceAction: AceCommandAction;
+        if (action.kind === 'create_venv') aceAction = { kind: 'create_venv' };
+        else if (action.kind === 'download_models') {
+          aceAction = {
+            kind: 'download_models',
+            models: action.modelIds.map((id) => {
+              const spec = ACE_MODELS.find((m) => m.id === id);
+              return {
+                id,
+                size_gb: spec?.sizeGb ?? 0,
+                source: downloadSource,
+                vram_min_gb: spec?.vramMinGb ?? 0,
+                category: spec?.category ?? 'dit',
+              };
+            }),
+          };
+        } else if (action.kind === 'start_service') aceAction = { kind: 'start_service' };
+        else
+          aceAction = {
+            kind: 'init_model',
+            model: action.ditModelId,
+            slot: 1,
+            init_llm: Boolean(action.lmModelId),
+            lm_model_path: action.lmModelId,
+          };
+        const res = await execute(aceAction, `wizard:${action.kind}`);
+        if (!res?.ok) {
+          throw new Error(res?.message || `${action.kind} failed.`);
+        }
+        wizardSay(`✓ ${action.kind} done`);
+        await refreshAll();
+        await refreshHealth();
+        const freshLogs = await readAceLogs(8);
+        for (const l of freshLogs.slice(-3)) wizardSay(`  ${l.message}`);
+      }
+      await refreshAll();
+      const healthy = await refreshHealth();
+      if (!healthy) {
+        throw new Error('Steps finished but /health is not answering; not claiming ready.');
+      }
+      if (!healthy.modelsInitialized || (wizardSelection.lmModelId && !healthy.llmInitialized)) {
+        throw new Error(
+          `Service is up but model initialization is not confirmed by /health (DiT: ${healthy.modelsInitialized}, LM: ${healthy.llmInitialized}). Check Panel 5 · Model Loading and the live log.`
+        );
+      }
+      await onRefreshModels();
+      wizardSay('✓ آماده است — Setup complete. You can generate music now.');
+      onNotify('Setup complete — آماده‌ی ساخت موسیقی هستی.');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setWizardError(message);
+      wizardSay(`✗ Stopped: ${message}`);
+      onNotify(`Setup stopped: ${message}`);
+    } finally {
+      setWizardRunning(null);
+      await refreshAll();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preparePlan, downloadSource, execute, refreshAll, refreshHealth, onTestApiConnection, onRefreshModels, onNotify, wizardSay]);
+
+  const STEP_LABELS: Record<SetupStepId, { en: string; fa: string; panel: Panel }> = {
+    python: { en: 'Python 3.11–3.12', fa: 'پایتون', panel: 'prereq' },
+    venv: { en: 'Environment & dependencies', fa: 'محیط و وابستگی‌ها', panel: 'runtime' },
+    models: { en: 'Model download', fa: 'دانلود مدل', panel: 'downloads' },
+    service: { en: 'Local service', fa: 'سرویس محلی', panel: 'service' },
+    init: { en: 'Load model', fa: 'بارگذاری مدل', panel: 'models' },
+    ready: { en: 'Ready', fa: 'آماده‌ی ساخت موسیقی', panel: 'diagnostics' },
   };
 
   return (
@@ -327,6 +549,157 @@ export const SetupView: React.FC<SetupViewProps> = ({
           </div>
           <div className="text-[10px] font-mono text-[#71717A] mt-1 truncate">project volume</div>
         </div>
+      </div>
+
+      {/* Guided first-run wizard */}
+      <div className="rounded-lg bg-[#141416] border border-white/[0.12] p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-[10px] font-mono uppercase tracking-[0.18em] text-[#71717A]">
+              <ListChecks className="w-3.5 h-3.5 text-[#67CE9A]" />
+              Guided setup · راه‌اندازی قدم‌به‌قدم
+            </div>
+            <h2 className="font-display text-lg font-semibold text-white mt-1">
+              {preparePlan.alreadyReady
+                ? 'Everything is ready · همه‌چیز آماده است'
+                : wizardNext
+                  ? `You are here: ${STEP_LABELS[wizardNext.id].en} · الان اینجایی: ${STEP_LABELS[wizardNext.id].fa}`
+                  : 'Checking your machine… · در حال بررسی سیستم'}
+            </h2>
+            <p className="text-xs text-[#94949D] mt-1 max-w-2xl">
+              Detected from your real machine (probe + checkpoints on disk + /health). Nothing
+              runs until you press Prepare — then steps run in order, with logs, and stop on
+              the first failure. همه‌چیز داخل پوشه‌ی نصبی که انتخاب کردی می‌مونه.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              void refreshAll();
+              void refreshHealth();
+            }}
+            className="inline-flex items-center gap-2 px-3 py-2 rounded-md text-xs bg-[#1B1B1E] hover:bg-[#29292E] border border-white/[0.1] text-[#F4F4F5]"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Re-detect
+          </button>
+        </div>
+
+        <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+          {wizardSteps.map((step, i) => (
+            <li key={step.id}>
+              <button
+                type="button"
+                onClick={() => setPanel(STEP_LABELS[step.id].panel)}
+                className={`w-full text-left p-3 rounded-md border transition-colors ${
+                  step.status === 'current'
+                    ? 'bg-[#222226] border-[#E5A03B]/50'
+                    : step.status === 'blocked'
+                      ? 'bg-[#E5484D]/10 border-[#E5484D]/40'
+                      : 'bg-[#0F0F11] border-white/[0.07] hover:border-white/[0.14]'
+                }`}
+              >
+                <div className="flex items-center gap-2 text-[12.5px] font-medium text-white">
+                  {step.status === 'done' ? (
+                    <CheckCircle2 className="w-4 h-4 text-[#67CE9A] shrink-0" />
+                  ) : step.status === 'blocked' ? (
+                    <XCircle className="w-4 h-4 text-[#E5484D] shrink-0" />
+                  ) : wizardRunning && step.status === 'current' ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-[#F0C07A] shrink-0" />
+                  ) : (
+                    <span className="w-4 h-4 shrink-0 rounded-full border border-white/25 text-[9px] font-mono flex items-center justify-center text-[#A1A1AA]">
+                      {i + 1}
+                    </span>
+                  )}
+                  {STEP_LABELS[step.id].en}
+                  <span className="text-[#71717A] font-normal">· {STEP_LABELS[step.id].fa}</span>
+                </div>
+                <div className="text-[10.5px] font-mono text-[#71717A] mt-1 truncate" title={step.detail}>
+                  {step.detail}
+                </div>
+              </button>
+            </li>
+          ))}
+        </ol>
+
+        <div className="flex flex-wrap items-end gap-3">
+          <div>
+            <label className="block text-[11px] font-mono text-[#71717A] mb-1">DiT model · مدل اصلی</label>
+            <select
+              value={wizardDit}
+              onChange={(e) => setWizardDit(e.target.value)}
+              className="bg-[#0F0F11] border border-white/[0.1] rounded-md px-3 py-2 text-xs text-[#ECECEF]"
+            >
+              {ACE_MODELS.filter((m) => m.category === 'dit' || m.category === 'dit-xl').map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.id} · {m.sizeGb} GB · min {m.vramMinGb} GB VRAM
+                  {wizardSnapshot.downloadedModelIds.includes(m.id) ? ' · downloaded ✓' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-[11px] font-mono text-[#71717A] mb-1">5Hz LM planner · مدل برنامه‌ریز</label>
+            <select
+              value={wizardLm ?? ''}
+              onChange={(e) => setWizardLm(e.target.value || null)}
+              className="bg-[#0F0F11] border border-white/[0.1] rounded-md px-3 py-2 text-xs text-[#ECECEF]"
+            >
+              <option value="">None (no thinking/sample/format)</option>
+              {ACE_MODELS.filter((m) => m.category === 'lm').map((m) => {
+                const allowed = !caps || caps.availableLmModels.includes(m.id);
+                return (
+                  <option key={m.id} value={m.id} disabled={!allowed}>
+                    {m.id} · {m.sizeGb} GB{allowed ? '' : ` · over ${caps?.tier} cap`}
+                    {wizardSnapshot.downloadedModelIds.includes(m.id) ? ' · downloaded ✓' : ''}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+          <button
+            type="button"
+            disabled={Boolean(busy) || Boolean(wizardRunning) || preparePlan.alreadyReady || Boolean(preparePlan.blocker)}
+            onClick={() => setConfirmPrepare(true)}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-xs font-medium bg-[#F4F4F5] text-[#0A0A0B] hover:bg-white disabled:opacity-40"
+          >
+            {wizardRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
+            Prepare everything · آماده‌سازی همه‌چیز
+            {preparePlan.downloadGb > 0 ? ` (${preparePlan.downloadGb.toFixed(1)} GB download)` : ''}
+          </button>
+          {wizardRunning && (
+            <button
+              type="button"
+              onClick={() => {
+                wizardCancelRef.current = true;
+                void handleCancel();
+              }}
+              className="inline-flex items-center gap-2 px-3 py-2 rounded-md text-xs bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/40 text-[#FF9EA1]"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" /> Cancel · لغو
+            </button>
+          )}
+        </div>
+
+        {preparePlan.blocker && (
+          <div className="p-3 rounded-md bg-[#E5484D]/10 border border-[#E5484D]/30 text-[12px] text-[#FF9EA1]">
+            {preparePlan.blocker}
+          </div>
+        )}
+        {wizardError && (
+          <div className="p-3 rounded-md bg-[#E5484D]/10 border border-[#E5484D]/30 text-[12px] text-[#FF9EA1]">
+            Setup stopped · راه‌اندازی متوقف شد: {wizardError} Fix it and press Prepare again —
+            finished steps are detected and skipped.
+          </div>
+        )}
+        {wizardLog.length > 0 && (
+          <div className="max-h-[180px] overflow-y-auto rounded-md bg-[#09090A] border border-white/[0.08] p-3 font-mono text-[11px] space-y-1">
+            {wizardLog.map((line, i) => (
+              <div key={i} className={line.startsWith('✗') ? 'text-[#E5484D]' : 'text-[#D4D4D8]'}>
+                {line}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="flex flex-col lg:flex-row gap-5">
@@ -864,6 +1237,34 @@ export const SetupView: React.FC<SetupViewProps> = ({
           )}
         </div>
       </div>
+
+      {confirmPrepare && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => setConfirmPrepare(false)}>
+          <div className="w-full max-w-md rounded-lg bg-[#18181B] border border-white/[0.14] p-5 space-y-4 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center gap-2 text-[#F4F4F5]">
+              <Wand2 className="w-5 h-5 text-[#67CE9A]" />
+              <h3 className="font-display text-base font-semibold">Prepare everything? · آماده‌سازی همه‌چیز؟</h3>
+            </div>
+            <ol className="list-decimal pl-5 space-y-1.5 text-[12.5px] text-[#D4D4D8]">
+              {preparePlan.actions.map((a, i) => (
+                <li key={i}>{describePrepareAction(a)}</li>
+              ))}
+            </ol>
+            <div className="p-3 rounded-md bg-[#E5A03B]/10 border border-[#E5A03B]/30 text-[11.5px] text-[#F0C07A]">
+              Everything stays inside your chosen install folder. Steps run in order and stop on
+              the first failure; you can cancel at any time. هیچ‌چیز بدون اجازه‌ت دانلود یا نصب نمی‌شه.
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setConfirmPrepare(false)} className="px-4 py-2 rounded-md text-xs bg-[#222226] border border-white/[0.1] text-[#ECECEF]">
+                Cancel
+              </button>
+              <button type="button" onClick={() => void runPrepareEverything()} className="px-4 py-2 rounded-md text-xs font-medium bg-[#F4F4F5] text-[#0A0A0B] hover:bg-white">
+                Confirm &amp; run · تأیید و اجرا
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Explicit Confirmation Dialog */}
       {confirmAction && (

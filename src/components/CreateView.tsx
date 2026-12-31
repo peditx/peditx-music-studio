@@ -28,9 +28,11 @@ import type {
   AceModelSpec,
   AceTaskType,
   ActiveJob,
+  ChordProgression,
   GenerationParams,
   StudioTrack,
 } from '../types/studio';
+import { ChordTrackEditor } from './ChordTrackEditor';
 import { WaveformBar } from './WaveformBar';
 import { gpuCapsForVram, maxBatch, maxDuration } from '../lib/gpuCaps';
 
@@ -64,6 +66,9 @@ interface CreateViewProps {
   onImportAudioFile: (file: File) => void;
   onImportRefAudioFile: (file: File) => void;
   onNotify: (msg: string) => void;
+  /** Chord progression guidance for generation (Phase 3). */
+  chordProgression?: ChordProgression;
+  onChordProgressionChange: (progression: ChordProgression | undefined) => void;
 }
 
 const TASKS: { id: AceTaskType; label: string; hint: string }[] = [
@@ -114,6 +119,8 @@ export const CreateView: React.FC<CreateViewProps> = ({
   onImportAudioFile,
   onImportRefAudioFile,
   onNotify,
+  chordProgression,
+  onChordProgressionChange,
 }) => {
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [formatting, setFormatting] = useState(false);
@@ -704,7 +711,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
             <input
               ref={fileInputRef}
               type="file"
-              accept="audio/*"
+              accept=".wav,.mp3,.flac,.ogg,.m4a"
               onChange={handleFileChange}
               className="hidden"
             />
@@ -752,7 +759,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
             <input
               ref={refInputRef}
               type="file"
-              accept="audio/*"
+              accept=".wav,.mp3,.flac,.ogg,.m4a"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -912,6 +919,15 @@ export const CreateView: React.FC<CreateViewProps> = ({
               </select>
             </div>
           </div>
+
+          {/* Chord Track (Phase 3): prompt guidance, honestly labeled */}
+          <ChordTrackEditor
+            progression={chordProgression}
+            onChange={onChordProgressionChange}
+            keyScale={params.keyScale}
+            bpm={params.bpm}
+            appliesTo="the generation prompt and caption"
+          />
 
           {/* Vocal Toggle */}
           <div className="space-y-1.5">

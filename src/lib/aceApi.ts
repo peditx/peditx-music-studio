@@ -1,5 +1,6 @@
 import type { ApiConnectionConfig, GenerationParams } from '../types/studio';
 import { aceRequest, aceRequestMultipart } from './tauriBridge';
+import { injectChordGuidance } from './chords';
 
 export interface AceReleaseTaskPayload {
   prompt: string;
@@ -98,8 +99,15 @@ export function buildReleaseTaskPayload(
 
   const isSimple = params.creationMode === 'simple' && params.taskType === 'text2music';
 
+  // Chord progression = text guidance in prompt/caption. ACE-Step has
+  // no chord-conditioning input, so this steers harmony, never guarantees it.
+  const chordMeta = { keyScale: params.keyScale, bpm: params.bpm };
   const payload: AceReleaseTaskPayload = {
-    prompt: isSimple ? params.simpleDescription.trim() : styleParts.join(', '),
+    prompt: injectChordGuidance(
+      isSimple ? params.simpleDescription.trim() : styleParts.join(', '),
+      params.chordProgression,
+      chordMeta
+    ),
     lyrics: params.instrumental ? '[Instrumental]' : params.lyrics,
     thinking: params.thinking,
     bpm: params.bpm,
@@ -142,7 +150,11 @@ export function buildReleaseTaskPayload(
       params.targetTrackClasses?.length ? params.targetTrackClasses : [params.targetTrackClass];
   }
   if (params.globalCaption?.trim()) {
-    payload.global_caption = params.globalCaption.trim();
+    payload.global_caption = injectChordGuidance(
+      params.globalCaption.trim(),
+      params.chordProgression,
+      chordMeta
+    );
   }
   if (params.taskType === 'cover') {
     payload.audio_cover_strength = params.audioCoverStrength;

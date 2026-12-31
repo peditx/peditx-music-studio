@@ -620,6 +620,121 @@ fn read_local_audio(path: String) -> Result<Value, String> {
     }))
 }
 
+// ---- Phase 2: microphone recordings + multi-file stem export ----
+// Recordings live in <install>/recordings (referenced as local-file:,
+// so project save/autosave include them); stem export writes every
+// stem into one user-picked folder defaulting to <install>/outputs.
+
+fn recordings_dir() -> PathBuf {
+    install_dir().join("recordings")
+}
+
+fn unique_path(dir: &Path, filename: &str) -> PathBuf {
+    let safe = sanitize_file_name(filename);
+    let (stem, ext) = match safe.rsplit_once('.') {
+        Some((stem, ext)) if !stem.trim().is_empty() => {
+            (stem.trim().to_string(), ext.to_lowercase())
+        }
+        _ => (safe.clone(), String::new()),
+    };
+    let stem = if stem.is_empty() { "audio".to_string() } else { stem };
+    let mut candidate = if ext.is_empty() {
+        stem.clone()
+    } else {
+        format!("{}.{}", stem, ext)
+    };
+    let mut n = 1;
+    while dir.join(&candidate).exists() {
+        candidate = if ext.is_empty() {
+            format!("{}-{}", stem, n)
+        } else {
+            format!("{}-{}.{}", stem, n, ext)
+        };
+        n += 1;
+    }
+    dir.join(candidate)
+}
+
+/// Save a microphone take / comp render as WAV in <install>/recordings
+/// with a unique name. Returns the absolute path for local-file:.
+#[tauri::command]
+fn save_recording_file(filename: String, data_base64: String) -> Result<Value, String> {
+    let safe = sanitize_file_name(&filename);
+    if !safe.to_lowercase().ends_with(".wav") {
+        return Err("Recordings are saved as .wav files.".into());
+    }
+    if data_base64.len() > 700_000_000 {
+        return Err("Recording is too large (over ~512 MB).".into());
+    }
+    let bytes = base64_decode(&data_base64)?;
+    let dir = recordings_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let target = unique_path(&dir, &safe);
+    fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "path": target.to_string_lossy(),
+        "filename": target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        "size": bytes.len(),
+    }))
+}
+
+/// Export several files (all stems) into one folder picked by the
+/// user, defaulting to <install>/outputs. Names are sanitized and
+/// made unique; existing files are never overwritten silently.
+/// Returns the written paths, or null when the dialog is cancelled.
+#[tauri::command]
+fn save_files_to_folder(
+    app: tauri::AppHandle,
+    files: Vec<Value>,
+) -> Result<Option<Vec<String>>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    if files.is_empty() {
+        return Err("No files to export.".into());
+    }
+    if files.len() > 128 {
+        return Err("Too many files in one export.".into());
+    }
+    let mut decoded: Vec<(String, Vec<u8>)> = Vec::new();
+    for file in &files {
+        let filename = file
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .ok_or("Export file is missing a filename.")?;
+        let data = file
+            .get("data_base64")
+            .and_then(|v| v.as_str())
+            .ok_or("Export file is missing data.")?;
+        if data.len() > 700_000_000 {
+            return Err("An export file is too large (over ~512 MB).".into());
+        }
+        decoded.push((sanitize_file_name(filename), base64_decode(data)?));
+    }
+    let outputs = install_dir().join("outputs");
+    let _ = fs::create_dir_all(&outputs);
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .set_directory(outputs)
+        .pick_folder(move |path| {
+            let _ = tx.send(path.map(|p| p.to_string()));
+        });
+    let chosen = rx.recv().map_err(|e| e.to_string())?;
+    let dir = match chosen {
+        Some(p) => PathBuf::from(p),
+        None => return Ok(None),
+    };
+    let mut written: Vec<String> = Vec::new();
+    for (filename, bytes) in &decoded {
+        let target = unique_path(&dir, filename);
+        fs::write(&target, bytes).map_err(|e| e.to_string())?;
+        written.push(target.to_string_lossy().to_string());
+    }
+    Ok(Some(written))
+}
+
 /// Root for every cache/temp/home redirect handed to child processes.
 /// Lives inside the user-chosen install folder, never on C: by default.
 fn data_dir() -> PathBuf {
@@ -2181,7 +2296,9 @@ pub fn run() {
             read_session_marker,
             write_session_marker,
             import_audio_file,
-            read_local_audio
+            read_local_audio,
+            save_recording_file,
+            save_files_to_folder
         ])
         .build(tauri::generate_context!())
         .expect("error while building PeDitX Music Studio")

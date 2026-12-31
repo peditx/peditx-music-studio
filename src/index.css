@@ -2,9 +2,11 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-display: "Outfit", system-ui, sans-serif;
-  --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  /* System fonts only: the app is fully offline, no webfont downloads.
+     Locally installed Outfit/Jakarta/JetBrains are used when present. */
+  --font-display: "Outfit", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-sans: "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", Consolas, ui-monospace, SFMono-Regular, monospace;
 
   /* Neutral carbon & titanium studio console palette */
   --color-studio-void: #0a0a0b;

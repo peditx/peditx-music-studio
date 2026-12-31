@@ -1,4 +1,4 @@
-import type { AceTrackClass } from '../types/studio';
+import type { AceTrackClass, AutomationParam } from '../types/studio';
 
 /**
  * Local FA/EN command parser for Stem Chat.
@@ -133,6 +133,28 @@ export interface StemChatFxCommand {
   lang: StemChatLang;
 }
 
+export type StemAutomationAction =
+  | 'fade_out_end'
+  | 'fade_in_start'
+  | 'ramp_up_end'
+  | 'pan_sweep'
+  | 'pan_left'
+  | 'pan_right'
+  | 'clear_automation'
+  | 'bypass_automation';
+
+export interface StemChatAutomationCommand {
+  kind: 'automation';
+  action: StemAutomationAction;
+  instruments: StemChatInstrument[];
+  /** Which envelope to write (gain unless reverb/delay/pan was named). */
+  param: AutomationParam;
+  /** Fade/ramp length in seconds when the user named one. */
+  fadeSec?: number;
+  raw: string;
+  lang: StemChatLang;
+}
+
 export interface StemChatHelpCommand {
   kind: 'help' | 'unknown';
   raw: string;
@@ -146,6 +168,7 @@ export type StemChatCommand =
   | StemChatEditCommand
   | StemChatMixCommand
   | StemChatFxCommand
+  | StemChatAutomationCommand
   | StemChatHelpCommand;
 
 export interface StemChatMessage {
@@ -392,6 +415,60 @@ export function parseStemChatCommand(input: string): StemChatCommand {
   if (has(text, ['صدا رو گرم', 'صدا را گرم', 'گرم ترش کن', 'گرم‌ترش کن', 'warm it up', 'warmer'])) return mixCmd('warm');
   if (has(text, ['بلندترش کن', 'بلند ترش کن', 'خراب نشه', 'louder', 'make it louder'])) return mixCmd('louder');
 
+  // --- Automation commands (breakpoint envelopes, app-side, undoable) ---
+  // Checked before mixer/edit so «صدای گیتار رو آخرش کم کن» writes a
+  // fade-out envelope instead of a static gain step, while a plain
+  // «فید اوت» still means the clip fade below.
+  const autoCmd = (
+    action: StemAutomationAction,
+    param: AutomationParam,
+    extra: Partial<StemChatAutomationCommand> = {}
+  ): StemChatAutomationCommand => ({ kind: 'automation', action, instruments, param, raw, lang, ...extra });
+  const autoParam: AutomationParam = has(text, ['ریورب', 'reverb'])
+    ? 'reverbSend'
+    : has(text, ['دیلی', 'delay', 'اکو', 'echo'])
+      ? 'delaySend'
+      : has(text, ['پن', 'pan'])
+        ? 'pan'
+        : 'gain';
+  const fadeSec = parseAmount(text, ['ثانیه', 'seconds?', 'sec']);
+  const atEnd = has(text, ['آخرش', 'آخر', 'انتها', 'تهش', 'at the end', 'towards the end', 'toward the end']);
+  const atStart = has(text, ['اولش', 'اول', 'شروعش', 'شروع', 'at the start', 'at the beginning', 'from the start']);
+  if (has(text, ['اتومیشن', 'automation'])) {
+    if (has(text, ['حذف', 'پاک', 'بردار', 'clear', 'remove', 'delete'])) {
+      return autoCmd('clear_automation', autoParam);
+    }
+    if (has(text, ['بایپس', 'خاموش', 'غیرفعال', 'bypass', 'disable', 'off'])) {
+      return autoCmd('bypass_automation', autoParam);
+    }
+  }
+  if (has(text, ['از چپ به راست', 'left to right', 'pan sweep', 'سوییپ'])) {
+    return autoCmd('pan_sweep', 'pan');
+  }
+  if (autoParam === 'pan' && has(text, ['چپ', 'left'])) return autoCmd('pan_left', 'pan');
+  if (autoParam === 'pan' && has(text, ['راست', 'right'])) return autoCmd('pan_right', 'pan');
+  if (
+    instruments.length &&
+    atEnd &&
+    has(text, ['کم کن', 'کمتر', 'فید اوت', 'fade out', 'fade down', 'fade', 'turn down', 'quieter', 'lower', 'آروم تموم', 'محو'])
+  ) {
+    return autoCmd('fade_out_end', autoParam, { fadeSec });
+  }
+  if (
+    instruments.length &&
+    atEnd &&
+    has(text, ['زیاد کن', 'بیشتر', 'بالا ببر', 'fade up', 'turn up', 'louder', 'raise'])
+  ) {
+    return autoCmd('ramp_up_end', autoParam, { fadeSec });
+  }
+  if (
+    instruments.length &&
+    atStart &&
+    has(text, ['کم کم زیاد', 'کم‌کم زیاد', 'فید این', 'fade in', 'آروم شروع', 'از کم شروع', 'شروعش کم'])
+  ) {
+    return autoCmd('fade_in_start', autoParam, { fadeSec });
+  }
+
   const fxCmd = (action: StemFxAction, extra: Partial<StemChatFxCommand> = {}): StemChatFxCommand => ({
     kind: 'fx', action, instruments, raw, lang, ...extra,
   });
@@ -599,6 +676,7 @@ export function stemChatHelp(lang: StemChatLang): string {
       '• ویرایش: «از ثانیه ۱۰ تا ۲۰ رو حذف کن»، «اینجا رو ببر»، «پیچ گیتار رو دو نیم‌پرده بالا ببر»، «برعکسش کن»، «برگردون»',
       '• میکس/مستر (DSP داخلی برنامه): «میکس و مستر خودکار بزن»، «فقط مستر کن»، «وکال رو جلوتر بیار»، «بلندترش کن ولی خراب نشه»',
       '• افکت: «به وکال ریورب سالن بده»، «دیلی گیتار رو هم‌ضرب کن»، «صدای وکال رو تلفنی کن»، «ریورب رو کمتر کن»',
+      '• اتومیشن: «صدای گیتار رو آخرش کم کن»، «وکال رو اولش فید این کن»، «پن گیتار رو از چپ به راست ببر»، «اتومیشن گیتار رو حذف کن»',
       'سازهای موتور ۱۲ دسته‌ان؛ سنتور، تار، پیانو و… با نزدیک‌ترین دسته و اسم خودشون در توضیح ساخته می‌شن.',
     ].join('\n');
   }
@@ -612,6 +690,7 @@ export function stemChatHelp(lang: StemChatLang): string {
     '• Edit: "delete from 10 to 20", "split here", "pitch the guitar down 2 semitones", "reverse it", "undo"',
     '• Mix/master (app-side DSP): "auto mix and master", "just master", "bring the vocal forward", "make it louder"',
     '• FX: "add plate reverb to the vocal", "telephone vocal", "less reverb"',
+    '• Automation: "fade the guitar out at the end", "fade in the vocal at the start", "pan the guitar left to right", "clear guitar automation"',
     'The engine has 12 instrument classes; santur, tar, piano, etc. use the nearest class with their own name kept in the prompt.',
   ].join('\n');
 }
