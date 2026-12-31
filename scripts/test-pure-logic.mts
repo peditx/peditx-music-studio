@@ -1308,4 +1308,36 @@ assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
   assert.equal(reg.displayText(String.raw`to \\?\E:\AI`), String.raw`to E:\AI`);
 }
 
+// Stems Studio gating: every state yields a reason + one next action.
+{
+  const { evaluateStemsGate, stemsStudioSummary } = await import('../src/lib/stemsGate.ts');
+  const base = { hasTrack: true, hasAudio: true, apiStatus: 'connected' as const,
+    activeModelId: 'acestep-v15-base', activeModelSupportsTask: true,
+    baseDownloaded: true, jobRunning: false, task: 'extract' as const };
+  assert.equal(evaluateStemsGate(base).ready, true);
+  // empty library -> import (works without generation)
+  let g = evaluateStemsGate({ ...base, hasTrack: false, hasAudio: false });
+  assert.equal(g.ready, false); assert.equal(g.nextAction.kind, 'import_track');
+  assert.match(g.blockers[0], /imported audio/i);
+  // track without audio -> import
+  g = evaluateStemsGate({ ...base, hasAudio: false });
+  assert.equal(g.nextAction.kind, 'import_track');
+  // turbo + base downloaded -> one-click switch; not downloaded -> download
+  g = evaluateStemsGate({ ...base, activeModelId: 'acestep-v15-turbo', activeModelSupportsTask: false });
+  assert.equal(g.nextAction.kind, 'switch_base');
+  g = evaluateStemsGate({ ...base, activeModelId: 'acestep-v15-turbo', activeModelSupportsTask: false, baseDownloaded: false });
+  assert.equal(g.nextAction.kind, 'download_base');
+  // repaint works on turbo
+  assert.equal(evaluateStemsGate({ ...base, task: 'repaint', activeModelId: 'acestep-v15-turbo', activeModelSupportsTask: true }).ready, true);
+  // backend down -> start backend; job running -> wait
+  g = evaluateStemsGate({ ...base, apiStatus: 'disconnected' });
+  assert.equal(g.nextAction.kind, 'start_backend');
+  g = evaluateStemsGate({ ...base, jobRunning: true });
+  assert.equal(g.nextAction.kind, 'wait_job');
+  const sum = stemsStudioSummary({ hasTrack: false, hasAudio: false, apiStatus: 'disconnected',
+    activeModelId: 'acestep-v15-turbo', activeModelSupportsStems: false,
+    baseDownloaded: false, jobRunning: false, realStemCount: 0 });
+  assert.equal(sum.nextAction.kind, 'import_track');
+}
+
 console.log('pure-logic tests: all passed');

@@ -1123,6 +1123,27 @@ export default function App() {
     };
   }, [apiConfig.status, apiConfig.baseUrl]);
 
+  // Keep backend status honest without a manual Test press: check on
+  // launch and whenever Stems Studio opens, so gating never uses a stale
+  // "disconnected" while the service is actually running.
+  useEffect(() => {
+    if (route !== 'stems' && route !== 'create') return;
+    let alive = true;
+    void checkAceHealth(apiConfig).then((res) => {
+      if (!alive) return;
+      setApiConfig((prev) => ({
+        ...prev,
+        status: res.ok ? 'connected' : prev.status === 'connected' ? 'error' : 'disconnected',
+        enabled: res.ok ? true : prev.enabled,
+        remoteModels: res.ok ? res.models : prev.remoteModels,
+        lastCheckedAt: new Date().toISOString(),
+        lastMessage: res.message,
+      }));
+    }).catch(() => undefined);
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route]);
+
   const handleRefreshModels = useCallback(async () => {
     if (apiConfig.enabled || apiConfig.status === 'connected') {
       const res = await checkAceHealth(apiConfig);
@@ -1431,62 +1452,6 @@ export default function App() {
     notify('Local ACE-Step engine is not running. Start it from Setup & Control.');
   }, [songTitle, params, apiConfig, activeModel, activeLmModel.id, activeTrack, vramGb, notify, chordProgression]);
 
-  const handleTriggerStemTask = useCallback(
-    (task: 'extract' | 'lego' | 'repaint' | 'complete', trackClass: AceTrackClass) => {
-      const meta = TRACK_CLASSES.find((c) => c.id === trackClass);
-      if (!activeTrack.audioUrl) {
-        notify(
-          'This track has no real audio yet. Generate a track or import audio before stem tasks.'
-        );
-        return;
-      }
-      if (task !== 'repaint' && !activeModel.supportsTasks.includes(task)) {
-        notify(
-          `${task} needs a Base model. Select acestep-v15-base in Models, then try again.`
-        );
-        setRoute('models');
-        return;
-      }
-      // Attach the track's real audio as the source file (fetched through
-      // Rust, CORS-free) instead of a fake filename.
-      void (async () => {
-        const bytes = await audioEngine.fetchAudioBytes(activeTrack.audioUrl as string);
-        if (!bytes) {
-          notify('Could not load this track audio from the backend. Is the service running?');
-          return;
-        }
-        const file = new File([bytes], `${activeTrack.title}.wav`, { type: 'audio/wav' });
-        setParams((prev) => ({
-          ...prev,
-          taskType: task,
-          targetTrackClass: trackClass,
-          sourceAudioName: file.name,
-          sourceAudioFile: file,
-          sourceAudioUrl: undefined,
-          bpm: activeTrack.bpm,
-          keyScale: activeTrack.keyScale,
-          timeSignature: activeTrack.timeSignature,
-          duration: activeTrack.duration || prev.duration,
-          lyrics: activeTrack.lyrics,
-          prompt: activeTrack.prompt,
-          repaintStart: task === 'repaint' ? Math.floor(currentTime) : prev.repaintStart,
-          repaintEnd:
-            task === 'repaint'
-              ? Math.min(activeTrack.duration || prev.repaintEnd, Math.floor(currentTime) + 30)
-              : prev.repaintEnd,
-        }));
-        if (chordByTrack[activeTrack.id]) {
-          setChordProgression(chordByTrack[activeTrack.id]);
-        }
-        setRoute('create');
-        notify(
-          `${task} prepared for ${meta?.label || trackClass} with this track as source. Press Generate to run it on the GPU.`
-        );
-      })();
-    },
-    [activeTrack, activeModel, currentTime, notify, chordByTrack]
-  );
-
   /**
    * Run a confirmed Stem Chat GPU command in place (no trip to Create).
    * Reuses the same health/submit/poll path as handleGenerate; progress and
@@ -1713,6 +1678,61 @@ export default function App() {
       }
     },
     [activeJob, activeTrack, activeModel, apiConfig, params, vramGb, currentTime, chordByTrack, chordProgression]
+  );
+
+  /**
+   * Stem tool buttons run IN PLACE through the same runner as Stem Chat.
+   * Previously they only prepared a Create form and waited for a second
+   * Generate press elsewhere, which read as "Stems does not work at all".
+   */
+  const handleTriggerStemTask = useCallback(
+    async (
+      task: 'extract' | 'lego' | 'repaint' | 'complete',
+      trackClass: AceTrackClass,
+      onProgress: (message: string) => void
+    ): Promise<StemChatRunResult> => {
+      const meta = TRACK_CLASSES.find((c) => c.id === trackClass);
+      const label = meta?.label || trackClass;
+      const prompts: Record<typeof task, string> = {
+        extract: `isolated ${label.toLowerCase()} stem, clean separation`,
+        lego: `${meta?.defaultInstrument || label}, fits the existing track`,
+        complete: `full backing arrangement around the existing track`,
+        repaint: activeTrack.prompt || `repainted section, same style as the track`,
+      };
+      return handleRunStemChatCommand(
+        {
+          kind: 'gpu',
+          task,
+          instruments: [
+            {
+              trackClass,
+              promptName: meta?.defaultInstrument || label,
+              labelFa: label,
+              labelEn: label,
+              mapped: false,
+            },
+          ],
+          stylePrompt: prompts[task],
+          styleLabels: [label],
+          timingNote: false,
+          regenerate: false,
+          raw: `${task} ${label}`,
+          lang: 'en',
+        },
+        onProgress
+      );
+    },
+    [handleRunStemChatCommand, activeTrack.prompt]
+  );
+
+  /** Import an audio file as a new track and stay in Stems Studio. */
+  const handleImportTrackForStems = useCallback(
+    async (file: File) => {
+      const res = await importOneAudioFile(file, 'track');
+      notify(res.message);
+      if (res.ok) setRoute('stems');
+    },
+    [importOneAudioFile, notify]
   );
 
   const handleOpenInStems = useCallback((track: StudioTrack) => {
@@ -2491,6 +2511,15 @@ export default function App() {
                   })
                 }
                 onImportStemFile={(f) => handleImportAudioFile(f, true)}
+                onImportTrackFile={(f) => void handleImportTrackForStems(f)}
+                baseDownloaded={Boolean(models.find((m) => m.id === 'acestep-v15-base')?.downloaded)}
+                jobRunning={Boolean(activeJob)}
+                onNavigate={(route) => setRoute(route)}
+                onSwitchToBase={() => {
+                  const base = models.find((m) => m.id === 'acestep-v15-base');
+                  if (base) handleLoadModel(base);
+                  else setRoute('models');
+                }}
                 onNotify={notify}
               />
             )}

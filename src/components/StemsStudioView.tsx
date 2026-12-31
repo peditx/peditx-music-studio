@@ -93,6 +93,7 @@ import {
   toggleFxBypass,
 } from '../lib/fx';
 import { RotaryKnob } from './RotaryKnob';
+import { evaluateStemsGate, stemsStudioSummary, type StemTaskKind } from '../lib/stemsGate';
 import { SpectrumAnalyzer } from './SpectrumAnalyzer';
 
 interface StemsStudioViewProps {
@@ -109,7 +110,11 @@ interface StemsStudioViewProps {
   onToggleMetronome: () => void;
   onUpdateStems: (stems: StemTrack[]) => void;
   onUpdateEffects: (patch: Partial<SynthEffects>) => void;
-  onTriggerStemTask: (task: 'extract' | 'lego' | 'repaint' | 'complete', trackClass: AceTrackClass) => void;
+  onTriggerStemTask: (
+    task: StemTaskKind,
+    trackClass: AceTrackClass,
+    onProgress: (message: string) => void
+  ) => Promise<StemChatRunResult>;
   stemChatMessages: StemChatMessage[];
   onStemChatMessagesChange: (messages: StemChatMessage[]) => void;
   onRunStemChatCommand: (
@@ -135,6 +140,12 @@ interface StemsStudioViewProps {
   /** Effective Lego chord guidance (track progression, else Create's). */
   chordGuidance?: string;
   onImportStemFile: (file: File) => void;
+  /** Import an audio file as a new track and stay in Stems Studio. */
+  onImportTrackFile: (file: File) => void;
+  baseDownloaded: boolean;
+  jobRunning: boolean;
+  onNavigate: (route: 'create' | 'models' | 'setup') => void;
+  onSwitchToBase: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -180,6 +191,11 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   onChordProgressionChange,
   chordGuidance,
   onImportStemFile,
+  onImportTrackFile,
+  baseDownloaded,
+  jobRunning,
+  onNavigate,
+  onSwitchToBase,
   onNotify,
 }) => {
   const [selectedStemId, setSelectedStemId] = useState<string>(activeTrack.stems[0]?.id || '');
@@ -189,6 +205,8 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   const [newTrackClass, setNewTrackClass] = useState<AceTrackClass>('strings');
   const [snapGrid, setSnapGrid] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [taskStatus, setTaskStatus] = useState<{ kind: 'running' | 'done' | 'error'; text: string } | null>(null);
+  const trackFileRef = useRef<HTMLInputElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [chatOpen, setChatOpen] = useState(true);
   const [recordOpen, setRecordOpen] = useState(false);
@@ -228,6 +246,58 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   const bars = totalBars(activeTrack);
   const timelineWidth = bars * pxPerBar;
   const realStemCount = activeTrack.stems.filter((s) => s.customAudioUrl).length;
+  const hasTrack = activeTrack.id !== 'empty' && tracks.some((t) => t.id === activeTrack.id);
+  const gateFor = (task: StemTaskKind) =>
+    evaluateStemsGate({
+      hasTrack,
+      hasAudio: Boolean(activeTrack.audioUrl),
+      apiStatus,
+      activeModelId: activeModel.id,
+      activeModelSupportsTask: activeModel.supportsTasks.includes(task),
+      baseDownloaded,
+      jobRunning: jobRunning || taskStatus?.kind === 'running',
+      task,
+    });
+  const summary = stemsStudioSummary({
+    hasTrack,
+    hasAudio: Boolean(activeTrack.audioUrl),
+    apiStatus,
+    activeModelId: activeModel.id,
+    activeModelSupportsStems: activeModel.supportsTasks.includes('extract'),
+    baseDownloaded,
+    jobRunning: jobRunning || taskStatus?.kind === 'running',
+    realStemCount,
+  });
+  const doNextAction = (kind: string) => {
+    if (kind === 'import_track') trackFileRef.current?.click();
+    else if (kind === 'generate_track') onNavigate('create');
+    else if (kind === 'start_backend') onNavigate('setup');
+    else if (kind === 'download_base') onNavigate('models');
+    else if (kind === 'switch_base') onSwitchToBase();
+    else if (kind === 'run_task') void runStemTask('extract', 'vocals');
+  };
+  /** Run a stem task here; blockers and real errors are shown, never silent. */
+  const runStemTask = async (task: StemTaskKind, cls: AceTrackClass) => {
+    const gate = gateFor(task);
+    if (!gate.ready) {
+      setTaskStatus({ kind: 'error', text: gate.blockers[0] });
+      onNotify(gate.blockers[0]);
+      return;
+    }
+    const meta = TRACK_CLASSES.find((c) => c.id === cls);
+    setTaskStatus({ kind: 'running', text: `Running ${task} (${meta?.label || cls})…` });
+    try {
+      const result = await onTriggerStemTask(task, cls, (message) =>
+        setTaskStatus({ kind: 'running', text: message })
+      );
+      setTaskStatus({ kind: result.ok ? 'done' : 'error', text: result.message });
+      onNotify(result.message);
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      setTaskStatus({ kind: 'error', text });
+      onNotify(text);
+    }
+  };
 
   const updateStem = (id: string, patch: Partial<StemTrack>) => {
     onUpdateStems(activeTrack.stems.map((s) => (s.id === id ? { ...s, ...patch } : s)));
@@ -321,13 +391,13 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   };
   const doDelete = (ripple: boolean) => {
     const stem = targetStem();
-    if (!stem) return;
+    if (!stem) return onNotify('No real stem to edit yet. Extract, import stem audio, or use Edit Main Track first.');
     const range = rangeOrSelection();
     editStem(stem.id, deleteRange(stemClips(stem), range.start, range.end, ripple));
   };
   const doCopy = (cut = false) => {
     const stem = targetStem();
-    if (!stem) return;
+    if (!stem) return onNotify('No real stem to copy from yet. Extract or import audio first.');
     const range = rangeOrSelection();
     setClipboard(copyRange(stemClips(stem), range.start, range.end));
     if (cut) {
@@ -343,7 +413,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   };
   const doDuplicate = () => {
     const stem = targetStem();
-    if (!stem) return;
+    if (!stem) return onNotify('No real stem to duplicate yet. Extract or import audio first.');
     const range = rangeOrSelection();
     editStem(stem.id, duplicateRange(stemClips(stem), range.start, range.end));
   };
@@ -803,7 +873,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
     setSelectedStemId(newStem.id);
     setAddingTrack(false);
     if (mode !== 'new') {
-      onTriggerStemTask(mode, cls);
+      void runStemTask(mode, cls);
     } else {
       onNotify(`Added empty ${meta.label} lane. Import audio or run Lego/Extract to fill it.`);
     }
@@ -1082,18 +1152,58 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
         />
       )}
 
-      {activeTrack.id === 'empty' ? (
-        <div className="px-4 py-2 bg-white/[0.04] border-b border-white/[0.08] text-xs text-[#A1A1AA]">
-          No track yet. Create a song in Create, or import audio, then come back here to work
-          with its stems.
-        </div>
-      ) : (
-        activeTrack.stems.length === 0 && (
-          <div className="px-4 py-2 bg-white/[0.04] border-b border-white/[0.08] text-xs text-[#A1A1AA]">
-            No stems yet for this track. Use Extract (Base model) to isolate a real stem, Lego
-            to add a layer, or import stem audio.
+      {/* Readiness banner: what is missing + the one next action. */}
+      <div className="px-4 py-2.5 bg-white/[0.04] border-b border-white/[0.08] flex flex-wrap items-center gap-3 shrink-0">
+        <input
+          ref={trackFileRef}
+          type="file"
+          accept=".wav,.mp3,.flac,.ogg,.m4a"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) onImportTrackFile(f);
+            e.target.value = '';
+          }}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-semibold text-white">{summary.headline}</div>
+          <div className="text-xs text-[#A1A1AA]">{summary.detail}</div>
+          <div className="text-[11px] text-[#71717A] mt-0.5">
+            Track: {hasTrack ? activeTrack.title : 'none'} · Audio: {activeTrack.audioUrl ? 'ready' : 'missing'} ·
+            Backend: {apiStatus} · Model: {activeModel.id}
+            {activeModel.supportsTasks.includes('extract') ? ' (Base: stem tasks supported)' : ' (no stem tasks — Base required)'}
           </div>
-        )
+        </div>
+        <button
+          type="button"
+          onClick={() => doNextAction(summary.nextAction.kind)}
+          className="px-3.5 py-1.5 rounded-md text-xs font-semibold bg-[#F4F4F5] hover:bg-white text-[#09090B] whitespace-nowrap"
+        >
+          {summary.nextAction.label}
+        </button>
+        {(!hasTrack || !activeTrack.audioUrl) && (
+          <button
+            type="button"
+            onClick={() => onNavigate('create')}
+            className="px-3.5 py-1.5 rounded-md text-xs font-medium bg-white/[0.08] hover:bg-white/[0.14] text-white whitespace-nowrap"
+          >
+            Generate a track
+          </button>
+        )}
+      </div>
+      {taskStatus && (
+        <div
+          role="status"
+          className={`px-4 py-2 border-b text-xs shrink-0 ${
+            taskStatus.kind === 'error'
+              ? 'bg-[#E5484D]/15 border-[#E5484D]/40 text-[#FFD7D9]'
+              : taskStatus.kind === 'done'
+                ? 'bg-[#30A46C]/15 border-[#30A46C]/40 text-[#C9F2DC]'
+                : 'bg-white/[0.05] border-white/[0.08] text-[#E4E4E7]'
+          }`}
+        >
+          {taskStatus.text}
+        </div>
       )}
 
       {/* Edit toolbar: selection, split/cut/copy/paste, pitch, undo */}
@@ -1212,7 +1322,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
 
           <button
             type="button"
-            onClick={() => onTriggerStemTask('extract', selectedStem?.trackClass || 'vocals')}
+            onClick={() => void runStemTask('extract', selectedStem?.trackClass || 'vocals')}
             className="flex items-center gap-2.5 px-2.5 py-2.5 rounded-lg bg-[#1C1C20] hover:bg-[#29292E] border border-white/[0.06] text-left transition-colors"
           >
             <span className="w-7 h-7 rounded-md bg-[#F59E0B]/20 text-[#FCD34D] flex items-center justify-center shrink-0">
@@ -1226,7 +1336,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
 
           <button
             type="button"
-            onClick={() => onTriggerStemTask('lego', selectedStem?.trackClass || 'guitar')}
+            onClick={() => void runStemTask('lego', selectedStem?.trackClass || 'guitar')}
             className="flex items-center gap-2.5 px-2.5 py-2.5 rounded-lg bg-[#1C1C20] hover:bg-[#29292E] border border-white/[0.06] text-left transition-colors"
           >
             <span className="w-7 h-7 rounded-md bg-[#30A46C]/15 text-[#67CE9A] flex items-center justify-center shrink-0">
@@ -1240,7 +1350,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
 
           <button
             type="button"
-            onClick={() => onTriggerStemTask('repaint', selectedStem?.trackClass || 'synth')}
+            onClick={() => void runStemTask('repaint', selectedStem?.trackClass || 'synth')}
             className="flex items-center gap-2.5 px-2.5 py-2.5 rounded-lg bg-[#1C1C20] hover:bg-[#29292E] border border-white/[0.06] text-left transition-colors"
           >
             <span className="w-7 h-7 rounded-md bg-[#F472B6]/15 text-[#F9A8D4] flex items-center justify-center shrink-0">
@@ -1254,7 +1364,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
 
           <button
             type="button"
-            onClick={() => onTriggerStemTask('complete', selectedStem?.trackClass || 'vocals')}
+            onClick={() => void runStemTask('complete', selectedStem?.trackClass || 'vocals')}
             className="flex items-center gap-2.5 px-2.5 py-2.5 rounded-lg bg-[#1C1C20] hover:bg-[#29292E] border border-white/[0.06] text-left transition-colors"
           >
             <span className="w-7 h-7 rounded-md bg-[#27C6DA]/15 text-[#E4E4E7] flex items-center justify-center shrink-0">
@@ -1273,7 +1383,10 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
             className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];
-              if (f) onImportStemFile(f);
+              if (f) {
+                if (hasTrack) onImportStemFile(f);
+                else onImportTrackFile(f);
+              }
               e.target.value = '';
             }}
           />
@@ -1287,7 +1400,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
             </span>
             <div className="min-w-0">
               <div className="text-xs font-medium text-white truncate">Import Audio</div>
-              <div className="text-[10px] text-[#71717A] truncate">WAV / MP3</div>
+              <div className="text-[10px] text-[#71717A] truncate">{hasTrack ? 'As stem lane' : 'As new track'}</div>
             </div>
           </button>
         </aside>
@@ -1901,7 +2014,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
                   key={task}
                   type="button"
                   onClick={() =>
-                    onTriggerStemTask(task, selectedStem?.trackClass || 'vocals')
+                    void runStemTask(task, selectedStem?.trackClass || 'vocals')
                   }
                   className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#222226] hover:bg-white/[0.14] border border-white/[0.08] hover:border-white/25 text-white capitalize transition-colors"
                 >

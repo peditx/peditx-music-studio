@@ -98,9 +98,8 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
     if (!track.audioUrl) {
       list.push('This track has no real audio yet; generate a track or import audio first.');
     }
-    if (apiStatus !== 'connected') {
-      list.push('Backend is not connected; start the service from Setup & Control.');
-    }
+    // Backend status can be stale; the runner health-checks for real and
+    // reports the exact error, so do not hard-block on apiStatus here.
     if (!activeModel.supportsTasks.includes(pending.task)) {
       list.push(`The active model (${activeModel.id}) cannot do this; select acestep-v15-base in Models.`);
     }
