@@ -193,6 +193,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
             type="text"
             value={songTitle}
             onChange={(e) => onSongTitleChange(e.target.value)}
+            placeholder="Untitled Track"
             aria-label="Song title"
             className="bg-[#09090A]/70 text-xl font-display font-semibold tracking-tight text-white border border-white/[0.1] hover:border-white/25 focus:border-white/45 focus:outline-none rounded-md px-2.5 py-1 min-w-[200px] max-w-[320px]"
           />
@@ -1118,8 +1119,15 @@ export const CreateView: React.FC<CreateViewProps> = ({
                 )}
               </div>
               <p className="text-xs text-[#7E7E87] truncate">
-                {activeTrack.genre} · {activeTrack.mood} · {activeTrack.bpm} BPM · {activeTrack.keyScale} ·{' '}
-                {activeTrack.source === 'api' ? 'ACE-Step Audio' : activeTrack.source === 'demo' ? 'DEMO — synth preview, not a real recording' : 'Imported Audio'}
+                {activeTrack.id === 'empty'
+                  ? 'Create a song above, or import an audio file to get started.'
+                  : `${activeTrack.genre} · ${activeTrack.mood} · ${activeTrack.bpm} BPM · ${activeTrack.keyScale} · ${
+                      !activeTrack.audioUrl
+                        ? 'No audio yet'
+                        : activeTrack.source === 'api'
+                          ? 'ACE-Step Audio'
+                          : 'Imported Audio'
+                    }`}
               </p>
             </div>
           </div>
@@ -1186,6 +1194,11 @@ export const CreateView: React.FC<CreateViewProps> = ({
         </div>
 
         <div className="divide-y divide-white/[0.06] bg-[#141416] border border-white/[0.08] rounded-xl overflow-hidden">
+          {variations.length === 0 && (
+            <p className="px-4 py-6 text-center text-xs text-[#7E7E87]">
+              No takes yet. Generate a song above, or import audio, and it will appear here.
+            </p>
+          )}
           {variations.map((track) => {
             const isCurrent = track.id === activeTrack.id;
             return (

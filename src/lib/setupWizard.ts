@@ -26,17 +26,27 @@ export interface SetupSnapshot {
   pythonFound: boolean;
   pythonVersion: string | null;
   venvExists: boolean;
+  /** missing | healthy | broken when the probe reports it. */
+  venvHealth?: 'missing' | 'healthy' | 'broken' | null;
+  venvError?: string | null;
   /** null = unknown (older probe); treated as "verify by running install". */
   depsInstalled: boolean | null;
   /** Model ids found on disk in the checkpoints folder (disk truth). */
   downloadedModelIds: string[];
   serviceRunning: boolean;
   serviceState: string | null;
+  /** Tracked service child pid, when one exists (even wedged/error). */
+  servicePid?: number | null;
+  /** Foreign program holding the engine port, when detected. */
+  foreignPortOwner?: { pid: number; processName: string | null; port: number } | null;
   /** null = /health not checked yet or unreachable. */
   healthReachable: boolean | null;
   modelInitialized: boolean | null;
   llmInitialized: boolean | null;
+  /** Free GB on the checkpoints drive (where models download), null = unknown. */
   diskFreeGb: number | null;
+  /** Label of that drive, e.g. "E:", when known. */
+  diskDriveLabel?: string | null;
 }
 
 export interface SetupSelection {
@@ -55,6 +65,7 @@ export interface SetupStep {
 
 export type PrepareAction =
   | { kind: 'create_venv' }
+  | { kind: 'restart_service' }
   | { kind: 'download_models'; modelIds: string[]; totalGb: number }
   | { kind: 'start_service' }
   | { kind: 'wait_health' }
@@ -108,9 +119,11 @@ export function deriveSetupSteps(
     python: snapshot.pythonFound
       ? snapshot.pythonVersion || 'found'
       : 'Python 3.11–3.12 not found',
-    venv: !snapshot.venvExists
-      ? '.venv not created yet'
-      : snapshot.depsInstalled === true
+    venv: snapshot.venvHealth === 'broken'
+      ? `.venv broken${snapshot.venvError ? `: ${snapshot.venvError}` : ''} (Prepare renames it aside and recreates it)`
+      : !snapshot.venvExists
+        ? '.venv not created yet'
+        : snapshot.depsInstalled === true
         ? '.venv + dependencies installed'
         : snapshot.depsInstalled === false
           ? '.venv exists, dependencies missing'
@@ -180,28 +193,54 @@ export function planPrepareEverything(
       ? selection.lmSizeGb
       : 0);
 
-  if (
+  // Unknown/NaN/negative free space must neither block nor reassure.
+  const diskFreeGb =
     snapshot.diskFreeGb != null &&
-    downloadGb > 0 &&
-    downloadGb > snapshot.diskFreeGb
-  ) {
+    Number.isFinite(snapshot.diskFreeGb) &&
+    snapshot.diskFreeGb >= 0
+      ? snapshot.diskFreeGb
+      : null;
+  if (diskFreeGb != null && downloadGb > 0 && downloadGb > diskFreeGb) {
     return {
       actions: [],
-      blocker: `Selected models need ${downloadGb.toFixed(1)} GB but only ${snapshot.diskFreeGb.toFixed(1)} GB is free on the install volume. Free space or pick smaller models.`,
+      blocker: `Selected models need ${downloadGb.toFixed(1)} GB but only ${diskFreeGb.toFixed(1)} GB is free on ${snapshot.diskDriveLabel ? `${snapshot.diskDriveLabel} ` : ''}(checkpoints drive). Free space or pick smaller models.`,
+      downloadGb,
+      alreadyReady: false,
+    };
+  }
+
+  // A foreign program on the engine port is a hard blocker: Prepare
+  // must name it, never kill it, and not download GBs only to fail at
+  // service start. (Our own orphan is fine: Rust stops it cleanly.)
+  if (snapshot.foreignPortOwner && !snapshot.serviceRunning) {
+    const o = snapshot.foreignPortOwner;
+    return {
+      actions: [],
+      blocker: `Port ${o.port} is already used by ${o.processName || 'another program'} (PID ${o.pid}). Close that program, then press Prepare again. The app will not kill another program's process.`,
       downloadGb,
       alreadyReady: false,
     };
   }
 
   const actions: PrepareAction[] = [];
-  if (!snapshot.venvExists || snapshot.depsInstalled !== true) {
+  if (
+    !snapshot.venvExists ||
+    snapshot.venvHealth === 'broken' ||
+    snapshot.depsInstalled !== true
+  ) {
     actions.push({ kind: 'create_venv' });
   }
   if (missing.length) {
     actions.push({ kind: 'download_models', modelIds: missing, totalGb: downloadGb });
   }
   const serviceOk = snapshot.serviceRunning && snapshot.healthReachable === true;
-  if (!snapshot.serviceRunning) actions.push({ kind: 'start_service' });
+  if (snapshot.servicePid && !serviceOk && snapshot.serviceState === 'error') {
+    // Wedged/dead-but-tracked child: a plain start would be refused
+    // ("process exists"); restart stops its tree first, then starts.
+    actions.push({ kind: 'restart_service' });
+  } else if (!snapshot.serviceRunning && !snapshot.servicePid) {
+    actions.push({ kind: 'start_service' });
+  }
   if (!serviceOk) actions.push({ kind: 'wait_health' });
   const initOk =
     serviceOk &&

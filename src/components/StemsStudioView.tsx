@@ -228,7 +228,6 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   const bars = totalBars(activeTrack);
   const timelineWidth = bars * pxPerBar;
   const realStemCount = activeTrack.stems.filter((s) => s.customAudioUrl).length;
-  const isDemo = activeTrack.source === 'demo';
 
   const updateStem = (id: string, patch: Partial<StemTrack>) => {
     onUpdateStems(activeTrack.stems.map((s) => (s.id === id ? { ...s, ...patch } : s)));
@@ -375,20 +374,17 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
 
   // --- Chat: edit commands ---
   const handleChatEdit = async (command: StemChatEditCommand): Promise<string> => {
-    const fa = command.lang === 'fa';
     if (command.action === 'undo') {
       undo();
-      return fa ? 'برگردوندم.' : 'Undone.';
+      return 'Undone.';
     }
     if (command.action === 'redo') {
       redo();
-      return fa ? 'دوباره انجام دادم.' : 'Redone.';
+      return 'Redone.';
     }
     const stem = targetStem(command.instruments);
     if (!stem) {
-      return fa
-        ? 'هنوز استم واقعی نداریم. اول وکال/ساز را جدا کن یا فایل وارد کن، بعد ویرایش می‌کنم.'
-        : 'No real stem yet. Extract or import audio first, then I can edit it.';
+      return 'No real stem yet. Extract or import audio first, then I can edit it.';
     }
     const clips = stemClips(stem);
     const range = rangeOrSelection(command.startSec, command.endSec);
@@ -396,52 +392,50 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
     switch (command.action) {
       case 'split':
         editStem(stem.id, splitClipsAt(clips, snap(currentTime)));
-        return fa ? `${name} را در ${currentTime.toFixed(1)} ثانیه بریدم.` : `Split ${name} at ${currentTime.toFixed(1)}s.`;
+        return `Split ${name} at ${currentTime.toFixed(1)}s.`;
       case 'delete_range':
         editStem(stem.id, deleteRange(clips, range.start, range.end, true));
-        return fa ? `از ${range.start} تا ${range.end} ثانیه‌ی ${name} را حذف کردم و فاصله بسته شد.` : `Ripple-deleted ${range.start}-${range.end}s of ${name}.`;
+        return `Ripple-deleted ${range.start}-${range.end}s of ${name}.`;
       case 'lift_range':
         editStem(stem.id, deleteRange(clips, range.start, range.end, false));
-        return fa ? `از ${range.start} تا ${range.end} ثانیه‌ی ${name} را خالی کردم (فاصله ماند).` : `Lifted ${range.start}-${range.end}s of ${name} (gap kept).`;
+        return `Lifted ${range.start}-${range.end}s of ${name} (gap kept).`;
       case 'cut_range': {
         setClipboard(copyRange(clips, range.start, range.end));
         editStem(stem.id, deleteRange(clips, range.start, range.end, true));
-        return fa ? `بریدم و در کلیپ‌بورد گذاشتم؛ با «بچسبون» هرجا خواستی می‌چسبونم.` : 'Cut to clipboard; say "paste" to insert it.';
+        return 'Cut to clipboard; say "paste" to insert it.';
       }
       case 'copy_range':
         setClipboard(copyRange(clips, range.start, range.end));
-        return fa ? `از ${range.start} تا ${range.end} ثانیه‌ی ${name} کپی شد.` : `Copied ${range.start}-${range.end}s of ${name}.`;
+        return `Copied ${range.start}-${range.end}s of ${name}.`;
       case 'paste':
       case 'paste_end': {
         const source = clipboard.length ? clipboard : copyRange(clips, range.start, range.end);
         const at = command.action === 'paste_end' ? timelineDuration(clips) : snap(currentTime);
         editStem(stem.id, pasteClips(clips, source, at, true));
-        return fa ? `چسبوندم ${command.action === 'paste_end' ? 'آخر تایم‌لاین' : `در ${at.toFixed(1)} ثانیه`}.` : `Pasted ${command.action === 'paste_end' ? 'at the end' : `at ${at.toFixed(1)}s`}.`;
+        return `Pasted ${command.action === 'paste_end' ? 'at the end' : `at ${at.toFixed(1)}s`}.`;
       }
       case 'duplicate':
         editStem(stem.id, duplicateRange(clips, range.start, range.end));
-        return fa ? `بخش ${range.start} تا ${range.end} ثانیه تکرار شد.` : `Duplicated ${range.start}-${range.end}s.`;
+        return `Duplicated ${range.start}-${range.end}s.`;
       case 'trim_to_range':
         editStem(stem.id, trimToRange(clips, range.start, range.end));
-        return fa ? `فقط ${range.start} تا ${range.end} ثانیه ماند.` : `Kept only ${range.start}-${range.end}s.`;
+        return `Kept only ${range.start}-${range.end}s.`;
       case 'silence_range':
         editStem(stem.id, silenceRange(clips, range.start, range.end));
-        return fa ? `از ${range.start} تا ${range.end} ثانیه ساکت شد.` : `Silenced ${range.start}-${range.end}s.`;
+        return `Silenced ${range.start}-${range.end}s.`;
       case 'pitch': {
         const ids = selectedClip && stem.id === selectedStem?.id ? [selectedClip.id] : clips.map((c) => c.id);
         const base = clips.find((c) => c.id === ids[0]);
         const semis = (base?.pitchSemitones || 0) + (command.pitchSemitones || 0);
         const cents = (base?.pitchCents || 0) + (command.pitchCents || 0);
         editStem(stem.id, patchClips(clips, new Set(ids), { pitchSemitones: semis, pitchCents: cents }));
-        return fa
-          ? `پیچ ${name} شد ${semis > 0 ? '+' : ''}${semis} نیم‌پرده${cents ? ` و ${cents} سنت` : ''}، بدون تغییر مدت (WSOLA).`
-          : `${name} pitch is now ${semis > 0 ? '+' : ''}${semis} semitones${cents ? ` ${cents} cents` : ''}, duration preserved (WSOLA).`;
+        return `${name} pitch is now ${semis > 0 ? '+' : ''}${semis} semitones${cents ? ` ${cents} cents` : ''}, duration preserved (WSOLA).`;
       }
       case 'reverse': {
         const ids = selectedClip && stem.id === selectedStem?.id ? [selectedClip.id] : clips.map((c) => c.id);
         const now = !(clips.find((c) => c.id === ids[0])?.reverse);
         editStem(stem.id, patchClips(clips, new Set(ids), { reverse: now }));
-        return fa ? (now ? `${name} برعکس شد.` : `${name} به حالت عادی برگشت.`) : now ? `Reversed ${name}.` : `${name} un-reversed.`;
+        return now ? `Reversed ${name}.` : `${name} un-reversed.`;
       }
       case 'normalize':
         return normalizeSelected();
@@ -449,10 +443,10 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
       case 'fade_out': {
         const ids = selectedClip && stem.id === selectedStem?.id ? [selectedClip.id] : clips.map((c) => c.id);
         editStem(stem.id, patchClips(clips, new Set(ids), command.action === 'fade_in' ? { fadeInSec: 0.8 } : { fadeOutSec: 0.8 }));
-        return fa ? 'فید اعمال شد.' : 'Fade applied.';
+        return 'Fade applied.';
       }
       default:
-        return fa ? 'این ویرایش را نفهمیدم.' : 'I did not understand that edit.';
+        return 'I did not understand that edit.';
     }
   };
 
@@ -523,36 +517,35 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   const handleChatMix = async (
     command: Extract<StemChatCommand, { kind: 'mix' }>
   ): Promise<string> => {
-    const fa = command.lang === 'fa';
     switch (command.action) {
       case 'undo_mix':
         undo();
-        return fa ? 'میکس برگشت.' : 'Mix undone.';
+        return 'Mix undone.';
       case 'auto_mix': {
         const report = await runAutoMix();
-        return fa ? `میکس خودکار انجام شد (DSP داخلی برنامه، نه مدل):\n${report}` : `Auto mix done (app-side DSP, not the model):\n${report}`;
+        return `Auto mix done (app-side DSP, not the model):\n${report}`;
       }
       case 'auto_master': {
         const report = await runAutoMaster();
-        return fa ? `مستر خودکار انجام شد:\n${report}` : `Auto master done:\n${report}`;
+        return `Auto master done:\n${report}`;
       }
       case 'auto_mix_master': {
         const mix = await runAutoMix();
         const master = await runAutoMaster();
-        return fa ? `میکس:\n${mix}\nمستر:\n${master}` : `Mix:\n${mix}\nMaster:\n${master}`;
+        return `Mix:\n${mix}\nMaster:\n${master}`;
       }
       case 'vocal_front': {
         const report = await runAutoMix(3);
-        return fa ? `وکال جلوتر آمد:\n${report}` : `Vocal brought forward:\n${report}`;
+        return `Vocal brought forward:\n${report}`;
       }
       case 'warm': {
         const warmth = Math.min(4, masterSettings.warmthDb + 1.5);
         const report = await runAutoMaster(masterSettings.targetLufs, warmth);
-        return fa ? `گرم‌تر شد (گرمای مستر ${warmth.toFixed(1)} dB):\n${report}` : `Warmer (master warmth ${warmth.toFixed(1)} dB):\n${report}`;
+        return `Warmer (master warmth ${warmth.toFixed(1)} dB):\n${report}`;
       }
       case 'louder': {
         const report = await runAutoMaster(-9);
-        return fa ? `بلندتر شد با سقف -1 dBTP تا خراب نشود:\n${report}` : `Louder with a -1 dBTP ceiling:\n${report}`;
+        return `Louder with a -1 dBTP ceiling:\n${report}`;
       }
     }
   };
@@ -561,7 +554,6 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   const handleChatFx = async (
     command: Extract<StemChatCommand, { kind: 'fx' }>
   ): Promise<string> => {
-    const fa = command.lang === 'fa';
     const stem = targetStem(command.instruments);
     if (command.action === 'reverb_less' || command.action === 'reverb_more') {
       const delta = command.action === 'reverb_less' ? -0.12 : 0.12;
@@ -572,9 +564,9 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
             : s
         )
       );
-      return fa ? (delta < 0 ? 'ریورب کمتر شد.' : 'ریورب بیشتر شد.') : delta < 0 ? 'Less reverb.' : 'More reverb.';
+      return delta < 0 ? 'Less reverb.' : 'More reverb.';
     }
-    if (!stem) return fa ? 'استم واقعی پیدا نکردم.' : 'No real stem found.';
+    if (!stem) return 'No real stem found.';
     const patchStem = (patch: Partial<StemTrack>) =>
       commitStems(activeTrack.stems.map((s) => (s.id === stem.id ? { ...s, ...patch } : s)));
     switch (command.action) {
@@ -587,30 +579,26 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
           });
         }
         patchStem({ sends: { reverb: 0.38, delay: stem.sends?.delay ?? 0 } });
-        return fa
-          ? `به ${stem.name} ریورب ${command.reverbType || ''} دادم (سند مشترک).`
-          : `Sent ${stem.name} to the ${command.reverbType || ''} reverb bus.`;
+        return `Sent ${stem.name} to the ${command.reverbType || ''} reverb bus.`;
       }
       case 'delay_send':
         patchStem({ sends: { reverb: stem.sends?.reverb ?? 0, delay: 0.3 } });
-        return fa
-          ? `دیلی ${stem.name} هم‌ضرب شد (${fxBusSettings.delayDivision} روی ${activeTrack.bpm} BPM).`
-          : `${stem.name} delay is tempo-synced (${fxBusSettings.delayDivision} at ${activeTrack.bpm} BPM).`;
+        return `${stem.name} delay is tempo-synced (${fxBusSettings.delayDivision} at ${activeTrack.bpm} BPM).`;
       case 'telephone':
         patchStem({ fxChain: [...(stem.fxChain || []), newFxInsert('telephone')] });
-        return fa ? `صدای ${stem.name} تلفنی شد.` : `${stem.name} is telephone/lo-fi now.`;
+        return `${stem.name} is telephone/lo-fi now.`;
       case 'clear_fx':
         patchStem({ fxChain: [], sends: { reverb: 0, delay: 0 } });
-        return fa ? `افکت‌های ${stem.name} حذف شد.` : `Cleared FX on ${stem.name}.`;
+        return `Cleared FX on ${stem.name}.`;
       case 'preset': {
         const presetDef = [...BUILTIN_FX_PRESETS, ...fxUserPresets].find((x) => x.id === command.presetId);
-        if (!presetDef) return fa ? 'پریست پیدا نشد.' : 'Preset not found.';
+        if (!presetDef) return 'Preset not found.';
         const applied = instantiatePreset(presetDef);
         patchStem({ fxChain: applied.chain, sends: applied.sends });
-        return fa ? `پریست ${presetDef.name} روی ${stem.name} نشست.` : `Applied ${presetDef.name} to ${stem.name}.`;
+        return `Applied ${presetDef.name} to ${stem.name}.`;
       }
       default:
-        return fa ? 'نفهمیدم.' : 'Not understood.';
+        return 'Not understood.';
     }
   };
 
@@ -662,16 +650,13 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   const handleChatAutomation = async (
     command: StemChatAutomationCommand
   ): Promise<string> => {
-    const fa = command.lang === 'fa';
     const stem = targetStem(command.instruments) || selectedStem;
     if (!stem) {
-      return fa
-        ? 'استیمی برای اتومیشن پیدا نکردم؛ اول یک استم واقعی بساز یا انتخاب کن.'
-        : 'No stem to automate; create or select a real stem first.';
+      return 'No stem to automate; create or select a real stem first.';
     }
     const duration = activeTrack.duration || 0;
     if (!duration) {
-      return fa ? 'طول ترک مشخص نیست.' : 'Track duration is unknown.';
+      return 'Track duration is unknown.';
     }
     const param = command.param;
     const existing = stem.automation?.[param];
@@ -696,9 +681,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
           toValue: 0,
         });
         commitEnvelope(envelope);
-        return fa
-          ? `اتومیشن ${paramLabel} برای ${name}: از ثانیه‌ی ${(duration - Math.min(fadeSec, duration)).toFixed(0)} تا آخر کم می‌شود و به صفر می‌رسد. با «برگردون» قابل برگشت است.`
-          : `${paramLabel} automation on ${name}: ramps down over the last ${Math.min(fadeSec, duration).toFixed(0)}s to zero. Say "undo" to revert.`;
+        return `${paramLabel} automation on ${name}: ramps down over the last ${Math.min(fadeSec, duration).toFixed(0)}s to zero. Say "undo" to revert.`;
       }
       case 'ramp_up_end': {
         const from = param === 'gain' ? 1 : staticValue;
@@ -709,9 +692,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
           toValue: to,
         });
         commitEnvelope(envelope);
-        return fa
-          ? `اتومیشن ${paramLabel} برای ${name}: آخرش تا ${formatAutomationValue(param, to)} بالا می‌رود.`
-          : `${paramLabel} automation on ${name}: rises to ${formatAutomationValue(param, to)} at the end.`;
+        return `${paramLabel} automation on ${name}: rises to ${formatAutomationValue(param, to)} at the end.`;
       }
       case 'fade_in_start': {
         const to = param === 'gain' ? 1 : staticValue > 0 ? staticValue : 0.3;
@@ -721,9 +702,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
           toValue: to,
         });
         commitEnvelope(envelope);
-        return fa
-          ? `اتومیشن ${paramLabel} برای ${name}: از صفر شروع می‌شود و در ${Math.min(fadeSec, duration).toFixed(0)} ثانیه به ${formatAutomationValue(param, to)} می‌رسد.`
-          : `${paramLabel} automation on ${name}: fades in from zero over ${Math.min(fadeSec, duration).toFixed(0)}s.`;
+        return `${paramLabel} automation on ${name}: fades in from zero over ${Math.min(fadeSec, duration).toFixed(0)}s.`;
       }
       case 'pan_sweep':
       case 'pan_left':
@@ -731,23 +710,17 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
         const from = command.action === 'pan_sweep' ? -0.8 : stem.pan;
         const to = command.action === 'pan_left' ? -0.7 : 0.7;
         commitEnvelope(buildSweepEnvelope('pan', duration, from, to));
-        return fa
-          ? `پن ${name} از ${formatAutomationValue('pan', from)} به ${formatAutomationValue('pan', to)} حرکت می‌کند.`
-          : `${name} pan sweeps ${formatAutomationValue('pan', from)} to ${formatAutomationValue('pan', to)}.`;
+        return `${name} pan sweeps ${formatAutomationValue('pan', from)} to ${formatAutomationValue('pan', to)}.`;
       }
       case 'clear_automation': {
         if (param !== 'gain') {
           commitEnvelope(undefined);
-          return fa
-            ? `اتومیشن ${paramLabel}ی ${name} حذف شد.`
-            : `Cleared ${paramLabel} automation on ${name}.`;
+          return `Cleared ${paramLabel} automation on ${name}.`;
         }
         commitStems(
           activeTrack.stems.map((x) => (x.id === stem.id ? { ...x, automation: undefined } : x))
         );
-        return fa
-          ? `همه‌ی اتومیشن‌های ${name} حذف شد.`
-          : `Cleared all automation on ${name}.`;
+        return `Cleared all automation on ${name}.`;
       }
       case 'bypass_automation': {
         if (param !== 'gain' && existing) {
@@ -764,12 +737,10 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
             })
           );
         }
-        return fa
-          ? `اتومیشن ${name} بایپس شد؛ نقطه‌ها ماندند و مقدار ثابت پخش می‌شود.`
-          : `${name} automation bypassed; points kept, static values render.`;
+        return `${name} automation bypassed; points kept, static values render.`;
       }
       default:
-        return fa ? 'این دستور اتومیشن را نفهمیدم.' : 'I did not understand that automation command.';
+        return 'I did not understand that automation command.';
     }
   };
 
@@ -1111,17 +1082,18 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
         />
       )}
 
-      {isDemo && (
-        <div className="px-4 py-2 bg-[#F59E0B]/10 border-b border-[#F59E0B]/30 text-xs text-[#FCD34D]">
-          DEMO track — these stems are illustrative lanes with synth preview sound, not a real
-          recording. Generate a track to get real stems via Extract.
-        </div>
-      )}
-      {!isDemo && activeTrack.stems.length === 0 && (
+      {activeTrack.id === 'empty' ? (
         <div className="px-4 py-2 bg-white/[0.04] border-b border-white/[0.08] text-xs text-[#A1A1AA]">
-          No stems yet for this track. Use Extract (Base model) to isolate a real stem, Lego to
-          add a layer, or import stem audio.
+          No track yet. Create a song in Create, or import audio, then come back here to work
+          with its stems.
         </div>
+      ) : (
+        activeTrack.stems.length === 0 && (
+          <div className="px-4 py-2 bg-white/[0.04] border-b border-white/[0.08] text-xs text-[#A1A1AA]">
+            No stems yet for this track. Use Extract (Base model) to isolate a real stem, Lego
+            to add a layer, or import stem audio.
+          </div>
+        )
       )}
 
       {/* Edit toolbar: selection, split/cut/copy/paste, pitch, undo */}
@@ -1177,7 +1149,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
             <button type="button" onClick={() => void normalizeSelected().then(onNotify)} className="px-2 py-1 rounded bg-white/[0.06]">Normalize</button>
           </>
         )}
-        {!realStemCount && activeTrack.audioUrl && !isDemo && (
+        {!realStemCount && activeTrack.audioUrl && (
           <button type="button" onClick={editMainTrackAsStem} className="px-2 py-1 rounded bg-[#F4F4F5] text-[#09090B] font-semibold">
             Edit Main Track
           </button>
@@ -1432,7 +1404,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
                       className="w-14 studio-slider-mini"
                     />
                   </div>
-                  {!stem.customAudioUrl && !isDemo && (
+                  {!stem.customAudioUrl && (
                     <div className="text-[10px] text-[#71717A]">No audio yet</div>
                   )}
                 </div>
@@ -1672,7 +1644,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
                 ? 'Master gain envelope'
                 : `${selectedStem?.name || 'No lane'} — ${AUTOMATION_RANGES[automationParam].label}`}
               <div className="mt-1 text-[10px] leading-snug">
-                Chat: «صدای گیتار رو آخرش کم کن»
+                Chat: "fade the guitar out at the end"
               </div>
             </div>
             <div

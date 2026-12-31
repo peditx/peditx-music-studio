@@ -1,7 +1,7 @@
 /**
- * Real waveform peaks decoded from actual audio bytes.
- * Replaces the old seeded-random decoration: a waveform is either computed
- * from the track's real audio or absent (flat line), never invented.
+ * Real waveform peaks decoded from actual audio bytes: a waveform is
+ * either computed from the track's real audio or absent (flat line),
+ * never invented.
  */
 
 export function peaksFromChannelData(

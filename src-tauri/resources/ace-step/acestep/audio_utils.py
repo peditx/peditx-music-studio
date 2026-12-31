@@ -179,7 +179,14 @@ class AudioSaver:
                 '-b:a', bitrate,
                 str(output_path),
             ]
-            subprocess.run(cmd, check=True, capture_output=True, timeout=120)
+            subprocess.run(
+                cmd,
+                check=True,
+                capture_output=True,
+                timeout=120,
+                # No console popup on Windows (attr exists only there).
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             logger.debug(f"[AudioSaver] Saved audio to {output_path} (mp3, {target_sample_rate}Hz, {bitrate})")
         except FileNotFoundError as e:
             raise RuntimeError("ffmpeg executable not found. Install ffmpeg or add it to PATH to export MP3 files.") from e

@@ -18,12 +18,33 @@ use tauri::{Manager, State};
 const DEFAULT_API_URL: &str = "http://127.0.0.1:8001";
 const API_PORT: u16 = 8001;
 
+/// Suppress the console window Windows would otherwise flash for every
+/// console child process (python, pip, nvidia-smi, PowerShell, ...) spawned
+/// from this GUI app, which has no console of its own. Apply to EVERY
+/// `Command` before `spawn`/`output`/`status`; no-op on other platforms.
+/// Note: `creation_flags` replaces the flag set, and nothing else in this
+/// file sets creation flags, so this cannot clobber another flag.
+fn no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 struct EngineState {
     child: Mutex<Option<Child>>,
     started_by_app: AtomicBool,
     state: Mutex<String>,
     message: Mutex<String>,
     cancel: Arc<AtomicBool>,
+    /// Exit code of the last service child that died on its own.
+    last_exit_code: Mutex<Option<i32>>,
+    /// One mutating backend operation at a time (venv/pip/download/
+    /// start/init). A second one is refused instead of racing the first
+    /// over the same .venv, port and checkpoints.
+    op_running: AtomicBool,
     logs: Arc<Mutex<Vec<LogEntry>>>,
     checkpoints_dir: Mutex<Option<PathBuf>>,
     ace_root: Mutex<Option<PathBuf>>,
@@ -37,6 +58,8 @@ impl Default for EngineState {
             state: Mutex::new("stopped".into()),
             message: Mutex::new("Service not running (start it explicitly in Setup).".into()),
             cancel: Arc::new(AtomicBool::new(false)),
+            last_exit_code: Mutex::new(None),
+            op_running: AtomicBool::new(false),
             logs: Arc::new(Mutex::new(Vec::new())),
             checkpoints_dir: Mutex::new(load_saved_checkpoints_dir()),
             ace_root: Mutex::new(load_saved_ace_root()),
@@ -114,7 +137,13 @@ struct EnvProbe {
     git: ToolInfo,
     venv: VenvInfo,
     hardware: HardwareInfo,
+    /// Legacy single figure, now defined as the checkpoints drive's free
+    /// space (models download there). Prefer install_disk/checkpoints_disk.
     disk_free_gb: Option<f64>,
+    /// Free space of the drive holding the install folder the user chose.
+    install_disk: DiskSpace,
+    /// Free space of the drive holding the checkpoints folder (may differ).
+    checkpoints_disk: DiskSpace,
     ace_project_dir: String,
     api_default_url: String,
     install_dir: String,
@@ -122,6 +151,12 @@ struct EnvProbe {
     checkpoints_dir: String,
     deps_installed: bool,
     downloaded_models: Vec<String>,
+    /// Absolute path of engine-control.log, so the UI can show exactly
+    /// where the live log lines it displays are also written on disk.
+    log_file: String,
+    /// Who holds the engine port right now (our orphan vs a foreign
+    /// program vs free), so the UI can say exactly what blocks Start.
+    engine_port: PortStatus,
 }
 
 #[derive(Serialize)]
@@ -136,6 +171,32 @@ struct VenvInfo {
     exists: bool,
     python: Option<String>,
     version: Option<String>,
+    /// Exact .venv folder this probe inspected.
+    dir: String,
+    /// "missing" | "healthy" | "broken" — healthy means the venv python
+    /// actually ran and reported 3.11/3.12 with pyvenv.cfg present.
+    /// A folder that merely exists is never reported healthy.
+    state: String,
+    /// Why the venv is broken, in plain English, when state == "broken".
+    error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct PortOwner {
+    pid: u32,
+    process_name: Option<String>,
+    executable_path: Option<String>,
+    command_line: Option<String>,
+    /// True when the listener is our own engine (this install's venv
+    /// python running acestep.api_server) — safe for us to stop.
+    ours: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct PortStatus {
+    port: u16,
+    listening: bool,
+    owner: Option<PortOwner>,
 }
 
 #[derive(Serialize)]
@@ -156,6 +217,9 @@ struct ServiceStatus {
     started_by_app: bool,
     state: String,
     message: String,
+    /// Exit code when the service child died on its own.
+    exit_code: Option<i32>,
+    port: u16,
 }
 
 #[derive(Serialize)]
@@ -637,7 +701,11 @@ fn unique_path(dir: &Path, filename: &str) -> PathBuf {
         }
         _ => (safe.clone(), String::new()),
     };
-    let stem = if stem.is_empty() { "audio".to_string() } else { stem };
+    let stem = if stem.is_empty() {
+        "audio".to_string()
+    } else {
+        stem
+    };
     let mut candidate = if ext.is_empty() {
         stem.clone()
     } else {
@@ -798,9 +866,18 @@ fn contained_env_pairs(root: &Path) -> Vec<(&'static str, PathBuf)> {
 /// Pin every cache/temp/home location a child process might use to the
 /// install folder, so pip/HF/Torch cannot silently spill onto C:.
 fn apply_contained_env(cmd: &mut Command) {
+    apply_contained_env_mode(cmd, true);
+}
+
+/// Same pins without creating the folders: read-only probes and process
+/// management (taskkill, port-owner queries) get the contained
+/// TEMP/HOME/cache locations too, but a probe must not mutate the disk.
+fn apply_contained_env_mode(cmd: &mut Command, create_dirs: bool) {
     let root = data_dir();
     for (key, path) in contained_env_pairs(&root) {
-        let _ = fs::create_dir_all(&path);
+        if create_dirs {
+            let _ = fs::create_dir_all(&path);
+        }
         cmd.env(key, path);
     }
     cmd.env("PYTHONNOUSERSITE", "1");
@@ -819,6 +896,17 @@ fn apply_contained_env(cmd: &mut Command) {
             cmd.env("HOMEPATH", &root_str[2..]);
         }
     }
+}
+
+/// Run a short read-only command hidden-console with contained env pins
+/// (no folder creation) and capture its output. Every quick spawn in
+/// this file (tool probes, port-owner queries, taskkill) goes through
+/// here or run_command_checked, so none can flash a console window or
+/// spill temp/home onto C:.
+fn run_capture(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    no_window(cmd);
+    apply_contained_env_mode(cmd, false);
+    cmd.stdin(Stdio::null()).output()
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -870,7 +958,7 @@ fn check_tool(name: &str, args: &[&str]) -> ToolInfo {
             };
         }
     }
-    match Command::new(name).args(args).output() {
+    match run_capture(Command::new(name).args(args)) {
         Ok(out) if out.status.success() => {
             let text = format!(
                 "{}{}",
@@ -944,11 +1032,7 @@ fn find_python() -> Option<PythonCandidate> {
                 }
             }
         }
-        let out = match Command::new(&program)
-            .args(&prefix)
-            .arg("--version")
-            .output()
-        {
+        let out = match run_capture(Command::new(&program).args(&prefix).arg("--version")) {
             Ok(o) => o,
             Err(_) => continue,
         };
@@ -1007,13 +1091,10 @@ fn detect_hardware() -> HardwareInfo {
     let mut mps_available = false;
     let mut rocm_available = false;
 
-    if let Ok(out) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-    {
+    if let Ok(out) = run_capture(Command::new("nvidia-smi").args([
+        "--query-gpu=name,memory.total",
+        "--format=csv,noheader,nounits",
+    ])) {
         if out.status.success() {
             // One line per GPU: "name, memory.total" with memory in MiB.
             // Report the largest card (the one generation should target),
@@ -1043,11 +1124,7 @@ fn detect_hardware() -> HardwareInfo {
     }
 
     if !cuda_available && !mps_available {
-        if let Ok(out) = Command::new("rocm-smi")
-            .arg("--showmeminfo")
-            .arg("vram")
-            .output()
-        {
+        if let Ok(out) = run_capture(Command::new("rocm-smi").arg("--showmeminfo").arg("vram")) {
             if out.status.success() {
                 rocm_available = true;
                 device = "AMD ROCm".to_string();
@@ -1093,40 +1170,152 @@ fn detect_hardware() -> HardwareInfo {
     }
 }
 
-fn disk_free_gb(path: &PathBuf) -> Option<f64> {
-    if cfg!(windows) {
-        // Ask PowerShell for the free bytes of the drive holding `path`.
-        let drive = path.to_string_lossy().chars().next()?;
-        if !drive.is_ascii_alphabetic() {
-            return None;
-        }
-        let script = format!("(Get-PSDrive -Name {}).Free", drive);
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let bytes: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
-        return Some(bytes / 1_073_741_824.0);
+/// Free space of the drive holding one folder. `free_bytes` is the
+/// authoritative figure; `free_gb` is derived from it (GiB, labelled GB).
+/// Both are None when the drive cannot be identified or measured — the UI
+/// shows "Unknown" rather than a guessed or defaulted (e.g. C:) number.
+#[derive(Clone, Serialize)]
+struct DiskSpace {
+    /// "E:" on Windows, "\\server\share" for UNC, mount point on POSIX.
+    drive: Option<String>,
+    path: String,
+    free_bytes: Option<u64>,
+    free_gb: Option<f64>,
+}
+
+/// Sanity cap: no consumer drive has >1 PiB free; above this is a parse bug.
+const MAX_FREE_BYTES: u64 = 1 << 50;
+
+/// Strictly parse plain-integer byte output: bare decimal digits only, no
+/// grouping commas, decimals, exponents or signs, and within the cap.
+/// Mirrors parseFreeBytesOutput in src/lib/diskSpace.ts.
+fn parse_free_bytes(text: &str) -> Option<u64> {
+    let t = text.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    let out = Command::new("df")
-        .args(["-Pk", path.to_str().unwrap_or(".")])
-        .output()
-        .ok()?;
+    let bytes: u64 = t.parse().ok()?;
+    if bytes > MAX_FREE_BYTES {
+        None
+    } else {
+        Some(bytes)
+    }
+}
+
+/// (root to measure, display label) for a Windows path, or None when the
+/// path carries no drive (relative / drive-relative): never guess C:.
+/// Handles "E:\AI", "e:/AI", "\\?\E:\AI" and "\\server\share\models".
+fn disk_root(path: &Path) -> Option<(String, String)> {
+    let mut s = path.to_string_lossy().replace('/', "\\");
+    for prefix in ["\\\\?\\UNC\\", "\\\\.\\UNC\\"] {
+        if let Some(stripped) = s.strip_prefix(prefix).map(|r| format!("\\\\{r}")) {
+            s = stripped;
+            break;
+        }
+    }
+    for prefix in ["\\\\?\\", "\\\\.\\"] {
+        if let Some(stripped) = s.strip_prefix(prefix).map(|r| r.to_string()) {
+            s = stripped;
+            break;
+        }
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() == 2 || bytes[2] == b'\\' {
+            let letter = (bytes[0] as char).to_ascii_uppercase();
+            return Some((format!("{letter}:\\"), format!("{letter}:")));
+        }
+        return None; // drive-relative "E:models" — drive is ambiguous
+    }
+    if let Some(rest) = s.strip_prefix("\\\\") {
+        let mut parts = rest.split('\\').filter(|p| !p.is_empty());
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            let label = format!("\\\\{server}\\{share}");
+            return Some((format!("{label}\\"), label));
+        }
+    }
+    None
+}
+
+/// Free bytes of a Windows drive root via [System.IO.DriveInfo] — unlike
+/// Get-PSDrive it cannot resolve to a non-filesystem PSDrive, reports
+/// AvailableFreeSpace (quota-aware, what a download can actually use),
+/// and IsReady distinguishes "not ready" from a genuinely full drive.
+/// Output is one plain invariant-culture integer; anything else is None.
+fn windows_free_bytes(root: &str) -> Option<u64> {
+    let escaped = root.replace('\'', "''");
+    let script = format!(
+        "try {{ $d = [System.IO.DriveInfo]::new('{escaped}'); \
+         if (-not $d.IsReady) {{ exit 1 }}; \
+         [Console]::Out.Write($d.AvailableFreeSpace.ToString(\
+         [System.Globalization.CultureInfo]::InvariantCulture)) }} \
+         catch {{ exit 1 }}"
+    );
+    let out = run_capture(Command::new("powershell").args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &script,
+    ]))
+    .ok()?;
     if !out.status.success() {
         return None;
     }
+    parse_free_bytes(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// (mount point, free bytes) via df on the nearest existing ancestor —
+/// the checkpoints folder may not exist yet before the first download.
+fn posix_free_bytes(path: &Path) -> (Option<String>, Option<u64>) {
+    let mut probe = path;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(parent) => probe = parent,
+            None => return (None, None),
+        }
+    }
+    let out = match run_capture(Command::new("df").args(["-Pk", probe.to_str().unwrap_or(".")])) {
+        Ok(out) if out.status.success() => out,
+        _ => return (None, None),
+    };
     let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().nth(1)?;
-    let cols: Vec<&str> = line.split_whitespace().collect();
-    let kb: f64 = cols.get(3)?.parse().ok()?;
-    Some(kb / 1_048_576.0)
+    let cols: Vec<&str> = match text.lines().nth(1) {
+        Some(line) => line.split_whitespace().collect(),
+        None => return (None, None),
+    };
+    let free_bytes = cols
+        .get(3)
+        .and_then(|kb| kb.parse::<u64>().ok())
+        .and_then(|kb| kb.checked_mul(1024))
+        .filter(|bytes| *bytes <= MAX_FREE_BYTES);
+    (cols.get(5).map(|mount| mount.to_string()), free_bytes)
+}
+
+/// Measure the drive holding `path` itself — callers pass the install
+/// folder / checkpoints folder, never a derived or compile-time path.
+fn disk_space(path: &Path) -> DiskSpace {
+    let (drive, free_bytes) = if cfg!(windows) {
+        match disk_root(path) {
+            Some((root, label)) => (Some(label), windows_free_bytes(&root)),
+            None => (None, None),
+        }
+    } else {
+        posix_free_bytes(path)
+    };
+    DiskSpace {
+        drive,
+        path: path.to_string_lossy().to_string(),
+        free_bytes,
+        free_gb: free_bytes.map(|bytes| bytes as f64 / 1_073_741_824.0),
+    }
+}
+
+fn venv_dir(state: &EngineState) -> PathBuf {
+    state.ace_dir().join(".venv")
 }
 
 fn venv_python(state: &EngineState) -> PathBuf {
-    let base = state.ace_dir().join(".venv");
+    let base = venv_dir(state);
     if cfg!(windows) {
         base.join("Scripts").join("python.exe")
     } else {
@@ -1134,42 +1323,358 @@ fn venv_python(state: &EngineState) -> PathBuf {
     }
 }
 
-fn probe_python(path: &PathBuf) -> VenvInfo {
-    if !path.exists() {
-        return VenvInfo {
-            exists: false,
-            python: None,
-            version: None,
-        };
+/// Facts about the .venv on disk. Healthy is earned, not assumed: the
+/// folder exists, its python executable exists AND runs `--version`
+/// (hidden console) reporting 3.11/3.12, and pyvenv.cfg is present.
+/// Mirrors classifyVenv/decideVenvAction in src/lib/backendState.ts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum VenvHealth {
+    Missing,
+    Healthy,
+    Broken,
+}
+
+struct VenvFacts {
+    health: VenvHealth,
+    version: Option<String>,
+    error: Option<String>,
+}
+
+fn classify_venv(
+    dir_exists: bool,
+    python_exists: bool,
+    python_runs: bool,
+    version: Option<&str>,
+    pyvenv_cfg_exists: bool,
+    probe_error: Option<&str>,
+) -> (VenvHealth, Option<String>) {
+    if !dir_exists {
+        return (VenvHealth::Missing, None);
     }
-    let version = Command::new(path)
-        .args(["--version"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    VenvInfo {
-        exists: true,
-        python: Some(path.to_string_lossy().to_string()),
+    if !python_exists {
+        return (
+            VenvHealth::Broken,
+            Some(
+                "The .venv folder exists but its python executable is missing \
+                 (half-created or half-deleted environment)."
+                    .into(),
+            ),
+        );
+    }
+    if !python_runs {
+        return (
+            VenvHealth::Broken,
+            Some(probe_error.map(|e| e.to_string()).unwrap_or_else(|| {
+                "The .venv python executable exists but does not run \
+                         (corrupt or locked environment)."
+                    .into()
+            })),
+        );
+    }
+    let minor = version.and_then(parse_python_version);
+    if minor != Some((3, 11)) && minor != Some((3, 12)) {
+        return (
+            VenvHealth::Broken,
+            Some(format!(
+                "The .venv python is {}; ACE-Step needs Python 3.11 or 3.12.",
+                version.unwrap_or("an unknown version")
+            )),
+        );
+    }
+    if !pyvenv_cfg_exists {
+        return (
+            VenvHealth::Broken,
+            Some(
+                "pyvenv.cfg is missing, so this folder is not a working \
+                 virtual environment."
+                    .into(),
+            ),
+        );
+    }
+    (VenvHealth::Healthy, None)
+}
+
+fn venv_facts(state: &EngineState) -> VenvFacts {
+    let dir = venv_dir(state);
+    let py = venv_python(state);
+    let dir_exists = dir.is_dir();
+    let python_exists = py.is_file();
+    let (python_runs, version, probe_error) = if python_exists {
+        match run_capture(Command::new(&py).arg("--version")) {
+            Ok(out) if out.status.success() => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                (true, Some(text.trim().to_string()), None)
+            }
+            Ok(out) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                (
+                    false,
+                    None,
+                    Some(format!(
+                        "{} --version exited with {}: {}",
+                        py.display(),
+                        out.status,
+                        text.trim()
+                    )),
+                )
+            }
+            Err(e) => (
+                false,
+                None,
+                Some(format!("{} could not be started: {}", py.display(), e)),
+            ),
+        }
+    } else {
+        (false, None, None)
+    };
+    let (health, error) = classify_venv(
+        dir_exists,
+        python_exists,
+        python_runs,
+        version.as_deref(),
+        dir.join("pyvenv.cfg").is_file(),
+        probe_error.as_deref(),
+    );
+    VenvFacts {
+        health,
         version,
+        error,
+    }
+}
+
+fn venv_info(state: &EngineState) -> VenvInfo {
+    let facts = venv_facts(state);
+    let py = venv_python(state);
+    VenvInfo {
+        exists: venv_dir(state).is_dir(),
+        python: if py.is_file() {
+            Some(py.to_string_lossy().to_string())
+        } else {
+            None
+        },
+        version: facts.version,
+        dir: venv_dir(state).to_string_lossy().to_string(),
+        state: match facts.health {
+            VenvHealth::Missing => "missing",
+            VenvHealth::Healthy => "healthy",
+            VenvHealth::Broken => "broken",
+        }
+        .to_string(),
+        error: facts.error,
+    }
+}
+
+/// Is this listener our own engine? True when the executable is this
+/// install's venv python, or the command line runs acestep.api_server
+/// from this install's ACE folder. Anything else is foreign and must
+/// never be killed by us.
+fn is_our_engine_process(
+    executable: Option<&str>,
+    command_line: Option<&str>,
+    venv: &Path,
+    ace_dir: &Path,
+) -> bool {
+    let norm = |v: &str| v.replace('/', "\\").to_lowercase();
+    let venv_norm = norm(&venv.to_string_lossy());
+    if let Some(exe) = executable {
+        let exe_norm = norm(exe);
+        if exe_norm.starts_with(&format!("{}\\", venv_norm.trim_end_matches('\\'))) {
+            return true;
+        }
+    }
+    if let Some(cmd) = command_line {
+        let cmd_norm = norm(cmd);
+        let ace_norm = norm(&ace_dir.to_string_lossy());
+        if cmd_norm.contains("acestep.api_server")
+            && (cmd_norm.contains(&venv_norm) || cmd_norm.contains(&ace_norm))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct RawPortOwner {
+    pid: u32,
+    name: Option<String>,
+    exe: Option<String>,
+    cmd: Option<String>,
+    parent_exe: Option<String>,
+    parent_cmd: Option<String>,
+}
+
+fn parse_port_owner_json(text: &str) -> Option<RawPortOwner> {
+    let v: Value = serde_json::from_str(text.trim()).ok()?;
+    let pid = v.get("pid")?.as_u64()? as u32;
+    let field = |key: &str| {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+    };
+    Some(RawPortOwner {
+        pid,
+        name: field("name"),
+        exe: field("exe"),
+        cmd: field("cmd"),
+        parent_exe: field("pexe"),
+        parent_cmd: field("pcmd"),
+    })
+}
+
+/// Who is listening on the engine port? Windows: Get-NetTCPConnection +
+/// Win32_Process (name/exe/command line). POSIX: lsof + ps. Read-only,
+/// hidden-console, contained env. Owner None + listening true means
+/// something holds the port but could not be identified.
+fn engine_port_status(state: &EngineState) -> PortStatus {
+    let mut owner: Option<PortOwner> = None;
+    if cfg!(windows) {
+        let script = format!(
+            "$c = Get-NetTCPConnection -LocalPort {} -State Listen \
+             -ErrorAction SilentlyContinue | Select-Object -First 1; \
+             if (-not $c) {{ exit 0 }}; \
+             $p = Get-CimInstance Win32_Process \
+             -Filter ('ProcessId=' + $c.OwningProcess) \
+             -ErrorAction SilentlyContinue; \
+             $pp = $null; if ($p) {{ $pp = Get-CimInstance Win32_Process \
+             -Filter ('ProcessId=' + $p.ParentProcessId) \
+             -ErrorAction SilentlyContinue }}; \
+             [pscustomobject]@{{pid=[int]$c.OwningProcess; name=$p.Name; \
+             exe=$p.ExecutablePath; cmd=$p.CommandLine; \
+             pexe=$pp.ExecutablePath; pcmd=$pp.CommandLine}} | \
+             ConvertTo-Json -Compress",
+            API_PORT
+        );
+        if let Ok(out) = run_capture(Command::new("powershell").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ])) {
+            if out.status.success() {
+                if let Some(raw) = parse_port_owner_json(&String::from_utf8_lossy(&out.stdout)) {
+                    // The listener may be the base-interpreter child of
+                    // our venv launcher; the parent identifies it as ours.
+                    let ours = is_our_engine_process(
+                        raw.exe.as_deref(),
+                        raw.cmd.as_deref(),
+                        &venv_dir(state),
+                        &state.ace_dir(),
+                    ) || is_our_engine_process(
+                        raw.parent_exe.as_deref(),
+                        raw.parent_cmd.as_deref(),
+                        &venv_dir(state),
+                        &state.ace_dir(),
+                    );
+                    owner = Some(PortOwner {
+                        pid: raw.pid,
+                        process_name: raw.name,
+                        executable_path: raw.exe,
+                        command_line: raw.cmd,
+                        ours,
+                    });
+                }
+            }
+        }
+    } else if let Ok(out) = run_capture(Command::new("lsof").args([
+        "-nP",
+        &format!("-iTCP:{}", API_PORT),
+        "-sTCP:LISTEN",
+        "-t",
+    ])) {
+        if out.status.success() {
+            if let Some(pid) = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .and_then(|l| l.trim().parse::<u32>().ok())
+            {
+                let ps = run_capture(Command::new("ps").args([
+                    "-p",
+                    &pid.to_string(),
+                    "-o",
+                    "comm=,args=",
+                ]))
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|t| !t.is_empty());
+                let (name, cmd) = match ps {
+                    Some(text) => {
+                        let mut parts = text.splitn(2, char::is_whitespace);
+                        (
+                            parts.next().map(|x| x.to_string()),
+                            parts.next().map(|x| x.trim().to_string()),
+                        )
+                    }
+                    None => (None, None),
+                };
+                let ours = is_our_engine_process(
+                    name.as_deref(),
+                    cmd.as_deref(),
+                    &venv_dir(state),
+                    &state.ace_dir(),
+                );
+                owner = Some(PortOwner {
+                    pid,
+                    process_name: name,
+                    executable_path: None,
+                    command_line: cmd,
+                    ours,
+                });
+            }
+        }
+    }
+    let listening =
+        owner.is_some() || std::net::TcpListener::bind(("127.0.0.1", API_PORT)).is_err();
+    PortStatus {
+        port: API_PORT,
+        listening,
+        owner,
     }
 }
 
 fn probe_environment_inner(state: &EngineState) -> EnvProbe {
     let ace_dir = state.ace_dir();
+    // Measure the drives the user actually chose: the install folder and
+    // the checkpoints folder (models download there). The old probe used
+    // ace_dir, which falls back to a compile-time builder path when the
+    // bundled engine folder is absent — i.e. some other machine's drive.
+    let install = install_dir();
+    let checkpoints = checkpoints_root(state);
+    let install_disk = disk_space(&install);
+    let checkpoints_disk = match (disk_root(&install), disk_root(&checkpoints)) {
+        (Some((a, _)), Some((b, _))) if a.eq_ignore_ascii_case(&b) => DiskSpace {
+            path: checkpoints.to_string_lossy().to_string(),
+            ..install_disk.clone()
+        },
+        _ => disk_space(&checkpoints),
+    };
     EnvProbe {
         python: python_tool_info(),
         uv: check_tool("uv", &["--version"]),
         git: check_tool("git", &["--version"]),
-        venv: probe_python(&venv_python(&state)),
+        venv: venv_info(state),
         hardware: detect_hardware(),
-        disk_free_gb: disk_free_gb(&ace_dir),
+        disk_free_gb: checkpoints_disk.free_gb,
+        install_disk,
+        checkpoints_disk,
         ace_project_dir: ace_dir.to_string_lossy().to_string(),
         api_default_url: DEFAULT_API_URL.to_string(),
-        install_dir: install_dir().to_string_lossy().to_string(),
+        install_dir: install.to_string_lossy().to_string(),
         data_dir: data_dir().to_string_lossy().to_string(),
-        checkpoints_dir: checkpoints_root(state).to_string_lossy().to_string(),
+        checkpoints_dir: checkpoints.to_string_lossy().to_string(),
         deps_installed: deps_installed(state),
         downloaded_models: downloaded_models(state),
+        log_file: log_path().to_string_lossy().to_string(),
+        engine_port: engine_port_status(state),
     }
 }
 
@@ -1191,9 +1696,10 @@ fn deps_installed(state: &EngineState) -> bool {
             candidates.push(e.path().join("site-packages"));
         }
     }
-    candidates
-        .iter()
-        .any(|sp| sp.join("torch").is_dir() && sp.join("fastapi").is_dir())
+    candidates.iter().any(|sp| {
+        sp.join("torch").join("__init__.py").is_file()
+            && sp.join("fastapi").join("__init__.py").is_file()
+    })
 }
 
 fn checkpoint_dir_ready(dir: &Path) -> bool {
@@ -1255,13 +1761,24 @@ fn reap_dead_child(state: &EngineState) {
             *guard = None;
             drop(guard);
             state.started_by_app.store(false, Ordering::SeqCst);
+            if let Ok(mut code) = state.last_exit_code.lock() {
+                *code = status.code();
+            }
             let tail = state.last_log_lines(5);
-            let msg = format!(
-                "ACE-Step service exited ({}) PID {}. Last log: {}",
-                status, pid, tail
-            );
+            let msg = match status.code() {
+                Some(code) => format!(
+                    "ACE-Step service exited with code {} (PID {}). Last log: {}",
+                    code, pid, tail
+                ),
+                None => format!(
+                    "ACE-Step service was terminated by a signal ({}) (PID {}). Last log: {}",
+                    status, pid, tail
+                ),
+            };
             if let Ok(mut st) = state.state.lock() {
-                *st = "error".into();
+                if *st != "stopped" {
+                    *st = "error".into();
+                }
             }
             if let Ok(mut m) = state.message.lock() {
                 *m = msg.clone();
@@ -1284,11 +1801,15 @@ fn service_status_inner(state: &EngineState) -> ServiceStatus {
         .map(|s| s.clone())
         .unwrap_or_else(|_| "unknown".into());
     ServiceStatus {
+        // "Running" was earned by /health answering at start; a dead
+        // child is reaped above, so this never claims a corpse is up.
         running: pid.is_some() && state_str == "running",
         pid,
         started_by_app: state.started_by_app.load(Ordering::SeqCst),
         state: state_str,
         message: state.message.lock().map(|s| s.clone()).unwrap_or_default(),
+        exit_code: state.last_exit_code.lock().ok().and_then(|c| *c),
+        port: API_PORT,
     }
 }
 
@@ -1383,31 +1904,150 @@ fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
     rx.recv().map_err(|e| e.to_string())
 }
 
+/// Kill a whole process tree, hidden-console, contained env. Windows:
+/// taskkill /T /F (child.kill() alone left uvicorn workers orphaned,
+/// still holding port 8001 and locking .venv python.exe — the Errno 13
+/// on the next venv creation). POSIX: TERM children + process, the
+/// caller escalates to KILL if it does not exit in time.
+fn kill_process_tree(pid: u32, force: bool) {
+    if cfg!(windows) {
+        let _ = run_capture(Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]));
+    } else {
+        let signal = if force { "-KILL" } else { "-TERM" };
+        // Children first (workers), then the process itself.
+        let _ = run_capture(Command::new("pkill").args([signal, "-P", &pid.to_string()]));
+        let _ = run_capture(Command::new("kill").args([signal, &pid.to_string()]));
+    }
+}
+
+fn wait_child_exit(child: &mut Child, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
 fn stop_child(state: &EngineState) -> Result<(), String> {
-    let mut guard = state.child.lock().map_err(|e| e.to_string())?;
-    if let Some(mut child) = guard.take() {
-        #[allow(unused_variables)]
+    let child = {
+        let mut guard = state.child.lock().map_err(|e| e.to_string())?;
+        guard.take()
+    };
+    if let Some(mut child) = child {
         let pid = child.id();
-        #[cfg(unix)]
-        {
-            let _ = Command::new("kill").arg(pid.to_string()).status();
-            let _ = child.wait();
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        state.started_by_app.store(false, Ordering::SeqCst);
+        // Mark stopped first so the reaper cannot race this into "error".
         if let Ok(mut st) = state.state.lock() {
             *st = "stopped".into();
         }
+        kill_process_tree(pid, false);
+        if !wait_child_exit(&mut child, std::time::Duration::from_secs(8)) {
+            state.log(
+                "warn",
+                &format!(
+                    "ACE-Step service (PID {}) did not exit in 8s; force-killing its process tree.",
+                    pid
+                ),
+            );
+            kill_process_tree(pid, true);
+            let _ = child.kill();
+            let _ = wait_child_exit(&mut child, std::time::Duration::from_secs(5));
+        }
+        let _ = child.wait();
+        state.started_by_app.store(false, Ordering::SeqCst);
         if let Ok(mut m) = state.message.lock() {
             *m = "Service stopped.".into();
         }
-        state.log("info", &format!("Stopped ACE-Step service (PID {}).", pid));
+        state.log(
+            "info",
+            &format!("Stopped ACE-Step service process tree (PID {}).", pid),
+        );
     }
     Ok(())
+}
+
+/// Before starting the service or touching the .venv: if our own engine
+/// process from a previous session still holds the port, stop its tree
+/// cleanly and wait for the port to free. A foreign process is never
+/// killed — the error names it and tells the user what to close.
+fn clear_our_orphan_on_port(state: &EngineState) -> Result<(), String> {
+    let status = engine_port_status(state);
+    let Some(owner) = status.owner else {
+        if status.listening && !health_ok() {
+            return Err(format!(
+                "Port {} is in use by a process that could not be identified. \
+                 Close the program using port {}, then try again.",
+                API_PORT, API_PORT
+            ));
+        }
+        return Ok(());
+    };
+    let our_child_pid = state
+        .child
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref().map(|p| p.id()));
+    if Some(owner.pid) == our_child_pid {
+        return Ok(()); // our tracked child; caller handles it
+    }
+    if !owner.ours {
+        return Err(format!(
+            "Port {} is already used by {} (PID {}{}). Close that program, \
+             then start the ACE-Step service. The app will not kill another \
+             program's process.",
+            API_PORT,
+            owner.process_name.as_deref().unwrap_or("another program"),
+            owner.pid,
+            owner
+                .executable_path
+                .as_deref()
+                .map(|e| format!(", {}", e))
+                .unwrap_or_default()
+        ));
+    }
+    state.log(
+        "warn",
+        &format!(
+            "Stopping orphan ACE-Step engine process (PID {}, {}) holding port {} before continuing.",
+            owner.pid,
+            owner
+                .executable_path
+                .as_deref()
+                .unwrap_or("venv python"),
+            API_PORT
+        ),
+    );
+    kill_process_tree(owner.pid, false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let now = engine_port_status(state);
+        if !now.listening {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            kill_process_tree(owner.pid, true);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if !engine_port_status(state).listening {
+                return Ok(());
+            }
+            return Err(format!(
+                "Our previous ACE-Step engine process (PID {}) still holds port {} \
+                 after being stopped. Close python.exe running from {} in Task \
+                 Manager, then try again.",
+                owner.pid,
+                API_PORT,
+                venv_dir(state).display()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
 }
 
 fn spawn_log_reader<R: Read + Send + 'static>(
@@ -1433,21 +2073,54 @@ fn health_ok() -> bool {
 
 fn start_child(state: &EngineState) -> Result<(), String> {
     let py = venv_python(state);
-    if !py.exists() {
-        return Err("Project .venv not found. Create it first in Setup → Runtime Env.".into());
+    let facts = venv_facts(state);
+    match facts.health {
+        VenvHealth::Missing => {
+            return Err(format!(
+                "Project .venv not found at {}. Run Prepare in Setup first.",
+                venv_dir(state).display()
+            ));
+        }
+        VenvHealth::Broken => {
+            return Err(format!(
+                "The .venv at {} is broken: {} Run Prepare in Setup to repair it \
+                 (it is renamed aside, never deleted).",
+                venv_dir(state).display(),
+                facts.error.as_deref().unwrap_or("python does not run")
+            ));
+        }
+        VenvHealth::Healthy => {}
+    }
+    if !deps_installed(state) {
+        return Err(format!(
+            "Python dependencies are not installed in {}. Run Prepare in Setup \
+             to install them before starting the service.",
+            venv_dir(state).display()
+        ));
     }
     reap_dead_child(state);
     {
         let guard = state.child.lock().map_err(|e| e.to_string())?;
         if guard.is_some() {
             if health_ok() {
+                if let Ok(mut st) = state.state.lock() {
+                    *st = "running".into();
+                }
                 return Ok(());
             }
-            return Err("ACE-Step process exists but /health does not answer yet. Check the service log, or Stop and Start again.".into());
+            return Err("ACE-Step process exists but /health does not answer. Check the service log, or Stop and Start again.".into());
         }
     }
+    // Our orphan from a previous session is stopped cleanly; a foreign
+    // listener is named and left alone.
+    clear_our_orphan_on_port(state)?;
     if health_ok() {
-        return Err("Port 8001 already answers /health, but this app did not start that process. Stop the other ACE-Step service first.".into());
+        return Err(format!(
+            "Port {} already answers /health, but this app did not start that \
+             process and it is not this install's engine. Stop the other \
+             ACE-Step service first.",
+            API_PORT
+        ));
     }
     if let Ok(mut st) = state.state.lock() {
         *st = "starting".into();
@@ -1458,13 +2131,16 @@ fn start_child(state: &EngineState) -> Result<(), String> {
     state.log(
         "info",
         &format!(
-            "Starting ACE-Step service: {} -m acestep.api_server --no-init (cwd {})",
+            "Starting ACE-Step service: {} -m acestep.api_server --no-init --host 127.0.0.1 --port 8001 (cwd {}, checkpoints {}, log {})",
             py.display(),
-            state.ace_dir().display()
+            state.ace_dir().display(),
+            checkpoints_root(state).display(),
+            log_path().display()
         ),
     );
 
     let mut cmd = Command::new(&py);
+    no_window(&mut cmd);
     cmd.args([
         "-m",
         "acestep.api_server",
@@ -1498,10 +2174,20 @@ fn start_child(state: &EngineState) -> Result<(), String> {
     }
     let mut child = cmd
         .current_dir(state.ace_dir())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Failed to spawn Python: {}", e))?;
+        .map_err(|e| {
+            let msg = format!("Failed to spawn {}: {}", py.display(), e);
+            if let Ok(mut st) = state.state.lock() {
+                *st = "error".into();
+            }
+            if let Ok(mut m) = state.message.lock() {
+                *m = msg.clone();
+            }
+            msg
+        })?;
     if let Some(out) = child.stdout.take() {
         spawn_log_reader(out, state.logs.clone(), "info");
     }
@@ -1547,78 +2233,143 @@ fn start_child(state: &EngineState) -> Result<(), String> {
         }
         if std::time::Instant::now() > deadline {
             let tail = state.last_log_lines(5);
+            let msg = format!(
+                "ACE-Step process (PID {}) did not answer /health within 120s, \
+                 so its process tree was stopped instead of leaving a wedged \
+                 orphan on port {}. Last log: {}",
+                pid, API_PORT, tail
+            );
+            let _ = stop_child(state);
             if let Ok(mut st) = state.state.lock() {
                 *st = "error".into();
             }
             if let Ok(mut m) = state.message.lock() {
-                *m = format!(
-                    "ACE-Step process (PID {}) did not answer /health within 120s. Last log: {}",
-                    pid, tail
-                );
+                *m = msg.clone();
             }
-            return Err(state.message.lock().map(|m| m.clone()).unwrap_or_default());
+            state.log("error", &msg);
+            return Err(msg);
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+}
+
+/// Drain one child pipe: append to the combined-output buffer (for the
+/// final tail/error text) AND stream every line into the shared log as it
+/// arrives, so the Setup UI can show live pip/download progress instead of
+/// a silent spinner until the command exits. Progress bars rewrite their
+/// line with '\r' instead of '\n'; those segments are forwarded at most
+/// every 2 seconds (plus the final 100% segment) so engine-control.log is
+/// not flooded with thousands of bar redraws.
+fn spawn_command_output_reader<R: Read + Send + 'static>(
+    reader: R,
+    combined: Arc<Mutex<String>>,
+    logs: Arc<Mutex<Vec<LogEntry>>>,
+    level: &'static str,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut r = BufReader::new(reader);
+        let mut chunk = [0u8; 4096];
+        let mut pending = String::new();
+        let mut last_progress_forward: Option<std::time::Instant> = None;
+        loop {
+            match r.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                    if let Ok(mut b) = combined.lock() {
+                        b.push_str(&text);
+                        if b.len() > 200_000 {
+                            let mut cut = b.len() - 200_000;
+                            while cut < b.len() && !b.is_char_boundary(cut) {
+                                cut += 1;
+                            }
+                            b.drain(..cut);
+                        }
+                    }
+                    pending.push_str(&text);
+                    // Emit every complete segment; keep the partial tail.
+                    loop {
+                        let Some(idx) = pending.find(['\n', '\r']) else {
+                            break;
+                        };
+                        let terminator = pending.as_bytes()[idx];
+                        let segment: String = pending.drain(..=idx).collect();
+                        let line = segment.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if terminator == b'\r' {
+                            let due = last_progress_forward
+                                .map(|t| t.elapsed() >= std::time::Duration::from_secs(2))
+                                .unwrap_or(true);
+                            if !due && !line.contains("100%") {
+                                continue;
+                            }
+                            last_progress_forward = Some(std::time::Instant::now());
+                        }
+                        push_log(&logs, level, line);
+                    }
+                }
+            }
+        }
+        let line = pending.trim();
+        if !line.is_empty() {
+            push_log(&logs, level, line);
+        }
+    })
 }
 
 fn run_command_checked(
     cmd: &mut Command,
     cancel: &Arc<AtomicBool>,
     label: &str,
+    logs: &Arc<Mutex<Vec<LogEntry>>>,
 ) -> Result<String, String> {
     apply_contained_env(cmd);
+    // Belt-and-braces: callers also apply this at construction, but every
+    // long-running child (venv, pip, model download) funnels through here,
+    // so enforce it once more right before spawn.
+    no_window(cmd);
     let mut child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{} failed to start: {}", label, e))?;
-    let _pid = child.id();
+    // pid is used by the unix cancel branch below.
+    let pid = child.id();
+    let _ = pid;
     // Drain both pipes concurrently: pip/torch output is far larger than a
-    // pipe buffer, and not reading until exit deadlocks the install.
+    // pipe buffer, and not reading until exit deadlocks the install. Lines
+    // are also streamed into the shared log live (see reader above).
     let out_buf = Arc::new(Mutex::new(String::new()));
     let err_buf = Arc::new(Mutex::new(String::new()));
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
-        let buf = out_buf.clone();
-        readers.push(std::thread::spawn(move || {
-            let mut r = BufReader::new(out);
-            let mut line = String::new();
-            while r.read_line(&mut line).unwrap_or(0) > 0 {
-                if let Ok(mut b) = buf.lock() {
-                    b.push_str(&line);
-                    if b.len() > 200_000 {
-                        let cut = b.len() - 200_000;
-                        b.drain(..cut);
-                    }
-                }
-                line.clear();
-            }
-        }));
+        readers.push(spawn_command_output_reader(
+            out,
+            out_buf.clone(),
+            logs.clone(),
+            "info",
+        ));
     }
     if let Some(err) = child.stderr.take() {
-        let buf = err_buf.clone();
-        readers.push(std::thread::spawn(move || {
-            let mut r = BufReader::new(err);
-            let mut line = String::new();
-            while r.read_line(&mut line).unwrap_or(0) > 0 {
-                if let Ok(mut b) = buf.lock() {
-                    b.push_str(&line);
-                    if b.len() > 200_000 {
-                        let cut = b.len() - 200_000;
-                        b.drain(..cut);
-                    }
-                }
-                line.clear();
-            }
-        }));
+        readers.push(spawn_command_output_reader(
+            err,
+            err_buf.clone(),
+            logs.clone(),
+            "warn",
+        ));
     }
     loop {
         if cancel.load(Ordering::SeqCst) {
-            #[cfg(unix)]
-            let _ = Command::new("kill").arg(pid.to_string()).status();
-            #[cfg(not(unix))]
-            let _ = child.kill();
+            // Whole tree: pip/download grandchildren must not keep
+            // writing into the .venv or checkpoints after a cancel.
+            kill_process_tree(pid, false);
+            if !wait_child_exit(&mut child, std::time::Duration::from_secs(5)) {
+                kill_process_tree(pid, true);
+                let _ = child.kill();
+            }
             let _ = child.wait();
             for r in readers {
                 let _ = r.join();
@@ -1655,10 +2406,348 @@ fn run_command_checked(
     }
 }
 
+/// Clear read-only attributes recursively (best effort) so a broken
+/// .venv can be renamed aside even if files were marked read-only.
+fn clear_readonly_recursive(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    if path.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                clear_readonly_recursive(&entry.path());
+            }
+        }
+    }
+}
+
+/// Verify dependencies by really importing them in the venv python
+/// (hidden console, contained env, live log). Folder presence alone
+/// proved nothing: a half-installed torch imports as a failure.
+fn verify_deps_import(state: &EngineState) -> Result<String, String> {
+    let py = venv_python(state);
+    let mut cmd = Command::new(&py);
+    no_window(&mut cmd);
+    cmd.args([
+        "-c",
+        "import torch, fastapi; print('torch', torch.__version__, 'fastapi', fastapi.__version__)",
+    ])
+    .current_dir(state.ace_dir());
+    run_command_checked(&mut cmd, &state.cancel, "Verify dependencies", &state.logs)
+}
+
+/// Install requirements into the (healthy, freshly created or reused)
+/// venv, then prove torch+fastapi import. Engine must already be
+/// stopped by the caller: pip must never write into a live venv.
+fn install_deps(state: &EngineState) -> Result<String, String> {
+    let pip = venv_python(state);
+    let requirements = state.ace_dir().join("requirements.txt");
+    if !requirements.is_file() {
+        return Err(format!(
+            "requirements.txt not found at {}. The bundled ACE-Step engine \
+             folder is incomplete; reinstall the app into your chosen folder.",
+            requirements.display()
+        ));
+    }
+    // A venv created with --without-pip or a damaged pip gets ensurepip
+    // first instead of a cryptic "No module named pip".
+    let pip_ok = run_capture(Command::new(&pip).args(["-m", "pip", "--version"]))
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !pip_ok {
+        state.log(
+            "warn",
+            &format!(
+                "pip is missing/broken in {}; running ensurepip to repair it.",
+                venv_dir(state).display()
+            ),
+        );
+        let mut ensure = Command::new(&pip);
+        no_window(&mut ensure);
+        ensure
+            .args(["-m", "ensurepip", "--upgrade"])
+            .current_dir(state.ace_dir());
+        run_command_checked(
+            &mut ensure,
+            &state.cancel,
+            "Repair pip (ensurepip)",
+            &state.logs,
+        )
+        .map_err(|e| {
+            format!(
+                "Repairing pip in {} failed: {}",
+                venv_dir(state).display(),
+                e
+            )
+        })?;
+    }
+    state.log(
+        "info",
+        &format!(
+            "Installing Python dependencies: {} -m pip install -r {} (packages land in {})",
+            pip.display(),
+            requirements.display(),
+            venv_dir(state).display()
+        ),
+    );
+    let mut pip_cmd = Command::new(&pip);
+    no_window(&mut pip_cmd);
+    pip_cmd
+        .args(["-m", "pip", "install", "-r", "requirements.txt"])
+        .current_dir(state.ace_dir());
+    let tail = run_command_checked(
+        &mut pip_cmd,
+        &state.cancel,
+        "Install requirements",
+        &state.logs,
+    )
+    .map_err(|e| {
+        format!(
+            "Installing dependencies from {} into {} failed: {}",
+            requirements.display(),
+            venv_dir(state).display(),
+            e
+        )
+    })?;
+    let verified = verify_deps_import(state).map_err(|e| {
+        format!(
+            "Dependencies installed into {} but importing torch/fastapi \
+             still fails, so the environment is NOT ready: {}",
+            venv_dir(state).display(),
+            e
+        )
+    })?;
+    Ok(if tail.is_empty() {
+        format!(
+            "Environment ready: {} (verified: {})",
+            venv_dir(state).display(),
+            verified.trim()
+        )
+    } else {
+        format!(
+            "Environment ready: {} (verified: {})\n{}",
+            venv_dir(state).display(),
+            verified.trim(),
+            tail
+        )
+    })
+}
+
+fn create_fresh_venv(state: &EngineState) -> Result<(), String> {
+    let py = find_python().ok_or_else(|| {
+        "No Python 3.11 or 3.12 found. Install Python 3.11/3.12 from python.org (tick 'Add python.exe to PATH' and the py launcher), then re-check Prerequisites. The Microsoft Store python3 stub is not usable.".to_string()
+    })?;
+    let venv = venv_dir(state);
+    if venv.exists() {
+        // Never create over an existing folder: that is exactly the
+        // Errno 13 (permission denied overwriting .venv/Scripts/python.exe)
+        // failure. The caller renames a broken venv aside first.
+        return Err(format!(
+            "Refusing to create a virtual environment over the existing folder {}. \
+             Run Prepare again; a broken environment is renamed aside first, never overwritten.",
+            venv.display()
+        ));
+    }
+    state.log(
+        "info",
+        &format!(
+            "Creating virtual environment with {} {} (Python {}.{}) at {}",
+            py.program,
+            py.prefix_args.join(" "),
+            py.version.0,
+            py.version.1,
+            venv.display()
+        ),
+    );
+    let mut venv_cmd = Command::new(&py.program);
+    no_window(&mut venv_cmd);
+    venv_cmd
+        .args(&py.prefix_args)
+        .args(["-m", "venv", ".venv"])
+        .current_dir(state.ace_dir());
+    run_command_checked(&mut venv_cmd, &state.cancel, "Create .venv", &state.logs).map_err(
+        |e| {
+            format!(
+                "Creating virtual environment at {} failed: {}",
+                venv.display(),
+                e
+            )
+        },
+    )?;
+    let facts = venv_facts(state);
+    if facts.health != VenvHealth::Healthy {
+        return Err(format!(
+            "venv creation finished but {} is not healthy: {}",
+            venv.display(),
+            facts.error.as_deref().unwrap_or("its python does not run")
+        ));
+    }
+    Ok(())
+}
+
+/// Stop our tracked child and any orphan of ours on the port, so venv
+/// files are not locked by a running engine while we repair them.
+fn stop_engine_for_venv_ops(state: &EngineState) -> Result<(), String> {
+    let had_child = state.child.lock().map(|c| c.is_some()).unwrap_or(false);
+    if had_child {
+        state.log(
+            "warn",
+            "Stopping the ACE-Step service before environment repair; start it again afterwards (Prepare does this for you).",
+        );
+        stop_child(state)?;
+    }
+    clear_our_orphan_on_port(state)
+}
+
+/// Idempotent Prepare for the runtime environment. Safe to press
+/// repeatedly: a healthy venv with verified dependencies is skipped
+/// untouched (service keeps running); missing deps are installed after
+/// stopping the engine; a broken venv is renamed aside
+/// (.venv.broken-<timestamp>, never deleted) and recreated; a locked
+/// venv produces a named, actionable error. It never creates a venv
+/// over a live one.
+fn prepare_venv(state: &EngineState) -> Result<String, String> {
+    if !state.ace_dir().is_dir() {
+        return Err(format!(
+            "ACE-Step engine folder not found at {}. Reinstall the app into \
+             your chosen folder, or pick the engine folder in Setup → Runtime Env.",
+            state.ace_dir().display()
+        ));
+    }
+    let facts = venv_facts(state);
+    match facts.health {
+        VenvHealth::Healthy => {
+            state.log(
+                "info",
+                &format!(
+                    "Existing .venv at {} is healthy ({}); keeping it, not recreating over a live python.",
+                    venv_dir(state).display(),
+                    facts.version.as_deref().unwrap_or("python runs")
+                ),
+            );
+            if deps_installed(state) {
+                // A running service answering /health already proves the
+                // dependencies import; do not spawn a second torch import
+                // next to a live GPU process just to re-verify.
+                let service_healthy =
+                    state.child.lock().map(|c| c.is_some()).unwrap_or(false) && health_ok();
+                if service_healthy {
+                    return Ok(format!(
+                        "Environment already healthy, nothing to repair: {} (service running, /health OK).",
+                        venv_dir(state).display()
+                    ));
+                }
+                match verify_deps_import(state) {
+                    Ok(verified) => {
+                        return Ok(format!(
+                            "Environment already healthy, nothing to repair: {} (verified: {}).",
+                            venv_dir(state).display(),
+                            verified.trim()
+                        ));
+                    }
+                    Err(e) => {
+                        state.log(
+                            "warn",
+                            &format!(
+                                "Dependencies in {} do not import cleanly; repairing with pip. Detail: {}",
+                                venv_dir(state).display(),
+                                e.lines().next().unwrap_or_default()
+                            ),
+                        );
+                    }
+                }
+            }
+            stop_engine_for_venv_ops(state)?;
+            install_deps(state)
+        }
+        VenvHealth::Missing => {
+            stop_engine_for_venv_ops(state)?;
+            create_fresh_venv(state)?;
+            install_deps(state)
+        }
+        VenvHealth::Broken => {
+            let venv = venv_dir(state);
+            state.log(
+                "warn",
+                &format!(
+                    "Broken .venv at {}: {} Renaming it aside and recreating.",
+                    venv.display(),
+                    facts.error.as_deref().unwrap_or("python does not run")
+                ),
+            );
+            stop_engine_for_venv_ops(state)?;
+            clear_readonly_recursive(&venv);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let mut aside = state.ace_dir().join(format!(".venv.broken-{}", stamp));
+            let mut n = 1;
+            while aside.exists() {
+                aside = state
+                    .ace_dir()
+                    .join(format!(".venv.broken-{}-{}", stamp, n));
+                n += 1;
+            }
+            fs::rename(&venv, &aside).map_err(|e| {
+                format!(
+                    "The broken .venv at {} could not be moved aside to {}: {}. \
+                     A process still holds its files open. Close any python.exe \
+                     running from this .venv (the ACE-Step service, terminals, \
+                     editors), then press Prepare again. Nothing was deleted.",
+                    venv.display(),
+                    aside.display(),
+                    e
+                )
+            })?;
+            state.log(
+                "info",
+                &format!(
+                    "Broken environment kept at {} (not deleted); creating a fresh .venv.",
+                    aside.display()
+                ),
+            );
+            create_fresh_venv(state)?;
+            install_deps(state).map(|msg| {
+                format!(
+                    "{}\nOld broken environment kept at {} (safe to delete manually later).",
+                    msg,
+                    aside.display()
+                )
+            })
+        }
+    }
+}
+
 fn download_one(state: &EngineState, model: &DownloadModelItem) -> Result<String, String> {
     let py = venv_python(state);
-    if !py.exists() {
-        return Err("Create .venv first.".into());
+    let facts = venv_facts(state);
+    if facts.health != VenvHealth::Healthy {
+        return Err(format!(
+            "Cannot download {}: the .venv at {} is {}. Run Prepare in Setup first{}.",
+            model.id,
+            venv_dir(state).display(),
+            match facts.health {
+                VenvHealth::Missing => "missing",
+                _ => "broken",
+            },
+            facts
+                .error
+                .as_deref()
+                .map(|e| format!(" ({})", e))
+                .unwrap_or_default()
+        ));
+    }
+    if !deps_installed(state) {
+        return Err(format!(
+            "Cannot download {}: Python dependencies are not installed in {}. Run Prepare in Setup first.",
+            model.id,
+            venv_dir(state).display()
+        ));
     }
     let source_flag = if model.source == "modelscope" {
         "modelscope"
@@ -1673,19 +2762,42 @@ fn download_one(state: &EngineState, model: &DownloadModelItem) -> Result<String
             .and_then(|d| d.clone())
             .unwrap_or_else(|| state.ace_dir().join("checkpoints")),
     );
+    let dest = dir
+        .as_ref()
+        .map(|d| d.join(&model.id))
+        .unwrap_or_else(|| state.ace_dir().join("checkpoints").join(&model.id));
+    if checkpoint_dir_ready(&dest) {
+        state.log(
+            "info",
+            &format!(
+                "{} is already downloaded at {}; skipping (safe to press Prepare again).",
+                model.id,
+                dest.display()
+            ),
+        );
+        return Ok(format!(
+            "Already downloaded: {} at {} (skipped)",
+            model.id,
+            dest.display()
+        ));
+    }
     state.log(
         "info",
         &format!(
-            "Download requested: {} ({:.1} GB) from {}{}",
+            "Downloading {} ({:.1} GB) from {} to {}{}",
             model.id,
             model.size_gb,
             source_flag,
-            dir.as_ref()
-                .map(|d| format!(" into {}", d.display()))
-                .unwrap_or_default()
+            dest.display(),
+            if model.category == "dit" {
+                " (plus the shared main-model files into the checkpoints folder itself)"
+            } else {
+                ""
+            }
         ),
     );
     let mut cmd = Command::new(&py);
+    no_window(&mut cmd);
     cmd.args(["-m", "acestep.model_downloader", "--model", &model.id]);
     if let Some(d) = &dir {
         cmd.args(["--dir", &d.to_string_lossy()]);
@@ -1704,7 +2816,33 @@ fn download_one(state: &EngineState, model: &DownloadModelItem) -> Result<String
         cmd.current_dir(state.ace_dir()),
         &state.cancel,
         &format!("Download {}", model.id),
+        &state.logs,
     )
+    .and_then(|tail| {
+        // Exit code 0 is not proof: the checkpoint must really be on disk.
+        if checkpoint_dir_ready(&dest) {
+            Ok(if tail.is_empty() {
+                format!("Downloaded {} to {}", model.id, dest.display())
+            } else {
+                format!("Downloaded {} to {}\n{}", model.id, dest.display(), tail)
+            })
+        } else {
+            Err(format!(
+                "Download {} reported success but no checkpoint weights/config \
+                 were found in {}. It is NOT downloaded; check free disk space \
+                 and press Prepare again to resume/retry.",
+                model.id,
+                dest.display()
+            ))
+        }
+    })
+    .map_err(|e| {
+        if e.contains("NOT downloaded") {
+            e
+        } else {
+            format!("Download {} to {} failed: {}", model.id, dest.display(), e)
+        }
+    })
 }
 
 fn ace_command_inner(state: &EngineState, action: AceCommand) -> Result<String, String> {
@@ -1716,40 +2854,9 @@ fn ace_command_inner(state: &EngineState, action: AceCommand) -> Result<String, 
             start_child(state)?;
             Ok("ACE-Step service restarted.".into())
         }
-        AceCommand::CreateVenv => {
-            let py = find_python().ok_or_else(|| {
-                "No Python 3.11 or 3.12 found. Install Python 3.11/3.12 from python.org (tick 'Add python.exe to PATH' and the py launcher), then re-check Prerequisites. The Microsoft Store python3 stub is not usable.".to_string()
-            })?;
-            state.log(
-                "info",
-                &format!(
-                    "Creating .venv with {} {} (Python {}.{}) in {}",
-                    py.program,
-                    py.prefix_args.join(" "),
-                    py.version.0,
-                    py.version.1,
-                    state.ace_dir().display()
-                ),
-            );
-            let mut venv_cmd = Command::new(&py.program);
-            venv_cmd
-                .args(&py.prefix_args)
-                .args(["-m", "venv", ".venv"])
-                .current_dir(state.ace_dir());
-            run_command_checked(&mut venv_cmd, &state.cancel, "Create .venv")?;
-            let pip = venv_python(state);
-            if !pip.exists() {
-                return Err(format!(
-                    "venv creation finished but {} does not exist.",
-                    pip.display()
-                ));
-            }
-            let mut pip_cmd = Command::new(&pip);
-            pip_cmd
-                .args(["-m", "pip", "install", "-r", "requirements.txt"])
-                .current_dir(state.ace_dir());
-            run_command_checked(&mut pip_cmd, &state.cancel, "Install requirements")
-        }
+        // Idempotent prepare/repair: healthy venv is reused, broken one
+        // is renamed aside and recreated, never created over a live one.
+        AceCommand::CreateVenv => prepare_venv(state),
         AceCommand::DownloadModel { model } => download_one(state, &model),
         AceCommand::DownloadModels { models } => {
             if models.is_empty() {
@@ -1814,7 +2921,68 @@ fn ace_command_inner(state: &EngineState, action: AceCommand) -> Result<String, 
             if let Some(lm) = lm_model_path {
                 body["lm_model_path"] = json!(lm);
             }
-            proxy_request("POST", "/v1/init", Some(body), DEFAULT_API_URL).map(|r| r.to_string())
+            let checkpoints = checkpoints_root(state);
+            state.log(
+                "info",
+                &format!(
+                    "Loading model into service (POST /v1/init, slot {}): DiT {} from {}, LM {}",
+                    slot,
+                    body.get("model")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("(keep current)"),
+                    checkpoints.display(),
+                    if init_llm {
+                        body.get("lm_model_path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("(default)")
+                    } else {
+                        "not initialized"
+                    }
+                ),
+            );
+            if !health_ok() {
+                let status = service_status_inner(state);
+                return Err(format!(
+                    "Cannot load a model: the ACE-Step service is not answering \
+                     /health on port {} (state: {}, {}). Start the service first.",
+                    API_PORT, status.state, status.message
+                ));
+            }
+            // Weight loading routinely takes longer than the generic 30s
+            // proxy timeout; a timeout here used to report failure while
+            // the service kept loading. Non-2xx must also surface as an
+            // error, not as a successful result carrying an error body.
+            let r = proxy_request_timeout("POST", "/v1/init", Some(body), DEFAULT_API_URL, 600)?;
+            let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let status = r.get("status").and_then(|v| v.as_u64()).unwrap_or(0);
+            let data = r.get("data").cloned().unwrap_or(Value::Null);
+            if !ok {
+                return Err(format!("Model init failed (HTTP {}): {}", status, data));
+            }
+            // HTTP 200 is not proof the weights loaded: confirm via /health.
+            let health = proxy_request_timeout("GET", "/health", None, DEFAULT_API_URL, 10)
+                .unwrap_or_else(|_| json!({}));
+            let hdata = health
+                .get("data")
+                .and_then(|d| d.get("data").cloned().or_else(|| Some(d.clone())))
+                .unwrap_or(Value::Null);
+            let dit_ready = hdata.get("models_initialized").and_then(|v| v.as_bool());
+            let lm_ready = hdata.get("llm_initialized").and_then(|v| v.as_bool());
+            if dit_ready == Some(false) || (init_llm && lm_ready == Some(false)) {
+                return Err(format!(
+                    "Model init returned HTTP {} but /health does not confirm it \
+                     (DiT initialized: {:?}, LM initialized: {:?}). The model is \
+                     NOT ready; check the service log at {}.",
+                    status,
+                    dit_ready,
+                    lm_ready,
+                    log_path().display()
+                ));
+            }
+            Ok(format!(
+                "Model init OK (HTTP {}, confirmed by /health: DiT {:?}, LM {:?}): {}",
+                status, dit_ready, lm_ready, data
+            ))
         }
         AceCommand::TestDownloadSource { source } => {
             let url = if source == "modelscope" {
@@ -1833,13 +3001,35 @@ fn ace_command_inner(state: &EngineState, action: AceCommand) -> Result<String, 
                 Err(e) => Err(e.to_string()),
             }
         }
-        AceCommand::TestPort => match std::net::TcpListener::bind(("127.0.0.1", API_PORT)) {
-            Ok(_) => Ok(format!("Port {} is free for local bind.", API_PORT)),
-            Err(e) => Ok(format!(
-                "Port {} bind check: {} (service may already be listening).",
-                API_PORT, e
-            )),
-        },
+        AceCommand::TestPort => {
+            let status = engine_port_status(state);
+            Ok(match status.owner {
+                Some(owner) if owner.ours => format!(
+                    "Port {} is held by our ACE-Step engine process (PID {}, {}). \
+                     Start/Prepare stops it cleanly if it is an orphan.",
+                    API_PORT,
+                    owner.pid,
+                    owner.executable_path.as_deref().unwrap_or("venv python")
+                ),
+                Some(owner) => format!(
+                    "Port {} is used by {} (PID {}{}). Close that program before \
+                     starting the ACE-Step service; the app will not kill it.",
+                    API_PORT,
+                    owner.process_name.as_deref().unwrap_or("another program"),
+                    owner.pid,
+                    owner
+                        .executable_path
+                        .as_deref()
+                        .map(|e| format!(", {}", e))
+                        .unwrap_or_default()
+                ),
+                None if status.listening => format!(
+                    "Port {} is in use by a process that could not be identified.",
+                    API_PORT
+                ),
+                None => format!("Port {} is free for the ACE-Step service.", API_PORT),
+            })
+        }
     }
 }
 
@@ -1848,11 +3038,46 @@ async fn ace_command(
     state: State<'_, EngineState>,
     action: AceCommand,
 ) -> Result<ActionResult, String> {
-    state.cancel.store(false, Ordering::SeqCst);
+    // Stop and the read-only tests stay available during a long
+    // operation; everything that mutates the backend chain is exclusive.
+    let exclusive = !matches!(
+        action,
+        AceCommand::StopService | AceCommand::TestPort | AceCommand::TestDownloadSource { .. }
+    );
+    if exclusive {
+        if state
+            .op_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            let message = "Another backend operation is already running (environment, download, service start or model load). Wait for it to finish or cancel it first; nothing was started twice.".to_string();
+            state.log("warn", &message);
+            return Ok(ActionResult {
+                ok: false,
+                message: message.clone(),
+                log: Some(message),
+            });
+        }
+        state.cancel.store(false, Ordering::SeqCst);
+    }
     let result = ace_command_inner(&state, action);
+    if exclusive {
+        state.op_running.store(false, Ordering::SeqCst);
+    }
     let ok = result.is_ok();
     let message = result.unwrap_or_else(|e| e);
-    state.log(if ok { "info" } else { "error" }, &message);
+    // Live command output is already in the log line by line; record only
+    // the summary here so the tail is not duplicated. The full message
+    // still returns to the UI, which shows it in the outcome banner.
+    let summary = message.lines().next().unwrap_or_default();
+    if message.lines().count() > 1 {
+        state.log(
+            if ok { "info" } else { "error" },
+            &format!("{} (full output in the lines above)", summary),
+        );
+    } else {
+        state.log(if ok { "info" } else { "error" }, &message);
+    }
     Ok(ActionResult {
         ok,
         message: message.clone(),
@@ -2229,6 +3454,109 @@ mod tests {
     }
 
     #[test]
+    fn venv_classification_missing_healthy_broken() {
+        // missing folder
+        assert_eq!(
+            classify_venv(false, false, false, None, false, None).0,
+            VenvHealth::Missing
+        );
+        // healthy: runs, 3.11/3.12, pyvenv.cfg present
+        assert_eq!(
+            classify_venv(true, true, true, Some("Python 3.11.9"), true, None).0,
+            VenvHealth::Healthy
+        );
+        assert_eq!(
+            classify_venv(true, true, true, Some("Python 3.12.4"), true, None).0,
+            VenvHealth::Healthy
+        );
+        // folder exists, python missing (half-created)
+        let (h, e) = classify_venv(true, false, false, None, false, None);
+        assert_eq!(h, VenvHealth::Broken);
+        assert!(e.unwrap().contains("missing"));
+        // python exists but does not run (corrupt/locked)
+        assert_eq!(
+            classify_venv(true, true, false, None, true, Some("boom")).0,
+            VenvHealth::Broken
+        );
+        // wrong version
+        assert_eq!(
+            classify_venv(true, true, true, Some("Python 3.13.0"), true, None).0,
+            VenvHealth::Broken
+        );
+        // no pyvenv.cfg
+        assert_eq!(
+            classify_venv(true, true, true, Some("Python 3.12.4"), false, None).0,
+            VenvHealth::Broken
+        );
+    }
+
+    #[test]
+    fn our_engine_process_detection() {
+        let venv = Path::new(r"E:\AI\ace-step\.venv");
+        let ace = Path::new(r"E:\AI\ace-step");
+        // our venv python
+        assert!(is_our_engine_process(
+            Some(r"E:\AI\ace-step\.venv\Scripts\python.exe"),
+            None,
+            venv,
+            ace
+        ));
+        // case/slash-insensitive
+        assert!(is_our_engine_process(
+            Some("e:/ai/ace-step/.venv/scripts/python.exe"),
+            None,
+            venv,
+            ace
+        ));
+        // command line from our install
+        assert!(is_our_engine_process(
+            Some(r"C:\Python312\python.exe"),
+            Some(r"C:\Python312\python.exe -m acestep.api_server --port 8001 (cwd E:\AI\ace-step)"),
+            venv,
+            ace
+        ));
+        // foreign python / foreign program: never ours
+        assert!(!is_our_engine_process(
+            Some(r"C:\Python312\python.exe"),
+            Some(r"C:\Python312\python.exe -m http.server 8001"),
+            venv,
+            ace
+        ));
+        assert!(!is_our_engine_process(
+            Some(r"C:\Program Files\Other\app.exe"),
+            Some("app.exe --port 8001"),
+            venv,
+            ace
+        ));
+        // a different install's venv is not ours to kill
+        assert!(!is_our_engine_process(
+            Some(r"D:\Other\ace-step\.venv\Scripts\python.exe"),
+            None,
+            venv,
+            ace
+        ));
+    }
+
+    #[test]
+    fn parses_port_owner_json() {
+        let raw = parse_port_owner_json(
+            r#"{"pid":4242,"name":"python.exe","exe":"C:\\Python311\\python.exe","cmd":"python -m acestep.api_server","pexe":"E:\\AI\\ace-step\\.venv\\Scripts\\python.exe","pcmd":"E:\\AI\\ace-step\\.venv\\Scripts\\python.exe -m acestep.api_server"}"#,
+        )
+        .unwrap();
+        assert_eq!(raw.pid, 4242);
+        assert_eq!(raw.name.as_deref(), Some("python.exe"));
+        // Listener is the base interpreter; parent is our venv launcher.
+        assert!(is_our_engine_process(
+            raw.parent_exe.as_deref(),
+            raw.parent_cmd.as_deref(),
+            Path::new(r"E:\AI\ace-step\.venv"),
+            Path::new(r"E:\AI\ace-step")
+        ));
+        assert!(parse_port_owner_json("").is_none());
+        assert!(parse_port_owner_json("not json").is_none());
+    }
+
+    #[test]
     fn start_service_without_venv_fails_without_spawning() {
         let s = EngineState::default();
         let res = ace_command_inner(&s, AceCommand::StartService);
@@ -2303,9 +3631,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building PeDitX Music Studio")
         .run(|app, event| {
-            if let RunEvent::ExitRequested { .. } = event {
+            if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+                // Never leave an orphan engine holding port 8001 and
+                // locking the .venv after the app closes.
                 let state = app.state::<EngineState>();
-                if state.started_by_app.load(Ordering::SeqCst) {
+                let has_child = state.child.lock().map(|c| c.is_some()).unwrap_or(false);
+                if has_child || state.started_by_app.load(Ordering::SeqCst) {
                     let _ = stop_child(&state);
                 }
             }

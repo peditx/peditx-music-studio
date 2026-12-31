@@ -25,6 +25,10 @@ export interface StemChatInstrument {
   trackClass: AceTrackClass;
   /** English name sent to the model (original instrument kept for mapped ones). */
   promptName: string;
+  /**
+   * Kept for callers that still read `.labelFa`; the UI is English, so this
+   * holds the same English label as `labelEn`.
+   */
   labelFa: string;
   labelEn: string;
   /** True when the named instrument has no own engine class (e.g. santur). */
@@ -187,19 +191,21 @@ export interface StemChatRunResult {
   stemNames?: string[];
 }
 
-const CLASS_LABELS: Record<AceTrackClass, { fa: string; en: string }> = {
-  vocals: { fa: 'وکال', en: 'Vocals' },
-  backing_vocals: { fa: 'بکینگ وکال', en: 'Backing Vocals' },
-  drums: { fa: 'درامز', en: 'Drums' },
-  bass: { fa: 'بیس', en: 'Bass' },
-  guitar: { fa: 'گیتار', en: 'Guitar' },
-  keyboard: { fa: 'کیبورد', en: 'Keyboard' },
-  percussion: { fa: 'پرکاشن', en: 'Percussion' },
-  strings: { fa: 'زهی', en: 'Strings' },
-  synth: { fa: 'سینث', en: 'Synth' },
-  brass: { fa: 'برنجی', en: 'Brass' },
-  woodwinds: { fa: 'بادی چوبی', en: 'Woodwinds' },
-  fx: { fa: 'افکت', en: 'FX' },
+// English display labels per engine class (UI is English; Persian input is
+// understood via the alias dictionaries below, not via these labels).
+const CLASS_LABELS: Record<AceTrackClass, string> = {
+  vocals: 'Vocals',
+  backing_vocals: 'Backing Vocals',
+  drums: 'Drums',
+  bass: 'Bass',
+  guitar: 'Guitar',
+  keyboard: 'Keyboard',
+  percussion: 'Percussion',
+  strings: 'Strings',
+  synth: 'Synth',
+  brass: 'Brass',
+  woodwinds: 'Woodwinds',
+  fx: 'FX',
 };
 
 interface InstrumentAlias {
@@ -248,33 +254,33 @@ const INSTRUMENTS: InstrumentAlias[] = [
   { aliases: ['نی', 'ney'], trackClass: 'woodwinds', promptName: 'ney, Persian end-blown flute', mapped: true },
 ];
 
-const STYLES: { aliases: string[]; prompt: string; labelFa: string }[] = [
-  { aliases: ['آکوستیک', 'acoustic'], prompt: 'acoustic', labelFa: 'آکوستیک' },
-  { aliases: ['الکتریک', 'electric'], prompt: 'electric', labelFa: 'الکتریک' },
-  { aliases: ['گرم', 'warm'], prompt: 'warm tone', labelFa: 'گرم' },
-  { aliases: ['غمگین', 'sad', 'melancholic'], prompt: 'sad, melancholic', labelFa: 'غمگین' },
-  { aliases: ['شاد', 'happy', 'uplifting'], prompt: 'happy, uplifting', labelFa: 'شاد' },
-  { aliases: ['حماسی', 'epic'], prompt: 'epic, cinematic', labelFa: 'حماسی' },
-  { aliases: ['ملایم', 'soft', 'gentle'], prompt: 'soft, gentle', labelFa: 'ملایم' },
-  { aliases: ['خشن', 'aggressive', 'heavy'], prompt: 'aggressive, heavy', labelFa: 'خشن' },
-  { aliases: ['عاشقانه', 'romantic'], prompt: 'romantic', labelFa: 'عاشقانه' },
-  { aliases: ['آرام', 'calm', 'chill'], prompt: 'calm, relaxed', labelFa: 'آرام' },
-  { aliases: ['پرانرژی', 'energetic'], prompt: 'energetic, driving', labelFa: 'پرانرژی' },
-  { aliases: ['سنتی', 'traditional'], prompt: 'traditional Persian style', labelFa: 'سنتی' },
-  { aliases: ['مدرن', 'modern'], prompt: 'modern production', labelFa: 'مدرن' },
-  { aliases: ['جاز', 'jazz'], prompt: 'jazzy', labelFa: 'جاز' },
-  { aliases: ['راک', 'rock'], prompt: 'rock style', labelFa: 'راک' },
-  { aliases: ['پاپ', 'pop'], prompt: 'pop style', labelFa: 'پاپ' },
-  { aliases: ['الکترونیک', 'electronic'], prompt: 'electronic', labelFa: 'الکترونیک' },
-  { aliases: ['مینیمال', 'minimal'], prompt: 'minimal, sparse', labelFa: 'مینیمال' },
-  { aliases: ['شلوغ', 'dense', 'busy'], prompt: 'dense, busy arrangement', labelFa: 'شلوغ' },
-  { aliases: ['خلوت', 'sparse'], prompt: 'sparse, spacious', labelFa: 'خلوت' },
-  { aliases: ['تیره', 'dark'], prompt: 'dark mood', labelFa: 'تیره' },
-  { aliases: ['روشن', 'bright'], prompt: 'bright tone', labelFa: 'روشن' },
-  { aliases: ['سولو', 'solo'], prompt: 'solo lead line', labelFa: 'سولو' },
-  { aliases: ['ریتمیک', 'rhythmic'], prompt: 'rhythmic, groove-locked', labelFa: 'ریتمیک' },
-  { aliases: ['آرپژ', 'arpeggio'], prompt: 'arpeggiated pattern', labelFa: 'آرپژ' },
-  { aliases: ['آکورد', 'chords', 'chord'], prompt: 'chordal accompaniment', labelFa: 'آکوردی' },
+const STYLES: { aliases: string[]; prompt: string; labelEn: string }[] = [
+  { aliases: ['آکوستیک', 'acoustic'], prompt: 'acoustic', labelEn: 'Acoustic' },
+  { aliases: ['الکتریک', 'electric'], prompt: 'electric', labelEn: 'Electric' },
+  { aliases: ['گرم', 'warm'], prompt: 'warm tone', labelEn: 'Warm' },
+  { aliases: ['غمگین', 'sad', 'melancholic'], prompt: 'sad, melancholic', labelEn: 'Sad' },
+  { aliases: ['شاد', 'happy', 'uplifting'], prompt: 'happy, uplifting', labelEn: 'Happy' },
+  { aliases: ['حماسی', 'epic'], prompt: 'epic, cinematic', labelEn: 'Epic' },
+  { aliases: ['ملایم', 'soft', 'gentle'], prompt: 'soft, gentle', labelEn: 'Soft' },
+  { aliases: ['خشن', 'aggressive', 'heavy'], prompt: 'aggressive, heavy', labelEn: 'Aggressive' },
+  { aliases: ['عاشقانه', 'romantic'], prompt: 'romantic', labelEn: 'Romantic' },
+  { aliases: ['آرام', 'calm', 'chill'], prompt: 'calm, relaxed', labelEn: 'Calm' },
+  { aliases: ['پرانرژی', 'energetic'], prompt: 'energetic, driving', labelEn: 'Energetic' },
+  { aliases: ['سنتی', 'traditional'], prompt: 'traditional Persian style', labelEn: 'Traditional' },
+  { aliases: ['مدرن', 'modern'], prompt: 'modern production', labelEn: 'Modern' },
+  { aliases: ['جاز', 'jazz'], prompt: 'jazzy', labelEn: 'Jazz' },
+  { aliases: ['راک', 'rock'], prompt: 'rock style', labelEn: 'Rock' },
+  { aliases: ['پاپ', 'pop'], prompt: 'pop style', labelEn: 'Pop' },
+  { aliases: ['الکترونیک', 'electronic'], prompt: 'electronic', labelEn: 'Electronic' },
+  { aliases: ['مینیمال', 'minimal'], prompt: 'minimal, sparse', labelEn: 'Minimal' },
+  { aliases: ['شلوغ', 'dense', 'busy'], prompt: 'dense, busy arrangement', labelEn: 'Dense' },
+  { aliases: ['خلوت', 'sparse'], prompt: 'sparse, spacious', labelEn: 'Sparse' },
+  { aliases: ['تیره', 'dark'], prompt: 'dark mood', labelEn: 'Dark' },
+  { aliases: ['روشن', 'bright'], prompt: 'bright tone', labelEn: 'Bright' },
+  { aliases: ['سولو', 'solo'], prompt: 'solo lead line', labelEn: 'Solo' },
+  { aliases: ['ریتمیک', 'rhythmic'], prompt: 'rhythmic, groove-locked', labelEn: 'Rhythmic' },
+  { aliases: ['آرپژ', 'arpeggio'], prompt: 'arpeggiated pattern', labelEn: 'Arpeggio' },
+  { aliases: ['آکورد', 'chords', 'chord'], prompt: 'chordal accompaniment', labelEn: 'Chordal' },
 ];
 
 export function normalizeStemChatText(input: string): string {
@@ -320,8 +326,8 @@ function findInstruments(text: string): StemChatInstrument[] {
         instrument: {
           trackClass: entry.trackClass,
           promptName: entry.promptName,
-          labelFa: CLASS_LABELS[entry.trackClass].fa,
-          labelEn: CLASS_LABELS[entry.trackClass].en,
+          labelFa: CLASS_LABELS[entry.trackClass],
+          labelEn: CLASS_LABELS[entry.trackClass],
           mapped: Boolean(entry.mapped),
         },
       });
@@ -346,7 +352,7 @@ function findStyles(text: string): { prompts: string[]; labels: string[] } {
   for (const style of STYLES) {
     if (style.aliases.some((a) => aliasPattern(normalizeStemChatText(a)).test(text))) {
       if (!prompts.includes(style.prompt)) prompts.push(style.prompt);
-      if (!labels.includes(style.labelFa)) labels.push(style.labelFa);
+      if (!labels.includes(style.labelEn)) labels.push(style.labelEn);
     }
   }
   return { prompts, labels };
@@ -602,7 +608,7 @@ export function parseStemChatCommand(input: string): StemChatCommand {
       task: 'repaint',
       instruments,
       stylePrompt: buildStylePrompt(
-        instruments.length ? instruments : [{ trackClass: 'synth', promptName: 'repainted section', labelFa: 'بخش', labelEn: 'Section', mapped: false }],
+        instruments.length ? instruments : [{ trackClass: 'synth', promptName: 'repainted section', labelFa: 'Section', labelEn: 'Section', mapped: false }],
         styles.prompts
       ),
       styleLabels: styles.labels,
@@ -664,22 +670,9 @@ export function resolveRegenerate(
   };
 }
 
-export function stemChatHelp(lang: StemChatLang): string {
-  if (lang === 'fa') {
-    return [
-      'من چت عمومی نیستم؛ دستورهای استم رو اجرا می‌کنم. مثلاً:',
-      '• «یه گیتار آکوستیک گرم اضافه کن»',
-      '• «درامز و بیس اضافه کن»',
-      '• «وکال رو جدا کن»',
-      '• «گیتار رو کمتر کن» / «گیتار رو حذف کن» / «گیتار رو سولو کن»',
-      '• «غمگین‌ترش کن» یا «دوباره بساز» برای نسخه‌ی جدید همون استم',
-      '• ویرایش: «از ثانیه ۱۰ تا ۲۰ رو حذف کن»، «اینجا رو ببر»، «پیچ گیتار رو دو نیم‌پرده بالا ببر»، «برعکسش کن»، «برگردون»',
-      '• میکس/مستر (DSP داخلی برنامه): «میکس و مستر خودکار بزن»، «فقط مستر کن»، «وکال رو جلوتر بیار»، «بلندترش کن ولی خراب نشه»',
-      '• افکت: «به وکال ریورب سالن بده»، «دیلی گیتار رو هم‌ضرب کن»، «صدای وکال رو تلفنی کن»، «ریورب رو کمتر کن»',
-      '• اتومیشن: «صدای گیتار رو آخرش کم کن»، «وکال رو اولش فید این کن»، «پن گیتار رو از چپ به راست ببر»، «اتومیشن گیتار رو حذف کن»',
-      'سازهای موتور ۱۲ دسته‌ان؛ سنتور، تار، پیانو و… با نزدیک‌ترین دسته و اسم خودشون در توضیح ساخته می‌شن.',
-    ].join('\n');
-  }
+export function stemChatHelp(_lang: StemChatLang): string {
+  // UI text is English; Persian commands are still understood (see the
+  // example commands at the end).
   return [
     'I am not a general chatbot; I run stem commands. For example:',
     '• "add warm acoustic guitar"',
@@ -692,14 +685,13 @@ export function stemChatHelp(lang: StemChatLang): string {
     '• FX: "add plate reverb to the vocal", "telephone vocal", "less reverb"',
     '• Automation: "fade the guitar out at the end", "fade in the vocal at the start", "pan the guitar left to right", "clear guitar automation"',
     'The engine has 12 instrument classes; santur, tar, piano, etc. use the nearest class with their own name kept in the prompt.',
+    'Persian commands work too — for example: "یه گیتار آکوستیک گرم اضافه کن", "وکال رو جدا کن", "دوباره بساز".',
   ].join('\n');
 }
 
-export function instrumentDisplayName(instrument: StemChatInstrument, lang: StemChatLang): string {
+export function instrumentDisplayName(instrument: StemChatInstrument, _lang: StemChatLang): string {
   if (instrument.mapped) {
-    return lang === 'fa'
-      ? `${instrument.promptName.split(',')[0]} (دسته‌ی ${instrument.labelFa})`
-      : `${instrument.promptName.split(',')[0]} (${instrument.labelEn} class)`;
+    return `${instrument.promptName.split(',')[0]} (${instrument.labelEn} class)`;
   }
-  return lang === 'fa' ? instrument.labelFa : instrument.labelEn;
+  return instrument.labelEn;
 }

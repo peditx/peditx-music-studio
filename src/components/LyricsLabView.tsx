@@ -405,7 +405,7 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
             {(
               [
                 { id: 'tags', label: 'Tags' },
-                { id: 'meter', label: 'وزن و قافیه' },
+                { id: 'meter', label: 'Meter & Rhyme' },
                 { id: 'vars', label: 'Vars' },
                 { id: 'prompt', label: 'API Payload' },
                 { id: 'notes', label: 'Notes' },
@@ -506,19 +506,20 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
 
 
             {tab === 'meter' && (
-              <div dir="rtl" className="space-y-5 text-right">
+              <div className="space-y-5">
                 <div>
-                  <h3 className="text-sm font-semibold text-white">وزن و قافیهٔ فارسی</h3>
+                  <h3 className="text-sm font-semibold text-white">Persian Meter &amp; Rhyme</h3>
                   <p className="text-[11px] leading-relaxed text-[#94949D] mt-1">
-                    شمارش هجا، هم‌خوانی وزن هر بخش، الگوی قافیه و پیشنهاد قافیه — فقط برای
-                    راهنمایی هنگام نوشتن؛ متن ترانه دست نمی‌خورد و چیزی خودکار بازنویسی نمی‌شود.
+                    Syllable counts, per-section meter consistency, rhyme pattern, and rhyme
+                    suggestions — writing guidance only; your lyric text is never touched and
+                    nothing is rewritten automatically.
                   </p>
                 </div>
 
                 {analysis.sections.length === 0 ||
                 analysis.lines.every((l) => l.kind !== 'lyric') ? (
                   <p className="text-xs text-[#7E7E87]">
-                    هنوز خطی نوشته نشده است. ترانه را بنویس تا وزن و قافیه‌اش بررسی شود.
+                    No lines yet. Write your lyrics to check their meter and rhyme.
                   </p>
                 ) : (
                   analysis.sections.map((section) => (
@@ -528,10 +529,10 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-white" dir="auto">
-                          {section.label || 'بخش آغازین'}
+                          {section.label || 'Opening section'}
                         </span>
                         <span className="text-[11px] font-mono tabular-nums text-[#94949D]">
-                          وزن غالب: {section.modeSyllables} هجا · میانه: {section.medianSyllables}
+                          Dominant meter: {section.modeSyllables} syllables · Median: {section.medianSyllables}
                           {section.rhymePattern && (
                             <span dir="ltr" className="ms-2 text-[#DCDCE0]">
                               {section.rhymePattern}
@@ -548,10 +549,10 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
                               key={i}
                               type="button"
                               onClick={() => setSelectedLine(i)}
-                              className={`w-full flex items-center gap-2.5 py-1.5 px-1.5 rounded-md text-right transition-colors ${
+                              className={`w-full flex items-center gap-2.5 py-1.5 px-1.5 rounded-md text-left transition-colors ${
                                 isSelected ? 'bg-white/[0.07]' : 'hover:bg-white/[0.04]'
                               }`}
-                              title="برای پیشنهاد قافیه انتخاب کن"
+                              title="Select for rhyme suggestions"
                             >
                               <span className="text-[10px] font-mono tabular-nums text-[#63636C] w-6 shrink-0">
                                 {i + 1}
@@ -575,7 +576,7 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
                                     : 'text-[#94949D] border-white/[0.1] bg-white/[0.04]'
                                 }`}
                               >
-                                {info.syllables} هجا
+                                {info.syllables} syllables
                                 {info.deviation !== 0
                                   ? ` (${info.deviation > 0 ? '+' : ''}${info.deviation})`
                                   : ''}
@@ -590,14 +591,14 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
 
                 {analysis.warnings.length > 0 && (
                   <div className="space-y-1.5">
-                    <h4 className="text-xs font-semibold text-white">هشدارها</h4>
+                    <h4 className="text-xs font-semibold text-white">Warnings</h4>
                     <ul className="space-y-1">
                       {analysis.warnings.map((w, i) => (
                         <li
                           key={i}
                           className="text-[11px] leading-relaxed text-amber-200/90 bg-amber-400/[0.06] border border-amber-400/20 rounded-lg px-3 py-1.5"
                         >
-                          {w.messageFa}
+                          {w.message}
                         </li>
                       ))}
                     </ul>
@@ -607,8 +608,8 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
                 {suggestionLine && (
                   <div className="space-y-2">
                     <h4 className="text-xs font-semibold text-white">
-                      پیشنهاد قافیه برای پایان خط {suggestionLine.index + 1}
-                      {suggestionLine.rhymeKey ? ` («${suggestionLine.rhymeKey}»)` : ''}
+                      Rhyme suggestions for the end of line {suggestionLine.index + 1}
+                      {suggestionLine.rhymeKey ? ` (“${suggestionLine.rhymeKey}”)` : ''}
                     </h4>
                     {suggestions.length > 0 ? (
                       <div className="flex flex-wrap gap-1.5">
@@ -618,9 +619,9 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
                             type="button"
                             onClick={() => {
                               navigator.clipboard?.writeText(word).catch(() => {});
-                              onNotify(`«${word}» کپی شد.`);
+                              onNotify(`“${word}” copied.`);
                             }}
-                            title="کپی کن (متن ترانه تغییر نمی‌کند)"
+                            title="Copy (your lyric text will not change)"
                             className="px-2.5 py-1 rounded-full text-[11px] font-medium border bg-[#1B1B1E] text-[#DCDCE0] border-white/[0.08] hover:border-white/25 hover:text-white transition-colors"
                           >
                             {word}
@@ -629,22 +630,23 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
                       </div>
                     ) : (
                       <p className="text-[11px] text-[#7E7E87]">
-                        در فهرست آغازین، واژهٔ هم‌قافیه‌ای برای این پایان پیدا نشد.
+                        No rhyming word for this ending was found in the starter list.
                       </p>
                     )}
                     <p className="text-[10px] text-[#63636C]">
-                      پیشنهادها از یک فهرست کوچک و آغازینِ واژه‌های رایج می‌آیند، نه فرهنگ کامل
-                      قافیه. روی هر خط کلیک کن تا پیشنهادهای همان خط را ببینی؛ کلیک روی واژه فقط
-                      آن را کپی می‌کند.
+                      Suggestions come from a small starter list of common words, not a complete
+                      rhyming dictionary. Click any line to see suggestions for that line; clicking
+                      a word only copies it.
                     </p>
                   </div>
                 )}
 
                 <p className="text-[10px] leading-relaxed text-[#63636C] border-t border-white/[0.06] pt-3">
-                  محدودیت صادقانه: این شمارش یک حدس بر پایهٔ املاست، نه موتور عروض. مصوت‌های
-                  کوتاه (ـَ ـِ ـُ) و اضافه در نوشتار فارسی نمی‌آیند، پس بعضی خط‌ها یک هجا کم یا
-                  زیاد شمرده می‌شوند و حذف و ادغام هنگام خواندن هم با متن نوشته فرق دارد. برای
-                  هم‌وزن نگه داشتن خط‌ها راهنمای خوبی است، داور نهایی گوش خودت است.
+                  Honest limit: this count is a spelling-based estimate, not a prosody engine.
+                  Short-vowel marks and the ezafe are not written in Persian script, so some lines
+                  may count one syllable short or long, and elision in performance differs from the
+                  written text. It is a good guide for keeping lines in the same meter; your ear
+                  is the final judge.
                 </p>
               </div>
             )}

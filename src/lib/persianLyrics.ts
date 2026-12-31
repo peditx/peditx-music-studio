@@ -302,7 +302,7 @@ export interface LyricSectionAnalysis {
 export interface LyricWarning {
   type: 'meter' | 'length' | 'repeat';
   lineIndices: number[];
-  messageFa: string;
+  message: string;
 }
 
 export interface LyricsAnalysis {
@@ -446,14 +446,14 @@ export function analyzeLyrics(text: string): LyricsAnalysis {
           warnings.push({
             type: 'meter',
             lineIndices: [i],
-            messageFa: `خط ${i + 1}: ${line.syllables} هجا، در برابر وزن غالب بخش (${section.modeSyllables} هجا) — اختلاف ${line.deviation > 0 ? '+' : ''}${line.deviation}`,
+            message: `Line ${i + 1}: ${line.syllables} syllables vs. the section's dominant meter (${section.modeSyllables} syllables) — difference ${line.deviation > 0 ? '+' : ''}${line.deviation}`,
           });
         }
         if (charMedian > 0 && (line.charLength > charMedian * 1.6 || line.charLength < charMedian * 0.55)) {
           warnings.push({
             type: 'length',
             lineIndices: [i],
-            messageFa: `خط ${i + 1}: طول خط (${line.charLength} نویسه) با میانهٔ بخش (${Math.round(charMedian)} نویسه) هم‌خوان نیست`,
+            message: `Line ${i + 1}: line length (${line.charLength} characters) does not match the section median (${Math.round(charMedian)} characters)`,
           });
         }
       }
@@ -479,7 +479,7 @@ export function analyzeLyrics(text: string): LyricsAnalysis {
       warnings.push({
         type: 'repeat',
         lineIndices: group,
-        messageFa: `خط تکراری در خط‌های ${group.map((i) => i + 1).join('، ')} (اگر ترجیع‌بند است، طبیعی است)`,
+        message: `Repeated line on lines ${group.map((i) => i + 1).join(', ')} (fine if this is a refrain)`,
       });
     }
   }

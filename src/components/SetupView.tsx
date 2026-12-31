@@ -45,6 +45,14 @@ import {
 import type { ApiConnectionConfig } from '../types/studio';
 import { gpuCapsForVram } from '../lib/gpuCaps';
 import {
+  diskSpaceForPath,
+  formatDiskSpace,
+  formatFreeGb,
+  normalizeDiskSpace,
+  requiredSpaceWarning,
+  sameDrive,
+} from '../lib/diskSpace';
+import {
   deriveSetupSteps,
   nextSetupStep,
   planPrepareEverything,
@@ -52,6 +60,11 @@ import {
   type SetupSnapshot,
   type SetupStepId,
 } from '../lib/setupWizard';
+import {
+  BACKEND_STATE_LABELS,
+  deriveBackendSteps,
+  type BackendStepId,
+} from '../lib/backendState';
 
 interface SetupViewProps {
   apiConfig: ApiConnectionConfig;
@@ -89,6 +102,65 @@ function statusPill(ok: boolean | null, label?: string) {
   );
 }
 
+/** Join a path using the separator style of the base (Windows vs POSIX). */
+function joinPath(base: string, ...parts: string[]): string {
+  const sep = base.includes('\\') ? '\\' : '/';
+  return [base.replace(/[\\/]+$/, ''), ...parts].join(sep);
+}
+
+const ACTION_STEP_LABELS: Record<AceCommandAction['kind'], string> = {
+  create_venv: 'Prepare / repair environment (.venv + dependencies)',
+  download_model: 'Model download',
+  download_models: 'Model download',
+  start_service: 'Start local service',
+  stop_service: 'Stop local service',
+  restart_service: 'Restart local service',
+  remove_model: 'Remove model checkpoint',
+  init_model: 'Load model into service',
+  test_download_source: 'Download source check',
+  test_port: 'Port check',
+};
+
+/**
+ * Live tail of the Rust action/service log (engine-control.log). Auto-scrolls
+ * while an operation runs so pip/download/service output is visible as it
+ * happens, not only after the step finishes.
+ */
+const LiveLog: React.FC<{ logs: LogEntry[]; heightClass?: string; emptyText?: string }> = ({
+  logs,
+  heightClass = 'h-[220px]',
+  emptyText = 'No log entries yet.',
+}) => {
+  const ref = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [logs]);
+  return (
+    <div
+      ref={ref}
+      className={`${heightClass} overflow-y-auto rounded-md bg-[#09090A] border border-white/[0.08] p-3 font-mono text-[11px] space-y-1`}
+    >
+      {logs.length === 0 ? (
+        <div className="text-[#52525B]">{emptyText}</div>
+      ) : (
+        logs.map((l, i) => (
+          <div key={i} className="flex gap-2">
+            <span className="text-[#52525B] shrink-0">{l.time}</span>
+            <span
+              className={`whitespace-pre-wrap break-all ${
+                l.level === 'error' ? 'text-[#E5484D]' : 'text-[#D4D4D8]'
+              }`}
+            >
+              {l.message}
+            </span>
+          </div>
+        ))
+      )}
+    </div>
+  );
+};
+
 export const SetupView: React.FC<SetupViewProps> = ({
   apiConfig,
   activeModelId,
@@ -121,13 +193,88 @@ export const SetupView: React.FC<SetupViewProps> = ({
   const [diagResult, setDiagResult] = useState<Record<string, string> | null>(null);
   const [customUrl, setCustomUrl] = useState(apiConfig.baseUrl);
   const [checkpointsDir, setCheckpointsDir] = useState<string | null>(null);
+  // Persistent outcome of the last setup action. The toast disappears after
+  // a few seconds, so failures (full error text + which step failed) and
+  // successes (with destination paths) stay visible here until dismissed.
+  const [lastOutcome, setLastOutcome] = useState<{
+    ok: boolean;
+    step: string;
+    kind: string;
+    message: string;
+  } | null>(null);
+  const [runningOp, setRunningOp] = useState<{
+    step: string;
+    kind: string;
+    detail: string;
+  } | null>(null);
+
+  // Exact on-disk destinations, derived from the probe so every step can
+  // show where its files land before, during, and after it runs.
+  const aceDir = probe?.ace_project_dir ?? 'ace-step';
+  const isWindows = probe?.hardware.platform === 'windows' || aceDir.includes('\\');
+  const venvDir = joinPath(aceDir, '.venv');
+  const venvPython = isWindows
+    ? joinPath(venvDir, 'Scripts', 'python.exe')
+    : joinPath(venvDir, 'bin', 'python');
+  const venvPyMinor = probe?.venv.version?.match(/Python (\d+\.\d+)/)?.[1];
+  const sitePackagesDir = isWindows
+    ? joinPath(venvDir, 'Lib', 'site-packages')
+    : venvPyMinor
+      ? joinPath(venvDir, 'lib', `python${venvPyMinor}`, 'site-packages')
+      : joinPath(venvDir, 'lib', 'python3.x', 'site-packages');
+  const requirementsPath = joinPath(aceDir, 'requirements.txt');
+  const checkpointsRoot = checkpointsDir ?? probe?.checkpoints_dir ?? joinPath(aceDir, 'checkpoints');
+  const modelDest = useCallback(
+    (id: string) => joinPath(checkpointsRoot, id),
+    [checkpointsRoot]
+  );
+  const logFilePath =
+    probe?.log_file ??
+    (probe?.install_dir ? joinPath(probe.install_dir, 'engine-control.log') : 'engine-control.log');
+
+  /** One-line "what + exact destination" description of an action. */
+  const describeAction = useCallback(
+    (action: AceCommandAction): string => {
+      switch (action.kind) {
+        case 'create_venv':
+          return `Prepare ${venvDir} safely: a healthy .venv is kept and only verified (torch + fastapi import), missing dependencies are pip-installed from ${requirementsPath} into ${sitePackagesDir}, and a broken .venv is renamed aside (.venv.broken-<timestamp>, never deleted) and recreated. The engine is stopped first if dependencies must change.`;
+        case 'download_model':
+          return `Download ${action.model.id} (${action.model.size_gb} GB from ${SOURCE_LABELS[action.model.source] ?? action.model.source}) to ${modelDest(action.model.id)}`;
+        case 'download_models':
+          return action.models
+            .map(
+              (m) =>
+                `Download ${m.id} (${m.size_gb} GB from ${SOURCE_LABELS[m.source] ?? m.source}) to ${modelDest(m.id)}`
+            )
+            .join('; ');
+        case 'start_service':
+        case 'restart_service':
+          return `Run ${venvPython} -m acestep.api_server --no-init --host 127.0.0.1 --port 8001 (working folder ${aceDir}, checkpoints ${checkpointsRoot}, log ${logFilePath})`;
+        case 'stop_service':
+          return 'Stop the local ACE-Step service on 127.0.0.1:8001';
+        case 'remove_model':
+          return `Delete checkpoint folder ${modelDest(action.model_id)}`;
+        case 'init_model':
+          return `Load DiT ${action.model ?? '(keep current)'}${action.model ? ` from ${modelDest(action.model)}` : ''}${
+            action.init_llm
+              ? ` + LM ${action.lm_model_path ?? '(default)'}${action.lm_model_path ? ` from ${modelDest(action.lm_model_path)}` : ''}`
+              : ''
+          } into the running service (POST /v1/init, slot ${action.slot})`;
+        case 'test_download_source':
+          return `Check reachability of ${SOURCE_LABELS[action.source] ?? action.source} (no download)`;
+        case 'test_port':
+          return 'Check whether local port 8001 is free';
+      }
+    },
+    [aceDir, checkpointsRoot, logFilePath, modelDest, requirementsPath, sitePackagesDir, venvDir, venvPython]
+  );
 
   const refreshAll = useCallback(async () => {
     const [p, s, l] = await Promise.all([probeEnvironment(), getServiceStatus(), readAceLogs()]);
     setProbe(p);
     setService(s);
     setLogs(l);
-    if (p?.checkpoints_dir) setCheckpointsDir((prev) => prev ?? p.checkpoints_dir);
+    if (p?.checkpoints_dir) setCheckpointsDir(p.checkpoints_dir);
   }, []);
 
   const [desktopRuntime, setDesktopRuntime] = useState<boolean | null>(null);
@@ -144,15 +291,21 @@ export const SetupView: React.FC<SetupViewProps> = ({
     };
   }, [refreshAll]);
 
-  // Poll service status only while visible (read-only, never starts anything).
+  // Poll service status + the live log while visible (read-only, never
+  // starts anything). Logs are fetched in every panel — and faster while an
+  // operation runs — so venv/pip/download/init output streams into the UI
+  // instead of only appearing in Panel 4 after the fact.
   useEffect(() => {
-    const timer = window.setInterval(async () => {
-      const s = await getServiceStatus();
-      if (s) setService(s);
-      if (panel === 'service' || panel === 'diagnostics') setLogs(await readAceLogs());
-    }, 2500);
+    const timer = window.setInterval(
+      async () => {
+        const s = await getServiceStatus();
+        if (s) setService(s);
+        setLogs(await readAceLogs());
+      },
+      busy ? 1000 : 2500
+    );
     return () => window.clearInterval(timer);
-  }, [panel]);
+  }, [busy]);
 
   const downloadableModels = useMemo<ModelDownloadItem[]>(
     () =>
@@ -174,14 +327,48 @@ export const SetupView: React.FC<SetupViewProps> = ({
     [downloadableModels, selectedModels]
   );
 
+  // Free disk: the install drive and the checkpoints drive (models land
+  // on the latter, so download warnings use it). Values are sanitized —
+  // unknown/NaN/huge renders "Unknown" — and picking a checkpoints folder
+  // on another drive drops the old drive's figure until the next probe.
+  const installDisk = normalizeDiskSpace(probe?.install_disk, probe?.install_dir ?? '');
+  const checkpointsDisk = diskSpaceForPath(
+    normalizeDiskSpace(
+      probe?.checkpoints_disk,
+      probe?.checkpoints_dir ?? checkpointsRoot,
+      probe?.disk_free_gb
+    ),
+    checkpointsDir
+  );
+  const checkpointsOnInstallDrive = sameDrive(installDisk.drive, checkpointsDisk.drive);
+  const diskSummary = checkpointsOnInstallDrive
+    ? `${formatDiskSpace(checkpointsDisk)} (install + checkpoints)`
+    : `Install ${formatDiskSpace(installDisk)} · Checkpoints ${formatDiskSpace(checkpointsDisk)}`;
+  const downloadSpaceWarning = requiredSpaceWarning(selectedTotalGb, checkpointsDisk);
+
   const execute = useCallback(
     async (action: AceCommandAction, label: string) => {
+      const step = ACTION_STEP_LABELS[action.kind];
       setBusy(label);
+      setRunningOp({ step, kind: action.kind, detail: describeAction(action) });
+      setLastOutcome(null);
       try {
-        const res = await runAceCommand(action);
-        onNotify(res.message);
+        let res;
+        try {
+          res = await runAceCommand(action);
+        } catch (err) {
+          // An IPC-level throw used to vanish (busy cleared, nothing shown).
+          res = {
+            ok: false,
+            message: err instanceof Error ? err.message : String(err),
+          };
+        }
+        // Full result stays in the outcome banner; the toast only gets the
+        // first line so a 40-line pip/download tail cannot flood it.
+        setLastOutcome({ ok: res.ok, step, kind: action.kind, message: res.message });
+        onNotify(res.message.split('\n')[0]);
         await refreshAll();
-        if (action.kind === 'start_service' || action.kind === 'restart_service') {
+        if (res.ok && (action.kind === 'start_service' || action.kind === 'restart_service')) {
           // The backend needs time to boot; a single immediate /health
           // check used to fail and leave the whole app "disconnected"
           // even though the service came up seconds later. Retry.
@@ -190,19 +377,30 @@ export const SetupView: React.FC<SetupViewProps> = ({
             connected = await onTestApiConnection();
             if (!connected) await new Promise((r) => window.setTimeout(r, 3000));
           }
-          if (connected) await onRefreshModels();
+          if (connected) {
+            await onRefreshModels();
+          } else {
+            const fresh = await getServiceStatus();
+            setLastOutcome({
+              ok: false,
+              step,
+              kind: action.kind,
+              message: `Service process started but /health did not answer after 60s of retries. Live log: ${logFilePath} (also shown in Panel 4). Last service message: ${fresh?.message ?? 'unknown'}`,
+            });
+          }
           await refreshAll();
         }
-        if (action.kind === 'stop_service') {
+        if (action.kind === 'stop_service' && res.ok) {
           onUpdateApiConfig({ status: 'disconnected', enabled: false, lastMessage: 'Service stopped.' });
         }
         return res;
       } finally {
         setBusy(null);
+        setRunningOp(null);
         setConfirmAction(null);
       }
     },
-    [onNotify, onUpdateApiConfig, refreshAll, onTestApiConnection, onRefreshModels]
+    [describeAction, logFilePath, onNotify, onUpdateApiConfig, refreshAll, onTestApiConnection, onRefreshModels]
   );
 
   const askConfirm = (title: string, detail: string, action: AceCommandAction, warning?: string) => {
@@ -220,7 +418,19 @@ export const SetupView: React.FC<SetupViewProps> = ({
     const res = await aceRequest('GET', '/health', undefined, apiConfig.baseUrl);
     const data = (res.data as any)?.data ?? res.data;
     setHealthInfo(data);
-    onNotify(res.ok ? 'Health check completed.' : `Health check failed (HTTP ${res.status}).`);
+    if (res.ok) {
+      onNotify('Health check completed.');
+    } else {
+      const detail =
+        typeof data === 'string' ? data : JSON.stringify(data ?? 'no response body');
+      setLastOutcome({
+        ok: false,
+        step: 'Service health check (GET /health)',
+        kind: 'health_check',
+        message: `HTTP ${res.status}: ${detail}. Service state: ${service?.state ?? 'unknown'} — ${service?.message ?? ''} Log: ${logFilePath}`,
+      });
+      onNotify(`Health check failed (HTTP ${res.status}).`);
+    }
   };
 
   const handleStats = async () => {
@@ -257,10 +467,21 @@ export const SetupView: React.FC<SetupViewProps> = ({
       out[`${SOURCE_LABELS[downloadSource]} reachability`] = srcTest.ok
         ? srcTest.message
         : 'Native reachability probe available in the desktop app';
-      out['Free disk'] = p?.disk_free_gb != null ? `${p.disk_free_gb.toFixed(1)} GB` : 'Unknown';
+      out['Free disk'] = p
+        ? `Install ${formatDiskSpace(normalizeDiskSpace(p.install_disk, p.install_dir))} · Checkpoints ${formatDiskSpace(normalizeDiskSpace(p.checkpoints_disk, p.checkpoints_dir, p.disk_free_gb))}`
+        : 'Unknown';
       out['Action log entries'] = String(logs.length);
+      out['Log file'] = p?.log_file ?? logFilePath;
+      out['Checkpoints folder'] = p?.checkpoints_dir ?? checkpointsRoot;
       setDiagResult(out);
       onNotify('Self-check finished.');
+    } catch (err) {
+      setLastOutcome({
+        ok: false,
+        step: 'System self-check',
+        kind: 'diagnostics',
+        message: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setBusy(null);
     }
@@ -315,6 +536,8 @@ export const SetupView: React.FC<SetupViewProps> = ({
 
   useEffect(() => {
     void refreshHealth();
+    const timer = window.setInterval(() => void refreshHealth(), 5000);
+    return () => window.clearInterval(timer);
   }, [refreshHealth]);
 
   const wizardSelection = useMemo(() => {
@@ -334,18 +557,30 @@ export const SetupView: React.FC<SetupViewProps> = ({
       pythonFound: Boolean(probe?.python.found),
       pythonVersion: probe?.python.version ?? null,
       venvExists: Boolean(probe?.venv.exists),
+      venvHealth: probe?.venv.state ?? null,
+      venvError: probe?.venv.error ?? null,
       depsInstalled: probe ? probe.deps_installed ?? null : null,
       downloadedModelIds: Array.from(
         new Set([...(probe?.downloaded_models ?? []), ...inventoryIds])
       ),
       serviceRunning: Boolean(service?.running),
       serviceState: service?.state ?? null,
+      servicePid: service?.pid ?? null,
+      foreignPortOwner:
+        probe?.engine_port?.owner && !probe.engine_port.owner.ours && !service?.pid
+          ? {
+              pid: probe.engine_port.owner.pid,
+              processName: probe.engine_port.owner.process_name,
+              port: probe.engine_port.port,
+            }
+          : null,
       healthReachable: healthState ? healthState.reachable : null,
       modelInitialized: healthState?.modelsInitialized ?? null,
       llmInitialized: healthState?.llmInitialized ?? null,
-      diskFreeGb: probe?.disk_free_gb ?? null,
+      diskFreeGb: checkpointsDisk.free_gb,
+      diskDriveLabel: checkpointsDisk.drive,
     }),
-    [desktopRuntime, probe, service, healthState, inventoryIds]
+    [desktopRuntime, probe, service, healthState, inventoryIds, checkpointsDir]
   );
 
   const wizardSteps = useMemo(
@@ -358,6 +593,114 @@ export const SetupView: React.FC<SetupViewProps> = ({
     [wizardSnapshot, wizardSelection]
   );
 
+  // One clear backend state machine: every chain step with its state
+  // (Not started / Running / Healthy / Broken / Failed), exact path and
+  // exact error text, derived only from real probe/service/health facts.
+  const backendSteps = useMemo(
+    () =>
+      deriveBackendSteps({
+        desktop: desktopRuntime === true,
+        python: {
+          found: Boolean(probe?.python.found),
+          version: probe?.python.version ?? null,
+          path: probe?.python.path ?? null,
+        },
+        venv: {
+          health:
+            probe?.venv.state ??
+            (probe?.venv.exists ? 'broken' : 'missing'),
+          dir: probe?.venv.dir ?? venvDir,
+          pythonPath: probe?.venv.python ?? venvPython,
+          version: probe?.venv.version ?? null,
+          error: probe?.venv.error ?? null,
+        },
+        deps: {
+          installed: probe ? probe.deps_installed ?? null : null,
+          sitePackagesPath: sitePackagesDir,
+          requirementsPath,
+        },
+        models: {
+          destinations: [
+            {
+              id: wizardSelection.ditModelId,
+              path: modelDest(wizardSelection.ditModelId),
+              downloaded: wizardSnapshot.downloadedModelIds.includes(
+                wizardSelection.ditModelId
+              ),
+            },
+            ...(wizardSelection.lmModelId
+              ? [
+                  {
+                    id: wizardSelection.lmModelId,
+                    path: modelDest(wizardSelection.lmModelId),
+                    downloaded: wizardSnapshot.downloadedModelIds.includes(
+                      wizardSelection.lmModelId
+                    ),
+                  },
+                ]
+              : []),
+          ],
+          checkpointsDir: checkpointsRoot,
+        },
+        service: {
+          state: service?.state ?? null,
+          pid: service?.pid ?? null,
+          message: service?.message ?? null,
+          exitCode: service?.exit_code ?? null,
+          port: probe?.engine_port?.port ?? service?.port ?? 8001,
+          portOwner: probe?.engine_port?.owner
+            ? {
+                pid: probe.engine_port.owner.pid,
+                processName: probe.engine_port.owner.process_name,
+                executablePath: probe.engine_port.owner.executable_path,
+                ours: probe.engine_port.owner.ours,
+              }
+            : null,
+          portListening: probe?.engine_port?.listening ?? null,
+        },
+        health: {
+          reachable: healthState ? healthState.reachable : null,
+          modelsInitialized: healthState?.modelsInitialized ?? null,
+          llmInitialized: healthState?.llmInitialized ?? null,
+          lmRequired: Boolean(wizardSelection.lmModelId),
+        },
+        runningOpKind: runningOp?.kind ?? wizardRunning,
+        lastFailure:
+          lastOutcome && !lastOutcome.ok
+            ? { kind: lastOutcome.kind, message: lastOutcome.message }
+            : wizardError
+              ? { kind: wizardRunning ?? 'create_venv', message: wizardError }
+              : null,
+      }),
+    [
+      desktopRuntime,
+      probe,
+      service,
+      healthState,
+      runningOp,
+      wizardRunning,
+      lastOutcome,
+      wizardError,
+      wizardSelection,
+      wizardSnapshot.downloadedModelIds,
+      venvDir,
+      venvPython,
+      sitePackagesDir,
+      requirementsPath,
+      checkpointsRoot,
+      modelDest,
+    ]
+  );
+  const BACKEND_STEP_PANELS: Record<BackendStepId, Panel> = {
+    python: 'prereq',
+    venv: 'runtime',
+    dependencies: 'runtime',
+    models: 'downloads',
+    service: 'service',
+    health: 'service',
+    init: 'models',
+  };
+
   const wizardSay = useCallback((line: string) => {
     setWizardLog((prev) => [...prev.slice(-80), line]);
   }, []);
@@ -365,15 +708,35 @@ export const SetupView: React.FC<SetupViewProps> = ({
   const describePrepareAction = (action: PrepareAction): string => {
     switch (action.kind) {
       case 'create_venv':
-        return 'Create .venv inside the install folder and install Python dependencies (pip install -r requirements.txt)';
+        return describeAction({ kind: 'create_venv' });
       case 'download_models':
-        return `Download ${action.modelIds.join(' + ')} (${action.totalGb.toFixed(1)} GB from ${SOURCE_LABELS[downloadSource]}) into the checkpoints folder`;
+        return (
+          action.modelIds
+            .map((id) => {
+              const spec = ACE_MODELS.find((m) => m.id === id);
+              return `Download ${id} (${spec?.sizeGb ?? '?'} GB from ${SOURCE_LABELS[downloadSource]}) to ${modelDest(id)}`;
+            })
+            .join('; ') +
+          (action.modelIds.some(
+            (id) => ACE_MODELS.find((m) => m.id === id)?.category === 'dit'
+          )
+            ? `; shared main-model files go into ${checkpointsRoot} itself`
+            : '')
+        );
       case 'start_service':
-        return 'Start the local ACE-Step service on 127.0.0.1:8001';
+        return describeAction({ kind: 'start_service' });
+      case 'restart_service':
+        return `Stop the wedged ACE-Step process tree, then ${describeAction({ kind: 'start_service' })}`;
       case 'wait_health':
-        return 'Wait until GET /health answers';
+        return 'Wait until GET /health answers on http://127.0.0.1:8001';
       case 'init_model':
-        return `Load ${action.ditModelId}${action.lmModelId ? ` + ${action.lmModelId}` : ''} into the service (POST /v1/init)`;
+        return describeAction({
+          kind: 'init_model',
+          model: action.ditModelId,
+          slot: 1,
+          init_llm: Boolean(action.lmModelId),
+          lm_model_path: action.lmModelId,
+        });
     }
   };
 
@@ -397,7 +760,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
           }
           if (!ok) {
             throw new Error(
-              'Service process started but /health never answered. Check the live log in Panel 4 · Service Control.'
+              `Service process started but /health never answered. Live log below and on disk at ${logFilePath}; last service message: ${service?.message ?? 'unknown'}`
             );
           }
           await onTestApiConnection();
@@ -421,6 +784,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
             }),
           };
         } else if (action.kind === 'start_service') aceAction = { kind: 'start_service' };
+        else if (action.kind === 'restart_service') aceAction = { kind: 'restart_service' };
         else
           aceAction = {
             kind: 'init_model',
@@ -433,11 +797,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
         if (!res?.ok) {
           throw new Error(res?.message || `${action.kind} failed.`);
         }
-        wizardSay(`✓ ${action.kind} done`);
+        wizardSay(`✓ ${action.kind} done: ${res.message.split('\n')[0]}`);
         await refreshAll();
         await refreshHealth();
-        const freshLogs = await readAceLogs(8);
-        for (const l of freshLogs.slice(-3)) wizardSay(`  ${l.message}`);
       }
       await refreshAll();
       const healthy = await refreshHealth();
@@ -450,8 +812,8 @@ export const SetupView: React.FC<SetupViewProps> = ({
         );
       }
       await onRefreshModels();
-      wizardSay('✓ آماده است — Setup complete. You can generate music now.');
-      onNotify('Setup complete — آماده‌ی ساخت موسیقی هستی.');
+      wizardSay('✓ Setup complete. You can generate music now.');
+      onNotify('Setup complete — you can generate music now.');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       setWizardError(message);
@@ -464,13 +826,13 @@ export const SetupView: React.FC<SetupViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [preparePlan, downloadSource, execute, refreshAll, refreshHealth, onTestApiConnection, onRefreshModels, onNotify, wizardSay]);
 
-  const STEP_LABELS: Record<SetupStepId, { en: string; fa: string; panel: Panel }> = {
-    python: { en: 'Python 3.11–3.12', fa: 'پایتون', panel: 'prereq' },
-    venv: { en: 'Environment & dependencies', fa: 'محیط و وابستگی‌ها', panel: 'runtime' },
-    models: { en: 'Model download', fa: 'دانلود مدل', panel: 'downloads' },
-    service: { en: 'Local service', fa: 'سرویس محلی', panel: 'service' },
-    init: { en: 'Load model', fa: 'بارگذاری مدل', panel: 'models' },
-    ready: { en: 'Ready', fa: 'آماده‌ی ساخت موسیقی', panel: 'diagnostics' },
+  const STEP_LABELS: Record<SetupStepId, { en: string; panel: Panel }> = {
+    python: { en: 'Python 3.11–3.12', panel: 'prereq' },
+    venv: { en: 'Environment & dependencies', panel: 'runtime' },
+    models: { en: 'Model download', panel: 'downloads' },
+    service: { en: 'Local service', panel: 'service' },
+    init: { en: 'Load model', panel: 'models' },
+    ready: { en: 'Ready', panel: 'diagnostics' },
   };
 
   return (
@@ -522,8 +884,16 @@ export const SetupView: React.FC<SetupViewProps> = ({
             <span className={`w-2 h-2 rounded-full ${service?.running ? 'bg-[#30A46C]' : 'bg-[#E5484D]'}`} />
             {service?.state ?? (desktopRuntime === false ? 'desktop only' : 'unknown')}
           </div>
-          <div className="text-[10px] font-mono text-[#71717A] mt-1">
-            {service?.pid ? `PID ${service.pid}` : 'not running'}
+          <div className="text-[10px] font-mono text-[#71717A] mt-1 break-all">
+            {service?.pid
+              ? `PID ${service.pid} · port ${service.port ?? 8001}`
+              : service?.state === 'error'
+                ? `exited${service.exit_code != null ? ` (code ${service.exit_code})` : ''} · ${service.message}`
+                : probe?.engine_port?.owner
+                  ? probe.engine_port.owner.ours
+                    ? `orphan engine PID ${probe.engine_port.owner.pid} holds port ${probe.engine_port.port}`
+                    : `port ${probe.engine_port.port} used by ${probe.engine_port.owner.process_name ?? 'another program'} (PID ${probe.engine_port.owner.pid})`
+                  : 'not running'}
           </div>
         </div>
         <div className="p-3.5 rounded-lg bg-[#141416] border border-white/[0.08]">
@@ -537,19 +907,90 @@ export const SetupView: React.FC<SetupViewProps> = ({
         </div>
         <div className="p-3.5 rounded-lg bg-[#141416] border border-white/[0.08]">
           <div className="text-[10px] font-mono uppercase tracking-wider text-[#71717A]">Python Env</div>
-          <div className="mt-1.5 text-sm font-medium text-white">{probe?.venv.exists ? '.venv ready' : 'No .venv'}</div>
-          <div className="text-[10px] font-mono text-[#71717A] mt-1 truncate">
-            {probe?.venv.version ?? 'not created'}
+          <div className="mt-1.5 text-sm font-medium text-white">
+            {probe?.venv.state === 'healthy'
+              ? probe.deps_installed
+                ? '.venv + deps healthy'
+                : '.venv healthy, deps missing'
+              : probe?.venv.state === 'broken'
+                ? '.venv broken — repair needed'
+                : probe?.venv.exists
+                  ? '.venv present, unverified'
+                  : 'No .venv'}
+          </div>
+          <div className="text-[10px] font-mono text-[#71717A] mt-1 break-all">
+            {probe?.venv.state === 'broken'
+              ? probe.venv.error
+              : (probe?.venv.version ?? probe?.venv.dir ?? 'not created')}
           </div>
         </div>
         <div className="p-3.5 rounded-lg bg-[#141416] border border-white/[0.08]">
           <div className="text-[10px] font-mono uppercase tracking-wider text-[#71717A]">Free Disk</div>
           <div className="mt-1.5 text-sm font-medium text-white">
-            {probe?.disk_free_gb != null ? `${probe.disk_free_gb.toFixed(1)} GB` : '—'}
+            {formatFreeGb(checkpointsDisk.free_gb)}
           </div>
-          <div className="text-[10px] font-mono text-[#71717A] mt-1 truncate">project volume</div>
+          <div className="text-[10px] font-mono text-[#71717A] mt-1 leading-snug" title={diskSummary}>
+            {checkpointsOnInstallDrive
+              ? `${checkpointsDisk.drive ?? '—'} · install + checkpoints`
+              : `Checkpoints ${formatDiskSpace(checkpointsDisk)} · Install ${formatDiskSpace(installDisk)}`}
+          </div>
         </div>
       </div>
+
+      {/* Last action outcome: full error/success text stays until dismissed */}
+      {lastOutcome && !busy && !wizardRunning && (
+        <div
+          className={`p-3.5 rounded-lg border text-[12px] ${
+            lastOutcome.ok
+              ? 'bg-[#30A46C]/10 border-[#30A46C]/35 text-[#A7E8C5]'
+              : 'bg-[#E5484D]/10 border-[#E5484D]/40 text-[#FFB3B6]'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="font-medium">
+              {lastOutcome.ok ? 'Done' : 'Failed'}: {lastOutcome.step}
+            </div>
+            <button
+              type="button"
+              onClick={() => setLastOutcome(null)}
+              className="text-[11px] font-mono opacity-70 hover:opacity-100 shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+          <pre className="mt-1.5 whitespace-pre-wrap break-all font-mono text-[11px] max-h-[220px] overflow-y-auto">
+            {lastOutcome.message}
+          </pre>
+          {!lastOutcome.ok && (
+            <div className="mt-1.5 text-[11px] opacity-80">
+              Full log on disk: <span className="font-mono break-all">{logFilePath}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Live operation status + log tail, visible in every panel */}
+      {(busy || wizardRunning) && (
+        <div className="rounded-lg bg-[#141416] border border-[#E5A03B]/40 p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[13px] font-medium text-white">
+              <Loader2 className="w-4 h-4 animate-spin text-[#F0C07A]" />
+              Running: {runningOp?.step ?? (wizardRunning ? `Guided setup (${wizardRunning})` : busy)}
+            </div>
+            <span className="text-[10.5px] font-mono text-[#71717A] break-all">
+              Log: {logFilePath}
+            </span>
+          </div>
+          {runningOp && (
+            <div className="text-[11.5px] font-mono text-[#A1A1AA] break-all">{runningOp.detail}</div>
+          )}
+          <LiveLog
+            logs={logs.slice(-80)}
+            heightClass="h-[180px]"
+            emptyText="Waiting for the first output line..."
+          />
+        </div>
+      )}
 
       {/* Guided first-run wizard */}
       <div className="rounded-lg bg-[#141416] border border-white/[0.12] p-5 space-y-4">
@@ -557,19 +998,19 @@ export const SetupView: React.FC<SetupViewProps> = ({
           <div>
             <div className="flex items-center gap-2 text-[10px] font-mono uppercase tracking-[0.18em] text-[#71717A]">
               <ListChecks className="w-3.5 h-3.5 text-[#67CE9A]" />
-              Guided setup · راه‌اندازی قدم‌به‌قدم
+              Guided setup
             </div>
             <h2 className="font-display text-lg font-semibold text-white mt-1">
               {preparePlan.alreadyReady
-                ? 'Everything is ready · همه‌چیز آماده است'
+                ? 'Everything is ready'
                 : wizardNext
-                  ? `You are here: ${STEP_LABELS[wizardNext.id].en} · الان اینجایی: ${STEP_LABELS[wizardNext.id].fa}`
-                  : 'Checking your machine… · در حال بررسی سیستم'}
+                  ? `You are here: ${STEP_LABELS[wizardNext.id].en}`
+                  : 'Checking your machine…'}
             </h2>
             <p className="text-xs text-[#94949D] mt-1 max-w-2xl">
               Detected from your real machine (probe + checkpoints on disk + /health). Nothing
               runs until you press Prepare — then steps run in order, with logs, and stop on
-              the first failure. همه‌چیز داخل پوشه‌ی نصبی که انتخاب کردی می‌مونه.
+              the first failure. Everything stays inside the install folder you chose.
             </p>
           </div>
           <button
@@ -584,38 +1025,58 @@ export const SetupView: React.FC<SetupViewProps> = ({
           </button>
         </div>
 
-        <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-          {wizardSteps.map((step, i) => (
+        <ol className="space-y-2">
+          {backendSteps.map((step, i) => (
             <li key={step.id}>
               <button
                 type="button"
-                onClick={() => setPanel(STEP_LABELS[step.id].panel)}
+                onClick={() => setPanel(BACKEND_STEP_PANELS[step.id])}
                 className={`w-full text-left p-3 rounded-md border transition-colors ${
-                  step.status === 'current'
-                    ? 'bg-[#222226] border-[#E5A03B]/50'
-                    : step.status === 'blocked'
-                      ? 'bg-[#E5484D]/10 border-[#E5484D]/40'
-                      : 'bg-[#0F0F11] border-white/[0.07] hover:border-white/[0.14]'
+                  step.state === 'healthy'
+                    ? 'bg-[#0F0F11] border-[#30A46C]/35 hover:border-[#30A46C]/60'
+                    : step.state === 'running'
+                      ? 'bg-[#222226] border-[#E5A03B]/60'
+                      : step.state === 'broken' || step.state === 'failed'
+                        ? 'bg-[#E5484D]/10 border-[#E5484D]/45'
+                        : 'bg-[#0F0F11] border-white/[0.07] hover:border-white/[0.14]'
                 }`}
               >
-                <div className="flex items-center gap-2 text-[12.5px] font-medium text-white">
-                  {step.status === 'done' ? (
+                <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-medium text-white">
+                  {step.state === 'healthy' ? (
                     <CheckCircle2 className="w-4 h-4 text-[#67CE9A] shrink-0" />
-                  ) : step.status === 'blocked' ? (
-                    <XCircle className="w-4 h-4 text-[#E5484D] shrink-0" />
-                  ) : wizardRunning && step.status === 'current' ? (
+                  ) : step.state === 'running' ? (
                     <Loader2 className="w-4 h-4 animate-spin text-[#F0C07A] shrink-0" />
+                  ) : step.state === 'broken' || step.state === 'failed' ? (
+                    <XCircle className="w-4 h-4 text-[#E5484D] shrink-0" />
                   ) : (
                     <span className="w-4 h-4 shrink-0 rounded-full border border-white/25 text-[9px] font-mono flex items-center justify-center text-[#A1A1AA]">
                       {i + 1}
                     </span>
                   )}
-                  {STEP_LABELS[step.id].en}
-                  <span className="text-[#71717A] font-normal">· {STEP_LABELS[step.id].fa}</span>
+                  <span>{step.label}</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono uppercase tracking-wide ${
+                      step.state === 'healthy'
+                        ? 'bg-[#30A46C]/15 text-[#67CE9A]'
+                        : step.state === 'running'
+                          ? 'bg-[#E5A03B]/15 text-[#F0C07A]'
+                          : step.state === 'broken' || step.state === 'failed'
+                            ? 'bg-[#E5484D]/15 text-[#FF9EA1]'
+                            : 'bg-white/[0.06] text-[#A1A1AA]'
+                    }`}
+                  >
+                    {BACKEND_STATE_LABELS[step.state]}
+                  </span>
                 </div>
-                <div className="text-[10.5px] font-mono text-[#71717A] mt-1 truncate" title={step.detail}>
-                  {step.detail}
+                <div className="text-[11px] text-[#A1A1AA] mt-1">{step.detail}</div>
+                <div className="text-[10.5px] font-mono text-[#71717A] mt-0.5 break-all">
+                  {step.path}
                 </div>
+                {step.error && step.state !== 'healthy' && (
+                  <pre className="mt-1.5 whitespace-pre-wrap break-all font-mono text-[10.5px] text-[#FF9EA1] max-h-[120px] overflow-y-auto">
+                    {step.error}
+                  </pre>
+                )}
               </button>
             </li>
           ))}
@@ -623,7 +1084,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
 
         <div className="flex flex-wrap items-end gap-3">
           <div>
-            <label className="block text-[11px] font-mono text-[#71717A] mb-1">DiT model · مدل اصلی</label>
+            <label className="block text-[11px] font-mono text-[#71717A] mb-1">DiT model</label>
             <select
               value={wizardDit}
               onChange={(e) => setWizardDit(e.target.value)}
@@ -638,7 +1099,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-[11px] font-mono text-[#71717A] mb-1">5Hz LM planner · مدل برنامه‌ریز</label>
+            <label className="block text-[11px] font-mono text-[#71717A] mb-1">5Hz LM planner</label>
             <select
               value={wizardLm ?? ''}
               onChange={(e) => setWizardLm(e.target.value || null)}
@@ -658,12 +1119,14 @@ export const SetupView: React.FC<SetupViewProps> = ({
           </div>
           <button
             type="button"
-            disabled={Boolean(busy) || Boolean(wizardRunning) || preparePlan.alreadyReady || Boolean(preparePlan.blocker)}
+            disabled={Boolean(busy) || Boolean(wizardRunning) || Boolean(preparePlan.blocker)}
             onClick={() => setConfirmPrepare(true)}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-xs font-medium bg-[#F4F4F5] text-[#0A0A0B] hover:bg-white disabled:opacity-40"
           >
             {wizardRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
-            Prepare everything · آماده‌سازی همه‌چیز
+            {preparePlan.alreadyReady
+              ? 'Verify / repair everything (safe to repeat)'
+              : 'Prepare / repair everything'}
             {preparePlan.downloadGb > 0 ? ` (${preparePlan.downloadGb.toFixed(1)} GB download)` : ''}
           </button>
           {wizardRunning && (
@@ -675,7 +1138,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
               }}
               className="inline-flex items-center gap-2 px-3 py-2 rounded-md text-xs bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/40 text-[#FF9EA1]"
             >
-              <Square className="w-3.5 h-3.5 fill-current" /> Cancel · لغو
+              <Square className="w-3.5 h-3.5 fill-current" /> Cancel
             </button>
           )}
         </div>
@@ -687,14 +1150,23 @@ export const SetupView: React.FC<SetupViewProps> = ({
         )}
         {wizardError && (
           <div className="p-3 rounded-md bg-[#E5484D]/10 border border-[#E5484D]/30 text-[12px] text-[#FF9EA1]">
-            Setup stopped · راه‌اندازی متوقف شد: {wizardError} Fix it and press Prepare again —
-            finished steps are detected and skipped.
+            <div className="font-medium">Setup stopped — failed step error:</div>
+            <pre className="mt-1 whitespace-pre-wrap break-all font-mono text-[11px] max-h-[220px] overflow-y-auto">
+              {wizardError}
+            </pre>
+            <div className="mt-1.5">
+              Fix it and press Prepare again — finished steps are detected and skipped. Full
+              log: <span className="font-mono break-all">{logFilePath}</span>
+            </div>
           </div>
         )}
         {wizardLog.length > 0 && (
           <div className="max-h-[180px] overflow-y-auto rounded-md bg-[#09090A] border border-white/[0.08] p-3 font-mono text-[11px] space-y-1">
             {wizardLog.map((line, i) => (
-              <div key={i} className={line.startsWith('✗') ? 'text-[#E5484D]' : 'text-[#D4D4D8]'}>
+              <div
+                key={i}
+                className={`whitespace-pre-wrap break-all ${line.startsWith('✗') ? 'text-[#E5484D]' : 'text-[#D4D4D8]'}`}
+              >
                 {line}
               </div>
             ))}
@@ -745,7 +1217,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   ['CUDA GPU', probe?.hardware.cuda_available ?? null, probe ? `${probe.hardware.tier}` : '—'],
                   ['MPS / Apple Silicon', probe?.hardware.mps_available ?? null, probe?.hardware.platform || '—'],
                   ['ROCm', probe?.hardware.rocm_available ?? null, 'Optional'],
-                  ['Free disk space', (probe?.disk_free_gb ?? 0) > 20 ? true : false, probe?.disk_free_gb != null ? `${probe.disk_free_gb.toFixed(1)} GB` : '—'],
+                  ['Free disk space', checkpointsDisk.free_gb == null ? null : checkpointsDisk.free_gb > 20, diskSummary],
                 ].map(([label, ok, detail]) => (
                   <div key={String(label)} className="flex items-center justify-between gap-3 px-4 py-3 text-[13px]">
                     <span className="text-[#ECECEF]">{label}</span>
@@ -756,12 +1228,23 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   </div>
                 ))}
               </div>
-              <div className="p-3 rounded-md bg-[#0F0F11] border border-white/[0.07] text-[11px] font-mono text-[#A1A1AA]">
-                ACE-Step project: {probe?.ace_project_dir ?? 'ACE-Step-1.5/'}
+              <div className="p-3 rounded-md bg-[#0F0F11] border border-white/[0.07] text-[11px] font-mono text-[#A1A1AA] break-all">
+                ACE-Step project: {aceDir}
                 <br />
                 Install / data folder: {probe?.data_dir ?? '—'} (caches, temp, config, logs, UI state stay here)
                 <br />
-                Checkpoints: {probe?.checkpoints_dir ?? '—'}
+                Python environment (.venv): {venvDir}
+                {probe?.venv.exists
+                  ? probe.deps_installed
+                    ? ' (dependencies installed)'
+                    : ' (dependencies NOT installed yet)'
+                  : ' (not created yet)'}
+                <br />
+                Checkpoints (model downloads): {checkpointsRoot}
+                <br />
+                Free disk: {diskSummary}
+                <br />
+                Setup/service log file: {logFilePath}
                 {probe?.ace_project_dir?.match(/^[Cc]:/) && (
                   <span className="block text-[#FCD34D]">
                     Warning: app/engine folder is on C:. Heavy data (venv, models, caches) will
@@ -824,24 +1307,54 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   </p>
                 )}
               </div>
+              <div className="p-3 rounded-md bg-[#0F0F11] border border-white/[0.07] text-[11px] font-mono text-[#A1A1AA] break-all space-y-1">
+                <div>
+                  Step 1 destination (virtual environment):{' '}
+                  <span className="text-[#ECECEF]">{venvDir}</span>
+                  {probe?.venv.exists ? ' — exists' : ' — not created yet'}
+                </div>
+                <div>
+                  Step 2 destination (pip packages from {requirementsPath}):{' '}
+                  <span className="text-[#ECECEF]">{sitePackagesDir}</span>
+                  {probe?.deps_installed
+                    ? ' — dependencies installed'
+                    : ' — dependencies not installed yet'}
+                </div>
+                <div>
+                  Live pip output appears in the log at the top of this page and in {logFilePath}.
+                </div>
+              </div>
               <div className="flex items-center gap-3">
                 <button
                   type="button"
-                  disabled={Boolean(busy) || Boolean(probe?.venv.exists)}
+                  disabled={Boolean(busy)}
                   onClick={() =>
                     askConfirm(
-                      'Create project-local .venv?',
-                      'Creates ACE-Step-1.5/.venv and installs Python requirements into it.',
+                      probe?.venv.state === 'broken'
+                        ? 'Repair broken .venv?'
+                        : probe?.venv.exists
+                          ? 'Verify / repair environment?'
+                          : 'Create project-local .venv?',
+                      describeAction({ kind: 'create_venv' }),
                       { kind: 'create_venv' },
-                      'This downloads Python packages into the project folder and may take several minutes. You can cancel at any time.'
+                      'This downloads Python packages into the folder above and may take several minutes. Live pip output is shown in the log; you can cancel at any time.'
                     )
                   }
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-xs font-medium bg-[#F4F4F5] text-[#0A0A0B] hover:bg-white disabled:opacity-40"
                 >
-                  {busy === 'create_venv' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Terminal className="w-3.5 h-3.5" />}
-                  {probe?.venv.exists ? 'Environment exists' : 'Create .venv (explicit)'}
+                  {busy === 'create_venv' || busy === 'wizard:create_venv' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Terminal className="w-3.5 h-3.5" />}
+                  {probe?.venv.state === 'broken'
+                    ? 'Repair broken .venv (rename aside + recreate)'
+                    : probe?.venv.exists && probe?.deps_installed
+                      ? 'Verify / repair environment (safe to repeat)'
+                      : probe?.venv.exists
+                        ? 'Install dependencies (explicit)'
+                        : 'Create .venv + install dependencies (explicit)'}
                 </button>
-                <span className="text-[11px] text-[#71717A]">No system packages are touched.</span>
+                <span className="text-[11px] text-[#71717A]">
+                  Safe to press repeatedly: healthy steps are skipped, broken
+                  ones repaired, nothing deleted. No system packages are touched.
+                </span>
               </div>
             </div>
           )}
@@ -853,9 +1366,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 <div>
                   <h2 className="font-display text-lg font-semibold text-white">Model Downloads</h2>
                   <p className="text-xs text-[#94949D] mt-1">
-                    Select exactly which checkpoints to fetch. By default they go inside your chosen
-                    install folder (<code className="text-[#ECECEF]">ace-step\checkpoints</code>);
-                    nothing downloads automatically.
+                    Select exactly which checkpoints to fetch. Each model lands in its own folder
+                    under <code className="text-[#ECECEF] break-all">{checkpointsRoot}</code> (exact
+                    destination under each model below); nothing downloads automatically.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -874,6 +1387,8 @@ export const SetupView: React.FC<SetupViewProps> = ({
                       if (dir) {
                         setCheckpointsDir(dir);
                         onNotify(`Model destination: ${dir}`);
+                        // Re-probe so free disk reflects the new folder's drive.
+                        await refreshAll();
                       }
                     }}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs bg-[#1B1B1E] border border-white/[0.1] text-[#ECECEF]"
@@ -907,6 +1422,10 @@ export const SetupView: React.FC<SetupViewProps> = ({
                           <div className="text-[13px] font-medium text-white truncate">{spec?.name || m.id}</div>
                           <div className="text-[10.5px] font-mono text-[#71717A]">
                             {m.id} · {m.category} · {m.vram_min_gb} GB min VRAM
+                            {probe?.downloaded_models?.includes(m.id) ? ' · downloaded ✓' : ''}
+                          </div>
+                          <div className="text-[10.5px] font-mono text-[#52525B] break-all">
+                            Destination: {modelDest(m.id)}
                           </div>
                         </div>
                       </div>
@@ -925,7 +1444,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                             e.stopPropagation();
                             askConfirm(
                               `Remove ${m.id}?`,
-                              'Deletes the downloaded checkpoint directory for this model from your local checkpoints folder.',
+                              `Deletes the checkpoint folder ${modelDest(m.id)} (and the older ${joinPath(checkpointsRoot, m.category, m.id)} layout if present).`,
                               { kind: 'remove_model', model_id: m.id, category: m.category },
                               'This permanently removes the checkpoint files. You will need to download them again to use this model.'
                             );
@@ -942,11 +1461,17 @@ export const SetupView: React.FC<SetupViewProps> = ({
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/[0.07]">
                 <div className="text-xs text-[#A1A1AA]">
-                  {checkpointsDir && <div className="text-[10.5px] font-mono text-[#67CE9A] mb-1">Destination: {checkpointsDir}</div>}
+                  <div className="text-[10.5px] font-mono text-[#67CE9A] mb-1 break-all">
+                    Download destination folder: {checkpointsRoot}
+                  </div>
                   Selected: <span className="font-mono text-white">{Object.values(selectedModels).filter(Boolean).length}</span> model(s) ·{' '}
                   <span className="font-mono text-white">{selectedTotalGb.toFixed(1)} GB</span>
-                  {probe?.disk_free_gb != null && selectedTotalGb > probe.disk_free_gb && (
-                    <span className="ml-2 text-[#E5484D]">⚠ exceeds free disk</span>
+                  <div className="text-[10.5px] font-mono text-[#71717A] mt-1">
+                    Free on checkpoints drive: {formatDiskSpace(checkpointsDisk)}
+                    {!checkpointsOnInstallDrive && <> · Install drive: {formatDiskSpace(installDisk)}</>}
+                  </div>
+                  {downloadSpaceWarning && (
+                    <div className="mt-1 text-[#E5484D]">⚠ {downloadSpaceWarning}</div>
                   )}
                 </div>
                 <button
@@ -956,16 +1481,24 @@ export const SetupView: React.FC<SetupViewProps> = ({
                     const chosen = downloadableModels.filter((m) => selectedModels[m.id]);
                     askConfirm(
                       `Download ${chosen.length} model(s)?`,
-                      `${chosen.map((m) => m.id).join(', ')} — ${selectedTotalGb.toFixed(1)} GB from ${SOURCE_LABELS[downloadSource]} into the local checkpoints folder.`,
+                      `${chosen
+                        .map((m) => `${m.id} (${m.size_gb} GB) -> ${modelDest(m.id)}`)
+                        .join('; ')}. Total ${selectedTotalGb.toFixed(1)} GB from ${SOURCE_LABELS[downloadSource]}.${
+                        chosen.some((m) => m.category === 'dit')
+                          ? ` Shared main-model files also go into ${checkpointsRoot} itself.`
+                          : ''
+                      } Live download progress appears in the log at the top of this page.`,
                       { kind: 'download_models', models: chosen },
-                      chosen.some((m) => probe?.hardware.vram_gb != null && probe.hardware.vram_gb < m.vram_min_gb)
-                        ? 'At least one selected model requires more VRAM than detected on this machine. You can still download it, but loading it may fail.'
-                        : 'You can cancel the active download at any time.'
+                      downloadSpaceWarning
+                        ? `⚠ ${downloadSpaceWarning} The download will likely fail partway.`
+                        : chosen.some((m) => probe?.hardware.vram_gb != null && probe.hardware.vram_gb < m.vram_min_gb)
+                          ? 'At least one selected model requires more VRAM than detected on this machine. You can still download it, but loading it may fail.'
+                          : 'You can cancel the active download at any time.'
                     );
                   }}
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-xs font-medium bg-[#F4F4F5] text-[#0A0A0B] hover:bg-white disabled:opacity-40"
                 >
-                  {busy === 'download_model' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                  {busy === 'download_models' || busy === 'wizard:download_models' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
                   Download selected
                 </button>
               </div>
@@ -985,11 +1518,11 @@ export const SetupView: React.FC<SetupViewProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={Boolean(busy) || Boolean(service?.running)}
+                  disabled={Boolean(busy) || Boolean(service?.running) || Boolean(service?.pid)}
                   onClick={() =>
                     askConfirm(
                       'Start local ACE-Step service?',
-                      `Runs ${probe?.ace_project_dir ?? 'ace-step'}/.venv ${probe?.hardware.platform === 'windows' ? 'Scripts\\python.exe' : 'bin/python'} -m acestep.api_server on http://127.0.0.1:8001 and waits for /health`,
+                      `${describeAction({ kind: 'start_service' })} and waits for /health.`,
                       { kind: 'start_service' },
                       'Model loading may consume several GB of RAM/VRAM. You can stop the service at any time.'
                     )
@@ -1000,11 +1533,13 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={Boolean(busy) || !service?.running}
+                  disabled={Boolean(busy) || (!service?.running && !service?.pid)}
                   onClick={() =>
-                    askConfirm('Stop local service?', 'Gracefully terminates the API server process.', {
-                      kind: 'stop_service',
-                    })
+                    askConfirm(
+                      'Stop local service?',
+                      'Stops the whole ACE-Step process tree on 127.0.0.1:8001 (including any worker processes), so no orphan keeps the port or locks the .venv.',
+                      { kind: 'stop_service' }
+                    )
                   }
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-xs font-medium bg-[#E5484D]/15 border border-[#E5484D]/40 text-[#FF9EA1] hover:bg-[#E5484D]/25 disabled:opacity-40"
                 >
@@ -1012,11 +1547,13 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={Boolean(busy) || !service?.running}
+                  disabled={Boolean(busy) || (!service?.running && !service?.pid)}
                   onClick={() =>
-                    askConfirm('Restart service?', 'Stops and starts the local API server.', {
-                      kind: 'restart_service',
-                    })
+                    askConfirm(
+                      'Restart service?',
+                      'Stops the whole ACE-Step process tree, then starts it again and waits for /health.',
+                      { kind: 'restart_service' }
+                    )
                   }
                   className="inline-flex items-center gap-2 px-3 py-2 rounded-md text-xs bg-[#1B1B1E] border border-white/[0.1] text-[#ECECEF] disabled:opacity-40"
                 >
@@ -1030,24 +1567,22 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   <Activity className="w-3.5 h-3.5" /> Test /health
                 </button>
               </div>
-              <div className="p-3 rounded-md bg-[#0F0F11] border border-white/[0.07] text-[11.5px] font-mono text-[#A1A1AA]">
+              <div className="p-3 rounded-md bg-[#0F0F11] border border-white/[0.07] text-[11.5px] font-mono text-[#A1A1AA] break-all">
                 <div>Status: <span className="text-white">{service?.state ?? 'unknown'}</span> · PID: {service?.pid ?? '—'} · Started by app: {service?.started_by_app ? 'yes' : 'no'}</div>
-                <div className="mt-1">{service?.message ?? 'No activity yet.'}</div>
+                <div className="mt-1 whitespace-pre-wrap">{service?.message ?? 'No activity yet.'}</div>
+                <div className="mt-2 text-[10.5px] text-[#71717A]">
+                  Command: {venvPython} -m acestep.api_server --no-init --host 127.0.0.1 --port 8001
+                  <br />
+                  Working folder: {aceDir} · Checkpoints: {checkpointsRoot}
+                  <br />
+                  Log file: {logFilePath}
+                </div>
               </div>
               <div>
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#71717A] mb-2">Live service &amp; action log</div>
-                <div className="h-[220px] overflow-y-auto rounded-md bg-[#09090A] border border-white/[0.08] p-3 font-mono text-[11px] space-y-1">
-                  {logs.length === 0 ? (
-                    <div className="text-[#52525B]">No log entries yet.</div>
-                  ) : (
-                    logs.map((l, i) => (
-                      <div key={i} className="flex gap-2">
-                        <span className="text-[#52525B] shrink-0">{l.time}</span>
-                        <span className={l.level === 'error' ? 'text-[#E5484D]' : 'text-[#D4D4D8]'}>{l.message}</span>
-                      </div>
-                    ))
-                  )}
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#71717A] mb-2">
+                  Live service &amp; action log ({logFilePath})
                 </div>
+                <LiveLog logs={logs} />
               </div>
             </div>
           )}
@@ -1124,13 +1659,58 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   </label>
                 </div>
               </div>
+              <div className="p-3 rounded-md bg-[#0F0F11] border border-white/[0.07] text-[11px] font-mono text-[#A1A1AA] break-all space-y-1">
+                <div>
+                  DiT source on disk:{' '}
+                  <span className="text-[#ECECEF]">
+                    {initModel ? modelDest(initModel) : `${checkpointsRoot} (keep current model)`}
+                  </span>
+                  {initModel
+                    ? probe?.downloaded_models?.includes(initModel)
+                      ? ' — downloaded ✓'
+                      : ' — NOT downloaded yet (download it in Panel 3 first)'
+                    : ''}
+                </div>
+                <div>
+                  LM source on disk:{' '}
+                  <span className="text-[#ECECEF]">
+                    {initLlm ? modelDest(initLmModel) : 'LM init disabled'}
+                  </span>
+                  {initLlm
+                    ? probe?.downloaded_models?.includes(initLmModel)
+                      ? ' — downloaded ✓'
+                      : ' — NOT downloaded yet (download it in Panel 3 first)'
+                    : ''}
+                </div>
+                <div>
+                  Service state: {service?.state ?? 'unknown'} · DiT initialized:{' '}
+                  {healthState?.modelsInitialized == null
+                    ? 'unknown (/health not answering)'
+                    : healthState.modelsInitialized
+                      ? 'yes'
+                      : 'no'}{' '}
+                  · LM initialized:{' '}
+                  {healthState?.llmInitialized == null
+                    ? 'unknown'
+                    : healthState.llmInitialized
+                      ? 'yes'
+                      : 'no'}
+                </div>
+                <div>Load progress and errors appear in the live log at the top of this page and in {logFilePath}.</div>
+              </div>
               <button
                 type="button"
                 disabled={Boolean(busy) || !service?.running}
                 onClick={() =>
                   askConfirm(
                     'Load / switch model now?',
-                    `POST /v1/init { slot: ${initSlot}, model: ${initModel || 'current'}, init_llm: ${initLlm}, lm_model_path: ${initLlm ? initLmModel : 'null'} }`,
+                    `${describeAction({
+                      kind: 'init_model',
+                      model: initModel || null,
+                      slot: initSlot,
+                      init_llm: initLlm,
+                      lm_model_path: initLlm ? initLmModel : null,
+                    })}. POST /v1/init { slot: ${initSlot}, model: ${initModel || 'current'}, init_llm: ${initLlm}, lm_model_path: ${initLlm ? initLmModel : 'null'} }`,
                     {
                       kind: 'init_model',
                       model: initModel || null,
@@ -1143,7 +1723,14 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 }
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-xs font-medium bg-[#F4F4F5] text-[#0A0A0B] hover:bg-white disabled:opacity-40"
               >
-                <Cpu className="w-3.5 h-3.5" /> Initialize model (explicit)
+                {busy === 'init_model' || busy === 'wizard:init_model' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Cpu className="w-3.5 h-3.5" />
+                )}{' '}
+                {busy === 'init_model' || busy === 'wizard:init_model'
+                  ? 'Loading model...'
+                  : 'Initialize model (explicit)'}
               </button>
 
               <div className="pt-3 border-t border-white/[0.07] space-y-2">
@@ -1231,7 +1818,11 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </p>
               </div>
               <div className="flex items-center gap-2 text-[10.5px] text-[#71717A]">
-                <HardDrive className="w-3.5 h-3.5" /> All actions are recorded in the live log (Panel 4).
+                <HardDrive className="w-3.5 h-3.5 shrink-0" />{' '}
+                <span className="break-all">
+                  All actions stream into the live log at the top of this page and are recorded in{' '}
+                  {logFilePath}.
+                </span>
               </div>
             </div>
           )}
@@ -1240,26 +1831,35 @@ export const SetupView: React.FC<SetupViewProps> = ({
 
       {confirmPrepare && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => setConfirmPrepare(false)}>
-          <div className="w-full max-w-md rounded-lg bg-[#18181B] border border-white/[0.14] p-5 space-y-4 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+          <div className="w-full max-w-lg rounded-lg bg-[#18181B] border border-white/[0.14] p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center gap-2 text-[#F4F4F5]">
               <Wand2 className="w-5 h-5 text-[#67CE9A]" />
-              <h3 className="font-display text-base font-semibold">Prepare everything? · آماده‌سازی همه‌چیز؟</h3>
+              <h3 className="font-display text-base font-semibold">Prepare / repair everything?</h3>
             </div>
-            <ol className="list-decimal pl-5 space-y-1.5 text-[12.5px] text-[#D4D4D8]">
-              {preparePlan.actions.map((a, i) => (
-                <li key={i}>{describePrepareAction(a)}</li>
-              ))}
-            </ol>
+            {preparePlan.actions.length === 0 ? (
+              <p className="text-[12.5px] text-[#D4D4D8]">
+                Every step already looks healthy. Running Prepare again only
+                re-verifies (environment import check, models on disk,
+                /health) and repairs anything that broke since — healthy
+                steps are skipped, nothing is recreated or re-downloaded.
+              </p>
+            ) : (
+              <ol className="list-decimal pl-5 space-y-1.5 text-[12.5px] text-[#D4D4D8] break-all">
+                {preparePlan.actions.map((a, i) => (
+                  <li key={i}>{describePrepareAction(a)}</li>
+                ))}
+              </ol>
+            )}
             <div className="p-3 rounded-md bg-[#E5A03B]/10 border border-[#E5A03B]/30 text-[11.5px] text-[#F0C07A]">
               Everything stays inside your chosen install folder. Steps run in order and stop on
-              the first failure; you can cancel at any time. هیچ‌چیز بدون اجازه‌ت دانلود یا نصب نمی‌شه.
+              the first failure; you can cancel at any time. Nothing is downloaded or installed without your permission.
             </div>
             <div className="flex justify-end gap-2 pt-1">
               <button type="button" onClick={() => setConfirmPrepare(false)} className="px-4 py-2 rounded-md text-xs bg-[#222226] border border-white/[0.1] text-[#ECECEF]">
                 Cancel
               </button>
               <button type="button" onClick={() => void runPrepareEverything()} className="px-4 py-2 rounded-md text-xs font-medium bg-[#F4F4F5] text-[#0A0A0B] hover:bg-white">
-                Confirm &amp; run · تأیید و اجرا
+                Confirm &amp; run
               </button>
             </div>
           </div>
@@ -1270,14 +1870,14 @@ export const SetupView: React.FC<SetupViewProps> = ({
       {confirmAction && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => setConfirmAction(null)}>
           <div
-            className="w-full max-w-md rounded-lg bg-[#18181B] border border-white/[0.14] p-5 space-y-4 shadow-2xl"
+            className="w-full max-w-lg rounded-lg bg-[#18181B] border border-white/[0.14] p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center gap-2 text-[#F4F4F5]">
               <AlertTriangle className="w-5 h-5 text-[#E5A03B]" />
               <h3 className="font-display text-base font-semibold">{confirmAction.title}</h3>
             </div>
-            <p className="text-[13px] text-[#D4D4D8]">{confirmAction.detail}</p>
+            <p className="text-[13px] text-[#D4D4D8] break-all whitespace-pre-wrap">{confirmAction.detail}</p>
             {confirmAction.warning && (
               <div className="p-3 rounded-md bg-[#E5A03B]/10 border border-[#E5A03B]/30 text-[11.5px] text-[#F0C07A]">
                 {confirmAction.warning}

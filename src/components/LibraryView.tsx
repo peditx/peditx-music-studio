@@ -8,6 +8,7 @@ import {
   Search,
   SlidersHorizontal,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { formatTime } from '../data/aceCatalog';
 import type { StudioTrack } from '../types/studio';
@@ -24,6 +25,7 @@ interface LibraryViewProps {
   onDownloadWav: (track: StudioTrack) => Promise<void>;
   onDeleteTrack: (id: string) => void;
   onGoToCreate: () => void;
+  onImportAudio: () => void;
 }
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
@@ -38,6 +40,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onDownloadWav,
   onDeleteTrack,
   onGoToCreate,
+  onImportAudio,
 }) => {
   const [search, setSearch] = useState('');
   const [genreFilter, setGenreFilter] = useState('All');
@@ -113,22 +116,38 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       {filtered.length === 0 ? (
         <div className="bg-[#141416] border border-white/[0.08] rounded-xl p-10 text-center space-y-3">
           <p className="text-sm font-medium text-white">
-            {mode === 'likes'
-              ? 'No liked tracks yet'
-              : 'No tracks match your current filter'}
+            {tracks.length === 0
+              ? 'Your library is empty'
+              : mode === 'likes'
+                ? 'No liked tracks yet'
+                : 'No tracks match your current filter'}
           </p>
           <p className="text-xs text-[#7E7E87]">
-            {mode === 'likes'
-              ? 'Click the heart icon on any track in Create or Library to pin it here.'
-              : 'Try clearing your search query or generate a new song in Create.'}
+            {tracks.length === 0
+              ? 'Create your first song with ACE-Step, or import an audio file to start editing.'
+              : mode === 'likes'
+                ? 'Click the heart icon on any track in Create or Library to pin it here.'
+                : 'Try clearing your search query or generate a new song in Create.'}
           </p>
-          <button
-            type="button"
-            onClick={onGoToCreate}
-            className="mt-1 px-4 py-2 rounded-md text-xs font-semibold bg-[#F4F4F5] hover:bg-white text-[#09090B]"
-          >
-            Create New Song
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={onGoToCreate}
+              className="px-4 py-2 rounded-md text-xs font-semibold bg-[#F4F4F5] hover:bg-white text-[#09090B]"
+            >
+              Create New Song
+            </button>
+            {tracks.length === 0 && (
+              <button
+                type="button"
+                onClick={onImportAudio}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md text-xs font-semibold bg-white/[0.08] hover:bg-white/[0.14] text-white border border-white/[0.12]"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Import Audio
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
@@ -186,11 +205,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           {track.variationLabel}
                         </span>
                       )}
-                      {track.source === 'demo' && (
-                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#F59E0B]/20 text-[#FCD34D]">
-                          DEMO
-                        </span>
-                      )}
                     </div>
                     <p className="text-[11px] text-[#7E7E87] mt-0.5 tabular-nums truncate">
                       {track.genre} · {track.bpm} BPM · {track.keyScale} · {formatTime(track.duration)}
@@ -231,16 +245,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       >
                         <Download className="w-3.5 h-3.5" />
                       </button>
-                      {tracks.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => onDeleteTrack(track.id)}
-                          aria-label="Delete track"
-                          className="p-1.5 rounded-lg text-[#7E7E87] hover:text-[#F87171] hover:bg-[#F87171]/10"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => onDeleteTrack(track.id)}
+                        aria-label="Delete track"
+                        className="p-1.5 rounded-lg text-[#7E7E87] hover:text-[#F87171] hover:bg-[#F87171]/10"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
                 </div>

@@ -18,6 +18,9 @@
  *   - the legacy single-file UI state (studio-ui-state.json shape),
  * and refuses anything newer than PROJECT_VERSION instead of guessing.
  * Unknown/malformed Phase 3 fields are sanitized away, never trusted.
+ * Bundled tracks from earlier builds (no real audio) are dropped on
+ * parse, so an old project file cannot bring them back; the app-level
+ * migration in trackMigration.ts cleans the rest of the saved state.
  */
 import type {
   AceModelSpec,
@@ -34,6 +37,7 @@ import type {
 import type { StemChatMessage } from './stemChat';
 import { sanitizeEnvelope, sanitizeStemAutomation } from './automation';
 import { sanitizeChordProgression } from './chords';
+import { isLegacyBundledTrack } from './trackMigration';
 
 export const PROJECT_FORMAT = 'peditx-music-studio-project';
 export const PROJECT_VERSION = 2;
@@ -164,17 +168,23 @@ function stateFromUnknown(raw: Record<string, unknown>): ProjectState | null {
   const rawTracks = Array.isArray(raw.tracks) ? (raw.tracks as StudioTrack[]) : null;
   if (!rawTracks) return null;
   // Phase 3 fields inside tracks are sanitized, not trusted as-is.
-  const tracks = rawTracks.map((t) => ({
-    ...t,
-    stems: (t.stems || []).map((stem) => ({
-      ...stem,
-      automation: sanitizeStemAutomation(stem.automation),
-    })),
-  }));
+  // Bundled tracks from earlier builds are dropped, never resurrected.
+  const tracks = rawTracks
+    .filter((t) => t && !isLegacyBundledTrack(t))
+    .map((t) => ({
+      ...t,
+      stems: (t.stems || []).map((stem) => ({
+        ...stem,
+        automation: sanitizeStemAutomation(stem.automation),
+      })),
+    }));
   return {
     tracks,
     activeTrackId:
-      typeof raw.activeTrackId === 'string' ? raw.activeTrackId : tracks[0]?.id,
+      typeof raw.activeTrackId === 'string' &&
+      tracks.some((t) => t.id === raw.activeTrackId)
+        ? raw.activeTrackId
+        : tracks[0]?.id,
     songTitle: typeof raw.songTitle === 'string' ? raw.songTitle : 'Untitled Project',
     notes: typeof raw.notes === 'string' ? raw.notes : '',
     params: (isRecord(raw.params) ? raw.params : {}) as SerializedParams,
@@ -243,8 +253,8 @@ export function parseProject(rawText: string): ParseProjectResult {
       ok: true,
       migratedFrom: 'legacy snapshot',
       project: serializeProject(name, {
-        tracks: [track],
-        activeTrackId: track.id,
+        tracks: isLegacyBundledTrack(track) ? [] : [track],
+        activeTrackId: isLegacyBundledTrack(track) ? undefined : track.id,
         songTitle: name,
         notes: track.notes || '',
         params: raw.params as SerializedParams,

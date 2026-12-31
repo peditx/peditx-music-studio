@@ -87,6 +87,8 @@ def _load_passphrase_from_secret_tool(*, service: str, username: str) -> str | N
             text=True,
             check=False,
             timeout=_SECRET_TOOL_TIMEOUT_SEC,
+            # No console popup on Windows (attr exists only there).
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired:
         logger.debug(
@@ -131,6 +133,8 @@ def _store_passphrase_in_secret_tool(
             text=True,
             check=False,
             timeout=_SECRET_TOOL_TIMEOUT_SEC,
+            # No console popup on Windows (attr exists only there).
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired:
         logger.debug(

@@ -10,7 +10,6 @@ import {
   type StemChatCommand,
   type StemChatEditCommand,
   type StemChatGpuCommand,
-  type StemChatLang,
   type StemChatMessage,
   type StemChatRunResult,
 } from '../lib/stemChat';
@@ -40,13 +39,12 @@ interface StemChatPanelProps {
 }
 
 const EXAMPLES = [
-  'یه گیتار آکوستیک گرم اضافه کن',
-  'درامز و بیس اضافه کن',
-  'وکال رو جدا کن',
-  'از ثانیه ۱۰ تا ۲۰ رو حذف کن',
-  'پیچ گیتار رو دو نیم‌پرده بالا ببر',
-  'صدای گیتار رو آخرش کم کن',
   'add warm acoustic guitar',
+  'add drums and bass',
+  'extract the vocals',
+  'delete from 10 to 20 seconds',
+  'pitch the guitar up two semitones',
+  'fade the guitar out at the end',
 ];
 
 function newId(): string {
@@ -97,42 +95,21 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
   const blockers = useMemo(() => {
     if (!pending) return [] as string[];
     const list: string[] = [];
-    const fa = pending.lang === 'fa';
-    if (!track.audioUrl || track.source === 'demo') {
-      list.push(
-        fa
-          ? 'این ترک صدای واقعی ندارد؛ اول یک ترک بساز یا صدا وارد کن.'
-          : 'This track has no real audio yet; generate a track or import audio first.'
-      );
+    if (!track.audioUrl) {
+      list.push('This track has no real audio yet; generate a track or import audio first.');
     }
     if (apiStatus !== 'connected') {
-      list.push(
-        fa
-          ? 'بک‌اند وصل نیست؛ سرویس را از Setup & Control روشن کن.'
-          : 'Backend is not connected; start the service from Setup & Control.'
-      );
+      list.push('Backend is not connected; start the service from Setup & Control.');
     }
     if (!activeModel.supportsTasks.includes(pending.task)) {
-      list.push(
-        fa
-          ? `مدل فعال (${activeModel.id}) این کار را ندارد؛ در Models مدل acestep-v15-base را انتخاب کن.`
-          : `The active model (${activeModel.id}) cannot do this; select acestep-v15-base in Models.`
-      );
+      list.push(`The active model (${activeModel.id}) cannot do this; select acestep-v15-base in Models.`);
     }
     if (vramGb > 0 && vramGb < activeModel.vramMinGb) {
-      list.push(
-        fa
-          ? `این مدل حداقل ${activeModel.vramMinGb} گیگ VRAM می‌خواهد و کارت تو ${vramGb.toFixed(1)} گیگ است.`
-          : `This model needs at least ${activeModel.vramMinGb} GB VRAM; this GPU has ${vramGb.toFixed(1)} GB.`
-      );
+      list.push(`This model needs at least ${activeModel.vramMinGb} GB VRAM; this GPU has ${vramGb.toFixed(1)} GB.`);
     }
     const caps = gpuCapsForVram(vramGb);
     if (caps && track.duration > maxDuration(caps, false)) {
-      list.push(
-        fa
-          ? `طول ترک (${Math.round(track.duration)} ثانیه) از سقف ${caps.tier} برای این کارت بیشتر است.`
-          : `Track length (${Math.round(track.duration)}s) exceeds the ${caps.tier} cap for this GPU.`
-      );
+      list.push(`Track length (${Math.round(track.duration)}s) exceeds the ${caps.tier} cap for this GPU.`);
     }
     return list;
   }, [pending, track, apiStatus, activeModel, vramGb]);
@@ -143,15 +120,12 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
   };
 
   const applyMixer = (command: Extract<StemChatCommand, { kind: 'mixer' }>) => {
-    const fa = command.lang === 'fa';
     const instrument = command.instruments[0];
     const stem = findStem(instrument.trackClass);
     if (!stem) {
       append({
         role: 'assistant',
-        text: fa
-          ? `استیم ${instrument.labelFa} روی این ترک نیست که تنظیمش کنم. اول با «${instrument.labelFa} اضافه کن» بسازش یا جداش کن.`
-          : `There is no ${instrument.labelEn} stem on this track yet. Add or extract it first.`,
+        text: `There is no ${instrument.labelEn} stem on this track yet. Add or extract it first.`,
       });
       return;
     }
@@ -162,36 +136,34 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
       case 'gain_down': {
         const volume = Math.max(0, Math.round((stem.volume - command.amount) * 100) / 100);
         stems = stems.map((s) => (s.id === stem.id ? { ...s, volume, muted: false } : s));
-        reply = fa ? `صدای ${name} شد ${Math.round(volume * 100)}٪.` : `${name} volume is now ${Math.round(volume * 100)}%.`;
+        reply = `${name} volume is now ${Math.round(volume * 100)}%.`;
         break;
       }
       case 'gain_up': {
         const volume = Math.min(1, Math.round((stem.volume + command.amount) * 100) / 100);
         stems = stems.map((s) => (s.id === stem.id ? { ...s, volume, muted: false } : s));
-        reply = fa ? `صدای ${name} شد ${Math.round(volume * 100)}٪.` : `${name} volume is now ${Math.round(volume * 100)}%.`;
+        reply = `${name} volume is now ${Math.round(volume * 100)}%.`;
         break;
       }
       case 'mute':
         stems = stems.map((s) => (s.id === stem.id ? { ...s, muted: true } : s));
-        reply = fa ? `${name} بی‌صدا شد.` : `${name} muted.`;
+        reply = `${name} muted.`;
         break;
       case 'unmute':
         stems = stems.map((s) => (s.id === stem.id ? { ...s, muted: false } : s));
-        reply = fa ? `${name} از بی‌صدا درآمد.` : `${name} unmuted.`;
+        reply = `${name} unmuted.`;
         break;
       case 'solo':
         stems = stems.map((s) => (s.id === stem.id ? { ...s, solo: true, muted: false } : s));
-        reply = fa ? `فقط ${name} پخش می‌شود (سولو).` : `Soloing ${name}.`;
+        reply = `Soloing ${name}.`;
         break;
       case 'unsolo':
         stems = stems.map((s) => (s.id === stem.id ? { ...s, solo: false } : s));
-        reply = fa ? `سولوی ${name} برداشته شد.` : `${name} solo off.`;
+        reply = `${name} solo off.`;
         break;
       case 'remove':
         stems = stems.filter((s) => s.id !== stem.id);
-        reply = fa
-          ? `لین ${name} حذف شد. فایل اصلی آهنگ دست نخورده است.`
-          : `${name} lane removed. The original audio file is untouched.`;
+        reply = `${name} lane removed. The original audio file is untouched.`;
         break;
     }
     onUpdateStems(stems);
@@ -206,7 +178,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
     const command = parseStemChatCommand(text);
 
     if (command.kind === 'help' || command.kind === 'unknown') {
-      append({ role: 'assistant', text: stemChatHelp(command.lang) });
+      append({ role: 'assistant', text: stemChatHelp('en') });
       return;
     }
     if (command.kind === 'mixer') {
@@ -219,10 +191,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
         append({
           role: 'assistant',
           text:
-            message ||
-            (command.lang === 'fa'
-              ? 'اتومیشن اینجا قابل اجرا نیست؛ اول یک استم واقعی انتخاب کن.'
-              : 'Automation cannot run here yet; select a real stem first.'),
+            message || 'Automation cannot run here yet; select a real stem first.',
         });
       } catch (err) {
         append({
@@ -238,10 +207,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
       if (!handler) {
         append({
           role: 'assistant',
-          text:
-            command.lang === 'fa'
-              ? 'این دستور در این نسخه فعال نیست.'
-              : 'That command is not available in this build.',
+          text: 'That command is not available in this build.',
         });
         return;
       }
@@ -262,10 +228,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
         append({
           role: 'assistant',
           text:
-            message ||
-            (command.lang === 'fa'
-              ? 'این دستور ویرایش اینجا قابل اجرا نیست؛ اول یک استم واقعی انتخاب کن.'
-              : 'That edit cannot run here yet; select a real stem first.'),
+            message || 'That edit cannot run here yet; select a real stem first.',
         });
       } catch (err) {
         append({
@@ -282,10 +245,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
       if (!resolved) {
         append({
           role: 'assistant',
-          text:
-            command.lang === 'fa'
-              ? 'هنوز استمی با چت نساخته‌ای که دوباره بسازمش. اول مثلاً بگو «یه گیتار گرم اضافه کن».'
-              : 'No chat-made stem to regenerate yet. First say e.g. "add warm guitar".',
+          text: 'No chat-made stem to regenerate yet. First say e.g. "add warm guitar".',
         });
         return;
       }
@@ -300,10 +260,9 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
     const command = pending;
     setPending(null);
     setRunning(true);
-    const fa = command.lang === 'fa';
     const progress = append({
       role: 'assistant',
-      text: fa ? 'در حال ارسال به موتور…' : 'Sending to the engine…',
+      text: 'Sending to the engine…',
       command,
       status: 'running',
     });
@@ -329,7 +288,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
     if (!pending) return;
     append({
       role: 'assistant',
-      text: pending.lang === 'fa' ? 'لغو شد؛ چیزی روی GPU اجرا نشد.' : 'Cancelled; nothing ran on the GPU.',
+      text: 'Cancelled; nothing ran on the GPU.',
       status: 'cancelled',
     });
     setPending(null);
@@ -364,8 +323,8 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
       <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-2.5">
         {messages.length === 0 && (
           <div className="text-xs leading-6 text-[#A1A1AA]" dir="auto">
-            با جمله به آهنگت ساز اضافه کن، استم جدا کن یا میکسر را تنظیم کن. قبل از هر اجرای
-            GPU تأیید می‌گیرم.
+            Add instruments to your track, extract stems, or adjust the mixer in plain
+            sentences. I will ask for confirmation before every GPU run.
             <div className="mt-2 flex flex-wrap gap-1.5">
               {EXAMPLES.map((example) => (
                 <button
@@ -408,34 +367,30 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
         {pending && (
           <div className="rounded-xl border border-[#30A46C]/35 bg-[#30A46C]/[0.07] p-3 space-y-2" dir="auto">
             <div className="text-xs font-semibold text-white">
-              {pending.lang === 'fa' ? 'تأیید اجرا روی GPU' : 'Confirm GPU run'}
-              {pending.regenerate
-                ? pending.lang === 'fa'
-                  ? ' — نسخه‌ی جدید (Take)'
-                  : ' — new take'
-                : ''}
+              Confirm GPU run
+              {pending.regenerate ? ' — new take' : ''}
             </div>
             <dl className="text-[11px] leading-5 text-[#D4D4D8] space-y-1">
               <div>
-                <dt className="inline text-[#71717A]">{pending.lang === 'fa' ? 'کار: ' : 'Task: '}</dt>
+                <dt className="inline text-[#71717A]">Task: </dt>
                 <dd className="inline font-mono">{pending.task}</dd>
               </div>
               <div>
-                <dt className="inline text-[#71717A]">{pending.lang === 'fa' ? 'ساز: ' : 'Instrument: '}</dt>
+                <dt className="inline text-[#71717A]">Instrument: </dt>
                 <dd className="inline">
                   {pending.instruments
-                    .map((i) => instrumentDisplayName(i, pending.lang))
-                    .join(pending.lang === 'fa' ? ' و ' : ' and ')}
+                    .map((i) => instrumentDisplayName(i, 'en'))
+                    .join(' and ')}
                 </dd>
               </div>
               <div>
-                <dt className="inline text-[#71717A]">{pending.lang === 'fa' ? 'توضیح ارسالی: ' : 'Prompt sent: '}</dt>
+                <dt className="inline text-[#71717A]">Prompt sent: </dt>
                 <dd className="inline" dir="ltr">
                   {pending.stylePrompt}
                 </dd>
               </div>
               <div>
-                <dt className="inline text-[#71717A]">{pending.lang === 'fa' ? 'مدل: ' : 'Model: '}</dt>
+                <dt className="inline text-[#71717A]">Model: </dt>
                 <dd className="inline font-mono">{activeModel.id}</dd>
                 {caps && (
                   <span className="text-[#71717A]">
@@ -446,17 +401,13 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
             </dl>
             {chordGuidance && (pending.task === 'lego' || pending.task === 'complete') && (
               <p className="text-[11px] leading-5 text-[#A1A1AA]">
-                {pending.lang === 'fa'
-                  ? 'راهنمای آکورد (تضمین هارمونی نیست، متن راهنما برای مدل است): '
-                  : 'Chord guidance (steers harmony, not a guarantee): '}
+                Chord guidance (steers harmony, not a guarantee):{' '}
                 <span className="font-mono" dir="ltr">{chordGuidance}</span>
               </p>
             )}
             {pending.timingNote && (
               <p className="text-[11px] leading-5 text-[#FCD34D]">
-                {pending.lang === 'fa'
-                  ? `نکته: مدل ساز را برای کل ترک می‌سازد و نمی‌تواند فقط از ثانیه‌ی ${pending.timingStartSec} شروع کند. اگر اجرا کنی، استم کامل ساخته می‌شود و بعد می‌توانی با ویرایش، بخش اضافی را حذف یا بی‌صدا کنی.`
-                  : `Note: the model generates the instrument for the whole track; it cannot start only at ${pending.timingStartSec}s. The full stem will be created, then you can trim or silence the extra part with editing.`}
+                {`Note: the model generates the instrument for the whole track; it cannot start only at ${pending.timingStartSec}s. The full stem will be created, then you can trim or silence the extra part with editing.`}
               </p>
             )}
             {blockers.map((blocker) => (
@@ -471,7 +422,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
                 disabled={running || blockers.length > 0}
                 className="flex-1 py-1.5 rounded-lg text-xs font-semibold bg-[#F4F4F5] text-[#09090B] disabled:opacity-40"
               >
-                {pending.lang === 'fa' ? 'اجرا کن' : 'Run'}
+                Run
               </button>
               <button
                 type="button"
@@ -479,7 +430,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
                 disabled={running}
                 className="px-3 py-1.5 rounded-lg text-xs bg-white/[0.06] text-[#D4D4D8] disabled:opacity-40"
               >
-                {pending.lang === 'fa' ? 'لغو' : 'Cancel'}
+                Cancel
               </button>
             </div>
           </div>
@@ -504,7 +455,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
           }}
           rows={2}
           dir="auto"
-          placeholder="یه گیتار گرم اضافه کن… / add warm guitar…"
+          placeholder="add warm guitar…"
           aria-label="Stem Chat command"
           className="flex-1 min-w-0 resize-none rounded-xl bg-[#09090A] border border-white/[0.1] px-3 py-2 text-xs leading-5 text-white placeholder:text-[#63636C] outline-none focus:border-white/30"
         />

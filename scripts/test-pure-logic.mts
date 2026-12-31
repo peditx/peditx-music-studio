@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { gpuCapsForVram, clampToCaps } from '../src/lib/gpuCaps.ts';
 import { peaksFromChannelData } from '../src/lib/waveform.ts';
 import { buildAceAudioUrl, buildReleaseTaskPayload, vocalLanguageCode } from '../src/lib/aceApi.ts';
-import type { GenerationParams, StemTrack } from '../src/types/studio.ts';
+import type { GenerationParams, StemTrack, StudioTrack } from '../src/types/studio.ts';
 import { parseStemChatCommand, resolveRegenerate } from '../src/lib/stemChat.ts';
 import {
   copyRange, deleteRange, duplicateRange, moveClip, normalizeClips,
@@ -17,6 +17,11 @@ import {
   BUILTIN_FX_PRESETS, delayTimeSec, generateImpulseResponseChannels,
   instantiatePreset, moveFxInsert, newFxInsert, toggleFxBypass,
 } from '../src/lib/fx.ts';
+import {
+  bytesToGb, diskSpaceForPath, driveLabelForPath, formatDiskSpace,
+  formatFreeGb, normalizeDiskSpace, parseFreeBytesOutput,
+  requiredSpaceWarning, sameDrive, sanitizeFreeGb,
+} from '../src/lib/diskSpace.ts';
 
 // RTX 3080 10 GiB = tier4: 0.6B LM only, batch<=2 with LM, duration<=480 with LM
 const tier4 = gpuCapsForVram(10);
@@ -983,5 +988,299 @@ import {
   assert.equal(c.lines[2].kind, 'cue');
   assert.equal(c.sections[0].lyricLineIndices.length, 2);
 }
+
+// --- Free-disk-space probe parsing/formatting ---
+// Strict plain-integer bytes: grouped/decimal/exponent/signed = unknown
+assert.equal(parseFreeBytesOutput('1073741824'), 1073741824);
+assert.equal(parseFreeBytesOutput(' 214748364800\n'), 214748364800);
+assert.equal(parseFreeBytesOutput('0'), 0); // genuinely full drive
+assert.equal(parseFreeBytesOutput(''), null);
+assert.equal(parseFreeBytesOutput('12.5'), null);
+assert.equal(parseFreeBytesOutput('1,234,567'), null);
+assert.equal(parseFreeBytesOutput('-5'), null);
+assert.equal(parseFreeBytesOutput('1e11'), null);
+assert.equal(parseFreeBytesOutput('99999999999999999999'), null); // absurd/huge
+assert.equal(parseFreeBytesOutput(null), null);
+// bytes -> GB (GiB) one-decimal display, never NaN/huge-wrong
+assert.equal(bytesToGb(1073741824), 1);
+assert.equal(bytesToGb(1610612736), 1.5);
+assert.equal(bytesToGb(-1), null);
+assert.equal(bytesToGb(NaN), null);
+assert.equal(bytesToGb(Infinity), null);
+assert.equal(bytesToGb(2 ** 60), null);
+assert.equal(sanitizeFreeGb(123.44), 123.44);
+assert.equal(sanitizeFreeGb(-0.1), null);
+assert.equal(sanitizeFreeGb(1e9), null);
+assert.equal(formatFreeGb(123.44), '123.4 GB');
+assert.equal(formatFreeGb(0), '0.0 GB');
+assert.equal(formatFreeGb(null), 'Unknown');
+assert.equal(formatFreeGb(NaN), 'Unknown');
+assert.equal(formatFreeGb(-5), 'Unknown');
+assert.equal(formatFreeGb(1e9), 'Unknown');
+// Drive label from the folder actually chosen; never guess C:
+assert.equal(driveLabelForPath('E:\\AI\\checkpoints'), 'E:');
+assert.equal(driveLabelForPath('e:/AI'), 'E:');
+assert.equal(driveLabelForPath('\\\\?\\E:\\AI'), 'E:');
+assert.equal(driveLabelForPath('\\\\server\\share\\models'), '\\\\server\\share');
+assert.equal(driveLabelForPath('relative\\path'), null);
+assert.equal(driveLabelForPath('E:relative'), null);
+assert.equal(driveLabelForPath('/home/user/models'), null);
+assert.equal(driveLabelForPath(''), null);
+assert.equal(driveLabelForPath(null), null);
+assert.equal(sameDrive('E:', 'e:'), true);
+assert.equal(sameDrive('E:', 'F:'), false);
+assert.equal(sameDrive(null, 'E:'), false);
+// Payload normalization: free_bytes authoritative over a wrong free_gb
+const normDisk = normalizeDiskSpace(
+  { drive: 'E:', path: 'E:\\AI', free_bytes: 214748364800, free_gb: 99999 },
+  'E:\\AI'
+);
+assert.equal(normDisk.free_gb, 200);
+assert.equal(formatDiskSpace(normDisk), 'E: · 200.0 GB free');
+const normUnknownDisk = normalizeDiskSpace(
+  { drive: null, path: 'F:\\models', free_bytes: null, free_gb: NaN },
+  'F:\\models'
+);
+assert.equal(normUnknownDisk.drive, 'F:');
+assert.equal(normUnknownDisk.free_gb, null);
+assert.equal(formatDiskSpace(normUnknownDisk), 'F: · free space unknown');
+assert.equal(formatDiskSpace(null), 'Unknown');
+// Picking a folder on another drive invalidates the old drive's figure
+const movedDisk = diskSpaceForPath(normDisk, 'F:\\models');
+assert.equal(movedDisk.drive, 'F:');
+assert.equal(movedDisk.free_gb, null);
+assert.equal(diskSpaceForPath(normDisk, 'E:\\other').free_gb, 200);
+// Required-space warning uses the checkpoints drive figure
+const warnDisk = requiredSpaceWarning(12.3, {
+  drive: 'F:', path: 'F:\\models', free_bytes: null, free_gb: 4.5,
+});
+assert.match(warnDisk || '', /Needs 12\.3 GB but only 4\.5 GB is free on F:/);
+assert.equal(requiredSpaceWarning(4.5, normDisk), null); // fits
+assert.equal(requiredSpaceWarning(0, normUnknownDisk), null);
+assert.equal(requiredSpaceWarning(12.3, normUnknownDisk), null); // unknown != block
+
+// --- Bundled-track removal: saved state must not resurrect them ---
+import {
+  isLegacyBundledTitle, isLegacyBundledTrack, pruneTrackRecords,
+  sanitizeSavedTracks,
+} from '../src/lib/trackMigration.ts';
+{
+  const base = {
+    title: 'Song', genre: 'Pop', mood: 'Calm', themes: [], bpm: 120,
+    keyScale: 'C Major', timeSignature: '4/4', duration: 60,
+    language: 'English', instrumental: false, coverUrl: '', prompt: 'p',
+    lyrics: '', waveform: [0.5, 0.6], stems: [], liked: false,
+    createdAt: '2026-12-31T00:00:00.000Z', modelId: 'acestep-v15-turbo',
+    lmModelId: 'acestep-5Hz-lm-0.6B', taskType: 'text2music',
+    inferenceSteps: 8, seed: 1,
+  };
+  const bundled = [
+    { ...base, id: 'track-chasing-light', title: 'Chasing the Light', source: 'demo' },
+    { ...base, id: 'track-midnight-drive', title: 'Midnight Drive', source: 'preview' },
+    { ...base, id: 'anything-else', title: 'Old Preview', source: 'demo' },
+  ] as unknown as StudioTrack[];
+  // A library that held only bundled tracks comes back empty.
+  assert.deepEqual(sanitizeSavedTracks(bundled), []);
+  assert.deepEqual(sanitizeSavedTracks(undefined), []);
+  assert.deepEqual(sanitizeSavedTracks([]), []);
+  assert.equal(isLegacyBundledTrack(bundled[0]), true);
+  assert.equal(isLegacyBundledTitle('Chasing the Light'), true);
+  assert.equal(isLegacyBundledTitle('My Own Song'), false);
+
+  const realStem = {
+    id: 's-real', name: 'Vocals', instrument: 'Lead Vocal', trackClass: 'vocals',
+    color: '#fff', volume: 0.8, pan: 0, muted: false, solo: false,
+    customAudioUrl: 'local-file:E:\\AI\\imports\\vox.wav',
+    automationPoints: [{ bar: 1, value: 0.5 }],
+    clips: [{ id: 'c1', label: 'vox', startBar: 1, endBar: 9, waveform: [0.4] }],
+  };
+  const mixed = sanitizeSavedTracks([
+    ...bundled,
+    {
+      ...base, id: 'gen-1', title: 'Generated', source: 'api',
+      audioUrl: '/v1/audio?path=x.wav', parentId: 'track-chasing-light',
+      waveformReal: false,
+      stems: [
+        { ...realStem, id: 's-fake', customAudioUrl: undefined },
+        { ...realStem, id: 's-blob', customAudioUrl: 'blob:dead' },
+        realStem,
+      ],
+    },
+    {
+      ...base, id: 'imp-1', title: 'Imported', source: 'imported',
+      audioUrl: 'local-file:E:\\AI\\imports\\song.wav', waveformReal: true,
+    },
+  ] as unknown as StudioTrack[]);
+  assert.deepEqual(mixed.map((x) => x.id), ['gen-1', 'imp-1']);
+  // Dangling parent link to a removed bundled track is cleared.
+  assert.equal(mixed[0].parentId, undefined);
+  // Decorative waveform cleared; real decoded peaks kept.
+  assert.deepEqual(mixed[0].waveform, []);
+  assert.deepEqual(mixed[1].waveform, [0.5, 0.6]);
+  // Only the stem with real audio survives, legacy lane field stripped.
+  assert.deepEqual(mixed[0].stems.map((s) => s.id), ['s-real']);
+  assert.equal('automationPoints' in mixed[0].stems[0], false);
+  // Per-track records for removed tracks are pruned.
+  assert.deepEqual(
+    pruneTrackRecords({ 'track-chasing-light': 1, 'gen-1': 2 }, mixed),
+    { 'gen-1': 2 }
+  );
+  // Old project files cannot bring bundled tracks back either.
+  const oldProject = parseProject(JSON.stringify({
+    format: 'peditx-music-studio-project', version: PROJECT_VERSION,
+    name: 'Old', createdAt: '2026-12-31T00:00:00.000Z',
+    updatedAt: '2026-12-31T00:00:00.000Z',
+    state: {
+      tracks: [...bundled, { ...base, id: 'gen-1', source: 'api', audioUrl: '/v1/audio?path=x.wav' }],
+      activeTrackId: 'track-chasing-light', songTitle: 'Chasing the Light',
+      notes: '', params: {},
+    },
+  }));
+  assert.equal(oldProject.ok, true);
+  if (oldProject.ok) {
+    assert.deepEqual(oldProject.project.state.tracks.map((x) => x.id), ['gen-1']);
+    assert.equal(oldProject.project.state.activeTrackId, 'gen-1');
+  }
+  const oldSnapshot = parseProject(JSON.stringify({
+    title: 'Chasing the Light', params, activeTrack: bundled[0],
+  }));
+  assert.equal(oldSnapshot.ok, true);
+  if (oldSnapshot.ok) assert.deepEqual(oldSnapshot.project.state.tracks, []);
+}
+
+
+// --- Backend chain state machine + venv repair decision ---
+import {
+  classifyVenv, decideVenvAction, deriveBackendSteps,
+  type BackendSnapshot, type VenvFacts,
+} from '../src/lib/backendState.ts';
+
+const venvFacts = (patch: Partial<VenvFacts>): VenvFacts => ({
+  dirExists: true, pythonExists: true, pythonRuns: true,
+  version: 'Python 3.11.9', pyvenvCfgExists: true, ...patch,
+});
+// missing -> create
+assert.equal(classifyVenv(venvFacts({ dirExists: false, pythonExists: false, pythonRuns: false, version: null, pyvenvCfgExists: false })).health, 'missing');
+assert.equal(decideVenvAction(venvFacts({ dirExists: false })).action, 'create');
+// healthy -> reuse, never recreate over live python.exe (Errno 13 root cause)
+assert.equal(classifyVenv(venvFacts({})).health, 'healthy');
+assert.equal(classifyVenv(venvFacts({ version: 'Python 3.12.4' })).health, 'healthy');
+assert.equal(decideVenvAction(venvFacts({})).action, 'reuse');
+// broken variants -> rename aside, never delete
+for (const patch of [
+  { pythonExists: false, pythonRuns: false, version: null },
+  { pythonRuns: false, version: null, probeError: 'python.exe --version exited with exit code: 1' },
+  { version: 'Python 3.13.0' },
+  { pyvenvCfgExists: false },
+]) {
+  assert.equal(classifyVenv(venvFacts(patch)).health, 'broken', JSON.stringify(patch));
+  assert.equal(decideVenvAction(venvFacts(patch)).action, 'repair_rename_aside');
+  assert.ok(classifyVenv(venvFacts(patch)).error);
+}
+// locked rename -> named blocker, nothing deleted
+const locked = decideVenvAction({ ...venvFacts({ pythonRuns: false, version: null }), renameLocked: true });
+assert.equal(locked.action, 'blocked_locked');
+assert.match(locked.reason, /Close any python\.exe/);
+assert.match(locked.reason, /Nothing was deleted/);
+
+const backendBase: BackendSnapshot = {
+  desktop: true,
+  python: { found: true, version: 'Python 3.11.9 (py -3.11)', path: 'C:\\Windows\\py.exe' },
+  venv: { health: 'missing', dir: 'E:\\AI\\ace-step\\.venv', pythonPath: 'E:\\AI\\ace-step\\.venv\\Scripts\\python.exe', version: null, error: null },
+  deps: { installed: false, sitePackagesPath: 'E:\\AI\\ace-step\\.venv\\Lib\\site-packages', requirementsPath: 'E:\\AI\\ace-step\\requirements.txt' },
+  models: {
+    destinations: [
+      { id: 'acestep-v15-turbo', path: 'E:\\AI\\checkpoints\\acestep-v15-turbo', downloaded: false },
+      { id: 'acestep-5Hz-lm-0.6B', path: 'E:\\AI\\checkpoints\\acestep-5Hz-lm-0.6B', downloaded: false },
+    ],
+    checkpointsDir: 'E:\\AI\\checkpoints',
+  },
+  service: { state: 'stopped', pid: null, message: 'Service not running.', exitCode: null, port: 8001, portOwner: null, portListening: false },
+  health: { reachable: false, modelsInitialized: null, llmInitialized: null, lmRequired: true },
+  runningOpKind: null,
+  lastFailure: null,
+};
+const stepOf = (snap: BackendSnapshot, id: string) =>
+  deriveBackendSteps(snap).find((x) => x.id === id)!;
+// fresh machine: honest not-started chain with exact paths
+let bSteps = deriveBackendSteps(backendBase);
+assert.deepEqual(bSteps.map((x) => x.id),
+  ['python', 'venv', 'dependencies', 'models', 'service', 'health', 'init']);
+assert.equal(stepOf(backendBase, 'python').state, 'healthy');
+assert.equal(stepOf(backendBase, 'venv').state, 'not_started');
+assert.equal(stepOf(backendBase, 'venv').path, 'E:\\AI\\ace-step\\.venv');
+assert.equal(stepOf(backendBase, 'models').state, 'not_started');
+assert.match(stepOf(backendBase, 'models').path, /checkpoints\\acestep-v15-turbo/);
+assert.equal(stepOf(backendBase, 'service').state, 'not_started');
+assert.equal(stepOf(backendBase, 'init').state, 'not_started');
+// broken venv surfaces broken + exact error
+const brokenVenv: BackendSnapshot = { ...backendBase,
+  venv: { ...backendBase.venv, health: 'broken', error: 'python.exe does not run' } };
+assert.equal(stepOf(brokenVenv, 'venv').state, 'broken');
+assert.equal(stepOf(brokenVenv, 'venv').error, 'python.exe does not run');
+assert.equal(stepOf(brokenVenv, 'dependencies').state, 'broken');
+// partial download = broken, naming the missing model
+const partial: BackendSnapshot = { ...backendBase, models: { ...backendBase.models,
+  destinations: backendBase.models.destinations.map((d, i) => ({ ...d, downloaded: i === 0 })) } };
+assert.equal(stepOf(partial, 'models').state, 'broken');
+assert.match(stepOf(partial, 'models').error || '', /acestep-5Hz-lm-0\.6B/);
+// running operation outranks static state; failure sticks until healthy
+const downloading: BackendSnapshot = { ...backendBase, runningOpKind: 'download_models' };
+assert.equal(stepOf(downloading, 'models').state, 'running');
+const downloadFailed: BackendSnapshot = { ...backendBase,
+  lastFailure: { kind: 'download_models', message: 'Download acestep-v15-turbo failed: HTTP 403' } };
+assert.equal(stepOf(downloadFailed, 'models').state, 'failed');
+assert.match(stepOf(downloadFailed, 'models').error || '', /HTTP 403/);
+// foreign port owner: broken, named, never killed
+const foreign: BackendSnapshot = { ...backendBase, service: { ...backendBase.service,
+  portListening: true,
+  portOwner: { pid: 999, processName: 'other.exe', executablePath: 'C:\\Other\\other.exe', ours: false } } };
+assert.equal(stepOf(foreign, 'service').state, 'broken');
+assert.match(stepOf(foreign, 'service').error || '', /other\.exe \(PID 999/);
+assert.match(stepOf(foreign, 'service').error || '', /will not kill/);
+// our orphan: broken but repairable by Prepare/Start
+const orphan: BackendSnapshot = { ...backendBase, service: { ...backendBase.service,
+  portListening: true,
+  portOwner: { pid: 4242, processName: 'python.exe', executablePath: 'E:\\AI\\ace-step\\.venv\\Scripts\\python.exe', ours: true } } };
+assert.equal(stepOf(orphan, 'service').state, 'broken');
+assert.match(stepOf(orphan, 'service').detail, /orphan/);
+// dead service: failed with exit code; wedged pid: broken
+const dead: BackendSnapshot = { ...backendBase, service: { ...backendBase.service,
+  state: 'error', exitCode: 1, message: 'ACE-Step service exited with code 1 (PID 4242). Last log: CUDA out of memory' } };
+assert.equal(stepOf(dead, 'service').state, 'failed');
+assert.match(stepOf(dead, 'service').detail, /code 1/);
+assert.match(stepOf(dead, 'service').error || '', /CUDA out of memory/);
+const wedged: BackendSnapshot = { ...backendBase, service: { ...backendBase.service,
+  state: 'error', pid: 4242, message: 'did not answer /health' } };
+assert.equal(stepOf(wedged, 'service').state, 'broken');
+// fully healthy chain
+const healthyBackend: BackendSnapshot = {
+  ...backendBase,
+  venv: { ...backendBase.venv, health: 'healthy', version: 'Python 3.11.9' },
+  deps: { ...backendBase.deps, installed: true },
+  models: { ...backendBase.models,
+    destinations: backendBase.models.destinations.map((d) => ({ ...d, downloaded: true })) },
+  service: { ...backendBase.service, state: 'running', pid: 4242, portListening: true,
+    portOwner: { pid: 4242, processName: 'python.exe', executablePath: 'E:\\AI\\ace-step\\.venv\\Scripts\\python.exe', ours: true } },
+  health: { reachable: true, modelsInitialized: true, llmInitialized: true, lmRequired: true },
+};
+assert.ok(deriveBackendSteps(healthyBackend).every((x) => x.state === 'healthy'));
+// service pid without /health is running, never healthy
+const starting: BackendSnapshot = { ...healthyBackend,
+  service: { ...healthyBackend.service, state: 'starting' },
+  health: { reachable: false, modelsInitialized: null, llmInitialized: null, lmRequired: true } };
+assert.equal(stepOf(starting, 'service').state, 'running');
+assert.equal(stepOf(starting, 'health').state, 'broken');
+// prepare plan: broken venv + wedged service + foreign port
+const brokenSnap: SetupSnapshot = { ...ready, venvHealth: 'broken', venvError: 'python does not run',
+  depsInstalled: false, serviceRunning: false, serviceState: 'error', servicePid: 4242,
+  healthReachable: false, modelInitialized: null, llmInitialized: null };
+plan = planPrepareEverything(brokenSnap, sel);
+assert.deepEqual(plan.actions.map((a) => a.kind),
+  ['create_venv', 'restart_service', 'wait_health', 'init_model']);
+const foreignSnap: SetupSnapshot = { ...fresh, foreignPortOwner: { pid: 999, processName: 'other.exe', port: 8001 } };
+plan = planPrepareEverything(foreignSnap, sel);
+assert.equal(plan.actions.length, 0);
+assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
 
 console.log('pure-logic tests: all passed');

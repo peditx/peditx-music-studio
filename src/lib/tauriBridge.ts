@@ -5,11 +5,25 @@
  * downloads a model, or modifies the machine on import or at app boot.
  */
 
+import type { DiskSpaceInfo } from './diskSpace';
+
+export type { DiskSpaceInfo };
+
 export interface EnvProbe {
   python: { found: boolean; version: string | null; path: string | null };
   uv: { found: boolean; version: string | null; path: string | null };
   git: { found: boolean; version: string | null };
-  venv: { exists: boolean; python: string | null; version: string | null };
+  venv: {
+    exists: boolean;
+    python: string | null;
+    version: string | null;
+    /** Exact .venv folder probed. */
+    dir?: string;
+    /** missing | healthy | broken — healthy is earned (python ran, 3.11/3.12, pyvenv.cfg). */
+    state?: 'missing' | 'healthy' | 'broken';
+    /** Plain-English reason when state is broken. */
+    error?: string | null;
+  };
   hardware: {
     platform: string;
     device: string;
@@ -19,7 +33,16 @@ export interface EnvProbe {
     mps_available: boolean;
     rocm_available: boolean;
   };
+  /**
+   * Legacy single figure = free GB on the checkpoints drive (where models
+   * download). Prefer install_disk / checkpoints_disk, which name the
+   * drive measured. Null = unknown, never a guessed/default drive.
+   */
   disk_free_gb: number | null;
+  /** Free space of the drive holding the chosen install folder. */
+  install_disk?: DiskSpaceInfo;
+  /** Free space of the drive holding the checkpoints folder. */
+  checkpoints_disk?: DiskSpaceInfo;
   ace_project_dir: string;
   api_default_url: string;
   install_dir: string;
@@ -29,6 +52,20 @@ export interface EnvProbe {
   deps_installed?: boolean;
   /** Model ids with real weights/config on disk in checkpoints. */
   downloaded_models?: string[];
+  /** Absolute path of engine-control.log (live log lines land here too). */
+  log_file?: string;
+  /** Who holds the engine port (8001): our orphan, a foreign program, or free. */
+  engine_port?: {
+    port: number;
+    listening: boolean;
+    owner: {
+      pid: number;
+      process_name: string | null;
+      executable_path: string | null;
+      command_line: string | null;
+      ours: boolean;
+    } | null;
+  };
 }
 
 export interface ServiceStatus {
@@ -37,6 +74,9 @@ export interface ServiceStatus {
   started_by_app: boolean;
   state: 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
   message: string;
+  /** Exit code when the service child died on its own. */
+  exit_code?: number | null;
+  port?: number;
 }
 
 export interface ActionResult {

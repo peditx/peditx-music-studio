@@ -197,7 +197,7 @@ export function staticParamValue(stem: StemTrack, param: AutomationParam): numbe
 }
 
 /**
- * Fade-out at the end («صدای گیتار رو آخرش کم کن»): keep points before the
+ * Fade-out at the end (e.g. "fade the guitar out at the end"): keep points before the
  * fade window, anchor at the value the envelope had when the fade starts
  * (or `fromValue`), and ramp to `toValue` at the track end.
  */

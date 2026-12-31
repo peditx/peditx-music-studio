@@ -146,6 +146,8 @@ class EncryptedSecretStore:
                     stderr=subprocess.PIPE,
                     check=False,
                     timeout=_OPENSSL_TIMEOUT_SEC,
+                    # No console popup on Windows (attr exists only there).
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except subprocess.TimeoutExpired as exc:
                 raise SecretStoreError("OpenSSL operation timed out.") from exc

@@ -112,7 +112,6 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
   const [filterTab, setFilterTab] = useState<'all' | 'downloaded' | 'available'>('all');
   const [search, setSearch] = useState('');
   const [refreshing, setRefreshing] = useState(false);
-  const [downloading, setDownloading] = useState<Record<string, number>>({});
 
   // LoRA & Training state
   const [newLoraName, setNewLoraName] = useState('');
@@ -196,28 +195,11 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     return allGroups.filter((g) => g.id === section);
   }, [models, section, filterTab, search]);
 
+  // No simulated progress here: real downloads run in Setup -> Model
+  // Downloads, which shows the exact destination folder and the live
+  // download log. This button only routes there.
   const startDownload = (model: AceModelSpec) => {
-    if (downloading[model.id] !== undefined) return;
-    setDownloading((prev) => ({ ...prev, [model.id]: 6 }));
-    onNotify(`Preparing ${model.name} (${model.sizeGb} GB)...`);
-
-    let pct = 6;
-    const timer = window.setInterval(() => {
-      pct = Math.min(100, pct + Math.floor(Math.random() * 20) + 14);
-      setDownloading((prev) => ({ ...prev, [model.id]: pct }));
-      if (pct >= 100) {
-        window.clearInterval(timer);
-        window.setTimeout(() => {
-          onDownloadModel(model.id);
-          setDownloading((prev) => {
-            const copy = { ...prev };
-            delete copy[model.id];
-            return copy;
-          });
-          onNotify(`${model.name} is ready to activate.`);
-        }, 250);
-      }
-    }, 260);
+    onDownloadModel(model.id);
   };
 
   const handleRefresh = async () => {
@@ -569,8 +551,6 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                         model.id === activeLmId ||
                         model.category === 'core';
                       const fit = getFitStatus(model, vramGb);
-                      const dlPct = downloading[model.id];
-                      const isDl = dlPct !== undefined;
 
                       return (
                         <article
@@ -630,25 +610,6 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                               Tasks: {model.supportsTasks.join(', ')}
                             </div>
 
-                            {/* Download progress bar when active */}
-                            {isDl && (
-                              <div className="space-y-1.5 pt-1">
-                                <div className="flex justify-between text-xs font-mono tabular-nums text-[#E4E4E7]">
-                                  <span className="flex items-center gap-1.5">
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                    Downloading...
-                                  </span>
-                                  <span>{dlPct}%</span>
-                                </div>
-                                <div className="h-2 rounded-full bg-white/[0.08] overflow-hidden">
-                                  <div
-                                    className="h-full rounded-full bg-[#F4F4F5] transition-all duration-200"
-                                    style={{ width: `${dlPct}%` }}
-                                  />
-                                </div>
-                              </div>
-                            )}
-
                             {/* Action Row */}
                             <div className="pt-2 flex items-center gap-2">
                               {model.category === 'core' ? (
@@ -695,12 +656,12 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                               ) : (
                                 <button
                                   type="button"
-                                  disabled={isDl}
                                   onClick={() => startDownload(model)}
-                                  className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-md text-xs font-semibold bg-white/[0.09] hover:bg-[#F4F4F5] text-white hover:text-[#09090B] transition-colors disabled:opacity-60"
+                                  title="Opens Setup -> Model Downloads: exact destination folder and live download log are shown there"
+                                  className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-md text-xs font-semibold bg-white/[0.09] hover:bg-[#F4F4F5] text-white hover:text-[#09090B] transition-colors"
                                 >
                                   <Download className="w-4 h-4" />
-                                  Download ({model.sizeGb} GB)
+                                  Download in Setup ({model.sizeGb} GB)
                                 </button>
                               )}
 

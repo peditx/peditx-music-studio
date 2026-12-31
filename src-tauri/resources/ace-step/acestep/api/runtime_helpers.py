@@ -70,6 +70,8 @@ def start_tensorboard(
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            # No console popup on Windows (attr exists only there).
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return f"http://localhost:{tensorboard_port}"
     except Exception:
