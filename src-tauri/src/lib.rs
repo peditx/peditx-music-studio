@@ -120,6 +120,8 @@ struct EnvProbe {
     install_dir: String,
     data_dir: String,
     checkpoints_dir: String,
+    deps_installed: bool,
+    downloaded_models: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -307,6 +309,315 @@ fn save_ui_state(content: String) -> Result<(), String> {
         let _ = fs::create_dir_all(parent);
     }
     fs::write(ui_state_path(), content).map_err(|e| e.to_string())
+}
+
+// ---- Phase 1: named projects, autosave, audio import ----
+// Everything lives inside the user-chosen install folder:
+//   projects/            named *.peditx.json project files
+//   projects/.autosave/  rotating autosave backups + session marker
+//   imports/             copied imported audio
+
+fn projects_dir() -> PathBuf {
+    install_dir().join("projects")
+}
+
+fn autosave_dir() -> PathBuf {
+    projects_dir().join(".autosave")
+}
+
+fn imports_dir() -> PathBuf {
+    install_dir().join("imports")
+}
+
+fn epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn sanitize_file_name(name: &str) -> String {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("project")
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>();
+    let trimmed = base.trim().trim_matches('.').trim().to_string();
+    if trimmed.is_empty() {
+        "project".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("tmp-write");
+    fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn validate_json(content: &str) -> Result<(), String> {
+    let _: Value = serde_json::from_str(content).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Save a named project. With no explicit path it lands in
+/// <install>/projects/<filename>; an explicit path (from Save As / a
+/// recent project) is written in place.
+#[tauri::command]
+fn write_project_file(
+    path: Option<String>,
+    filename: String,
+    content: String,
+) -> Result<String, String> {
+    validate_json(&content)?;
+    let target = match path {
+        Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+        _ => projects_dir().join(sanitize_file_name(&filename)),
+    };
+    write_text_atomic(&target, &content)?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+/// Save As dialog defaulting to <install>/projects.
+#[tauri::command]
+fn save_project_as(
+    app: tauri::AppHandle,
+    filename: String,
+    content: String,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    validate_json(&content)?;
+    let dir = projects_dir();
+    let _ = fs::create_dir_all(&dir);
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .set_directory(dir)
+        .set_file_name(sanitize_file_name(&filename))
+        .save_file(move |path| {
+            let _ = tx.send(path.map(|p| p.to_string()));
+        });
+    let chosen = rx.recv().map_err(|e| e.to_string())?;
+    if let Some(p) = chosen {
+        write_text_atomic(Path::new(&p), &content)?;
+        return Ok(Some(p));
+    }
+    Ok(None)
+}
+
+/// Open dialog returning both path (for recents) and content.
+#[tauri::command]
+fn pick_project_file(app: tauri::AppHandle) -> Result<Option<Value>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let dir = projects_dir();
+    let _ = fs::create_dir_all(&dir);
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .set_directory(dir)
+        .add_filter("PeDitX Project", &["json"])
+        .pick_file(move |path| {
+            let _ = tx.send(path.map(|p| p.to_string()));
+        });
+    let chosen = rx.recv().map_err(|e| e.to_string())?;
+    match chosen {
+        Some(p) => {
+            let content = fs::read_to_string(&p).map_err(|e| e.to_string())?;
+            Ok(Some(json!({ "path": p, "content": content })))
+        }
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+fn read_project_file(path: String) -> Result<String, String> {
+    if !path.to_lowercase().ends_with(".json") {
+        return Err("Only .json project files can be opened.".into());
+    }
+    fs::read_to_string(&path).map_err(|e| e.to_string())
+}
+
+fn list_json_files(dir: &Path) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if !path.is_file() || !name.to_lowercase().ends_with(".json") {
+                continue;
+            }
+            let meta = e.metadata().ok();
+            let modified_ms = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            out.push(json!({
+                "name": name,
+                "path": path.to_string_lossy(),
+                "modified_ms": modified_ms,
+                "size": meta.map(|m| m.len()).unwrap_or(0),
+            }));
+        }
+    }
+    out.sort_by(|a, b| {
+        b["modified_ms"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["modified_ms"].as_u64().unwrap_or(0))
+    });
+    out
+}
+
+#[tauri::command]
+fn list_project_files() -> Vec<Value> {
+    list_json_files(&projects_dir())
+}
+
+/// Rotating autosave: autosave-<epoch-ms>.peditx.json, keep newest `keep`.
+#[tauri::command]
+fn save_autosave(content: String, keep: usize) -> Result<String, String> {
+    validate_json(&content)?;
+    let dir = autosave_dir();
+    let target = dir.join(format!("autosave-{}.peditx.json", epoch_millis()));
+    write_text_atomic(&target, &content)?;
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("autosave-") && name.ends_with(".peditx.json") {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    let excess = names.len().saturating_sub(keep.max(1));
+    for name in names.iter().take(excess) {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn list_autosaves() -> Vec<Value> {
+    list_json_files(&autosave_dir())
+        .into_iter()
+        .filter(|v| {
+            v["name"]
+                .as_str()
+                .map(|n| n.starts_with("autosave-"))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn clear_autosaves() -> Result<(), String> {
+    let dir = autosave_dir();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("autosave-") && name.ends_with(".peditx.json") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Crash marker: written {cleanExit:false} at startup, {cleanExit:true}
+/// on clean unload. A false marker + a fresh autosave = offer recovery.
+#[tauri::command]
+fn read_session_marker() -> Option<String> {
+    fs::read_to_string(autosave_dir().join("session.json")).ok()
+}
+
+#[tauri::command]
+fn write_session_marker(content: String) -> Result<(), String> {
+    validate_json(&content)?;
+    write_text_atomic(&autosave_dir().join("session.json"), &content)
+}
+
+/// Copy imported audio into <install>/imports with a unique name, so the
+/// project keeps playing after the original file moves.
+#[tauri::command]
+fn import_audio_file(filename: String, data_base64: String) -> Result<Value, String> {
+    let safe = sanitize_file_name(&filename);
+    let ext = safe.rsplit('.').next().unwrap_or("").to_lowercase();
+    if !matches!(ext.as_str(), "wav" | "mp3" | "flac" | "ogg" | "m4a") {
+        return Err(format!("Unsupported audio format: .{}", ext));
+    }
+    if data_base64.len() > 700_000_000 {
+        return Err("Audio file is too large to import (over ~512 MB).".into());
+    }
+    let bytes = base64_decode(&data_base64)?;
+    let dir = imports_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stem = safe
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(&safe)
+        .trim()
+        .to_string();
+    let stem = if stem.is_empty() {
+        "audio".to_string()
+    } else {
+        stem
+    };
+    let mut candidate = format!("{}.{}", stem, ext);
+    let mut n = 1;
+    while dir.join(&candidate).exists() {
+        candidate = format!("{}-{}.{}", stem, n, ext);
+        n += 1;
+    }
+    let target = dir.join(&candidate);
+    fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "path": target.to_string_lossy(),
+        "filename": candidate,
+        "size": bytes.len(),
+    }))
+}
+
+/// Read audio bytes for a `local-file:` reference. Restricted to the
+/// install folder subtree so a crafted project file cannot read arbitrary
+/// files off the machine.
+#[tauri::command]
+fn read_local_audio(path: String) -> Result<Value, String> {
+    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    let content_type = match ext.as_str() {
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        _ => return Err(format!("Unsupported audio format: .{}", ext)),
+    };
+    let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+    let root = fs::canonicalize(install_dir()).map_err(|e| e.to_string())?;
+    if !canonical.starts_with(&root) {
+        return Err("Imported audio must live inside the install folder.".into());
+    }
+    let bytes = fs::read(&canonical).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "status": 200,
+        "data_base64": base64_encode(&bytes),
+        "content_type": content_type,
+    }))
 }
 
 /// Root for every cache/temp/home redirect handed to child processes.
@@ -741,15 +1052,76 @@ fn probe_environment_inner(state: &EngineState) -> EnvProbe {
         api_default_url: DEFAULT_API_URL.to_string(),
         install_dir: install_dir().to_string_lossy().to_string(),
         data_dir: data_dir().to_string_lossy().to_string(),
-        checkpoints_dir: state
-            .checkpoints_dir
-            .lock()
-            .ok()
-            .and_then(|d| d.clone())
-            .unwrap_or_else(|| ace_dir.join("checkpoints"))
-            .to_string_lossy()
-            .to_string(),
+        checkpoints_dir: checkpoints_root(state).to_string_lossy().to_string(),
+        deps_installed: deps_installed(state),
+        downloaded_models: downloaded_models(state),
     }
+}
+
+fn checkpoints_root(state: &EngineState) -> PathBuf {
+    state
+        .checkpoints_dir
+        .lock()
+        .ok()
+        .and_then(|d| d.clone())
+        .unwrap_or_else(|| state.ace_dir().join("checkpoints"))
+}
+
+/// Honest deps check: a bare .venv without torch/fastapi is not "ready".
+fn deps_installed(state: &EngineState) -> bool {
+    let venv = state.ace_dir().join(".venv");
+    let mut candidates = vec![venv.join("Lib").join("site-packages")];
+    if let Ok(entries) = fs::read_dir(venv.join("lib")) {
+        for e in entries.flatten() {
+            candidates.push(e.path().join("site-packages"));
+        }
+    }
+    candidates
+        .iter()
+        .any(|sp| sp.join("torch").is_dir() && sp.join("fastapi").is_dir())
+}
+
+fn checkpoint_dir_ready(dir: &Path) -> bool {
+    if dir.join("config.json").is_file() {
+        return true;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.ends_with(".safetensors") || name.ends_with(".bin") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Model ids actually present on disk (works while the service is stopped,
+/// unlike /v1/models). A half-finished download without weights/config is
+/// not reported as downloaded.
+fn downloaded_models(state: &EngineState) -> Vec<String> {
+    let root = checkpoints_root(state);
+    let mut found: Vec<String> = Vec::new();
+    let mut scan = |dir: &Path, found: &mut Vec<String>| {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("acestep-")
+                    && e.path().is_dir()
+                    && checkpoint_dir_ready(&e.path())
+                    && !found.contains(&name)
+                {
+                    found.push(name);
+                }
+            }
+        }
+    };
+    scan(&root, &mut found);
+    for category in ["dit", "dit-xl", "lm", "core"] {
+        scan(&root.join(category), &mut found);
+    }
+    found.sort();
+    found
 }
 
 #[tauri::command]
@@ -899,6 +1271,7 @@ fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
 fn stop_child(state: &EngineState) -> Result<(), String> {
     let mut guard = state.child.lock().map_err(|e| e.to_string())?;
     if let Some(mut child) = guard.take() {
+        #[allow(unused_variables)]
         let pid = child.id();
         #[cfg(unix)]
         {
@@ -1085,7 +1458,7 @@ fn run_command_checked(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{} failed to start: {}", label, e))?;
-    let pid = child.id();
+    let _pid = child.id();
     // Drain both pipes concurrently: pip/torch output is far larger than a
     // pipe buffer, and not reading until exit deadlocks the install.
     let out_buf = Arc::new(Mutex::new(String::new()));
@@ -1356,17 +1729,20 @@ fn ace_command_inner(state: &EngineState, action: AceCommand) -> Result<String, 
 }
 
 #[tauri::command]
-async fn ace_command(state: State<'_, EngineState>, action: AceCommand) -> ActionResult {
+async fn ace_command(
+    state: State<'_, EngineState>,
+    action: AceCommand,
+) -> Result<ActionResult, String> {
     state.cancel.store(false, Ordering::SeqCst);
     let result = ace_command_inner(&state, action);
     let ok = result.is_ok();
     let message = result.unwrap_or_else(|e| e);
     state.log(if ok { "info" } else { "error" }, &message);
-    ActionResult {
+    Ok(ActionResult {
         ok,
         message: message.clone(),
         log: Some(message),
-    }
+    })
 }
 
 #[tauri::command]
@@ -1599,7 +1975,11 @@ fn base64_encode(data: &[u8]) -> String {
 /// allowlist (tauri.localhost is not allowed) and a plain <audio> element
 /// cannot be routed through WebAudio or decoded for a true waveform.
 #[tauri::command]
-async fn ace_fetch_binary(path: String, base_url: Option<String>) -> Result<Value, String> {
+async fn ace_fetch_binary(
+    path: String,
+    base_url: Option<String>,
+    api_key: Option<String>,
+) -> Result<Value, String> {
     let base = base_url.unwrap_or_else(|| DEFAULT_API_URL.to_string());
     let url = format!("{}{}", base.trim_end_matches('/'), path);
     let client = reqwest::blocking::Client::builder()
@@ -1789,7 +2169,19 @@ pub fn run() {
             save_ui_state,
             save_project_file,
             save_binary_file,
-            open_project_file
+            open_project_file,
+            write_project_file,
+            save_project_as,
+            pick_project_file,
+            read_project_file,
+            list_project_files,
+            save_autosave,
+            list_autosaves,
+            clear_autosaves,
+            read_session_marker,
+            write_session_marker,
+            import_audio_file,
+            read_local_audio
         ])
         .build(tauri::generate_context!())
         .expect("error while building PeDitX Music Studio")
