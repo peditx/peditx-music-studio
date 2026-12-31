@@ -22,6 +22,7 @@ import type {
   ApiConnectionConfig,
   LoraAdapter,
 } from '../types/studio';
+import { isMainComponent } from '../lib/modelRegistry';
 
 interface ModelsViewProps {
   models: AceModelSpec[];
@@ -78,6 +79,11 @@ function getFitStatus(model: AceModelSpec, vramGb: number): {
 }
 
 function getHfCommand(modelId: string): string {
+  // Main-bundle components (turbo, VAE, text encoder, LM 1.7B) have no
+  // separate repo; they ship inside ACE-Step/Ace-Step1.5.
+  if (isMainComponent(modelId)) {
+    return 'huggingface-cli download ACE-Step/Ace-Step1.5 --local-dir ./checkpoints';
+  }
   return `huggingface-cli download ACE-Step/${modelId} --local-dir ./checkpoints/${modelId}`;
 }
 

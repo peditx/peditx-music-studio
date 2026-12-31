@@ -44,6 +44,7 @@ import {
 } from '../lib/tauriBridge';
 import type { ApiConnectionConfig } from '../types/studio';
 import { gpuCapsForVram } from '../lib/gpuCaps';
+import { checkpointDirName, displayPath, displayText, isMainComponent } from '../lib/modelRegistry';
 import {
   diskSpaceForPath,
   formatDiskSpace,
@@ -210,7 +211,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
 
   // Exact on-disk destinations, derived from the probe so every step can
   // show where its files land before, during, and after it runs.
-  const aceDir = probe?.ace_project_dir ?? 'ace-step';
+  const aceDir = displayPath(probe?.ace_project_dir ?? 'ace-step');
   const isWindows = probe?.hardware.platform === 'windows' || aceDir.includes('\\');
   const venvDir = joinPath(aceDir, '.venv');
   const venvPython = isWindows
@@ -223,14 +224,16 @@ export const SetupView: React.FC<SetupViewProps> = ({
       ? joinPath(venvDir, 'lib', `python${venvPyMinor}`, 'site-packages')
       : joinPath(venvDir, 'lib', 'python3.x', 'site-packages');
   const requirementsPath = joinPath(aceDir, 'requirements.txt');
-  const checkpointsRoot = checkpointsDir ?? probe?.checkpoints_dir ?? joinPath(aceDir, 'checkpoints');
+  const checkpointsRoot = displayPath(checkpointsDir ?? probe?.checkpoints_dir ?? joinPath(aceDir, 'checkpoints'));
   const modelDest = useCallback(
-    (id: string) => joinPath(checkpointsRoot, id),
+    (id: string) => joinPath(checkpointsRoot, checkpointDirName(id)),
     [checkpointsRoot]
   );
   const logFilePath =
-    probe?.log_file ??
-    (probe?.install_dir ? joinPath(probe.install_dir, 'engine-control.log') : 'engine-control.log');
+    displayPath(
+      probe?.log_file ??
+        (probe?.install_dir ? joinPath(probe.install_dir, 'engine-control.log') : 'engine-control.log')
+    );
 
   /** One-line "what + exact destination" description of an action. */
   const describeAction = useCallback(
@@ -239,12 +242,12 @@ export const SetupView: React.FC<SetupViewProps> = ({
         case 'create_venv':
           return `Prepare ${venvDir} safely: a healthy .venv is kept and only verified (torch + fastapi import), missing dependencies are pip-installed from ${requirementsPath} into ${sitePackagesDir}, and a broken .venv is renamed aside (.venv.broken-<timestamp>, never deleted) and recreated. The engine is stopped first if dependencies must change.`;
         case 'download_model':
-          return `Download ${action.model.id} (${action.model.size_gb} GB from ${SOURCE_LABELS[action.model.source] ?? action.model.source}) to ${modelDest(action.model.id)}`;
+          return `Download ${action.model.id}${isMainComponent(action.model.id) ? ' (part of the main model bundle)' : ''} (${action.model.size_gb} GB from ${SOURCE_LABELS[action.model.source] ?? action.model.source}) to ${modelDest(action.model.id)}`;
         case 'download_models':
           return action.models
             .map(
               (m) =>
-                `Download ${m.id} (${m.size_gb} GB from ${SOURCE_LABELS[m.source] ?? m.source}) to ${modelDest(m.id)}`
+                `Download ${m.id}${isMainComponent(m.id) ? ' (part of the main model bundle)' : ''} (${m.size_gb} GB from ${SOURCE_LABELS[m.source] ?? m.source}) to ${modelDest(m.id)}`
             )
             .join('; ');
         case 'start_service':
@@ -702,7 +705,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
   };
 
   const wizardSay = useCallback((line: string) => {
-    setWizardLog((prev) => [...prev.slice(-80), line]);
+    setWizardLog((prev) => [...prev.slice(-80), displayText(line)]);
   }, []);
 
   const describePrepareAction = (action: PrepareAction): string => {
@@ -714,7 +717,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
           action.modelIds
             .map((id) => {
               const spec = ACE_MODELS.find((m) => m.id === id);
-              return `Download ${id} (${spec?.sizeGb ?? '?'} GB from ${SOURCE_LABELS[downloadSource]}) to ${modelDest(id)}`;
+              return `Download ${id}${isMainComponent(id) ? ' (part of the main model bundle)' : ''} (${spec?.sizeGb ?? '?'} GB from ${SOURCE_LABELS[downloadSource]}) to ${modelDest(id)}`;
             })
             .join('; ') +
           (action.modelIds.some(
@@ -816,7 +819,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
       onNotify('Setup complete — you can generate music now.');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      setWizardError(message);
+      setWizardError(displayText(message));
       wizardSay(`✗ Stopped: ${message}`);
       onNotify(`Setup stopped: ${message}`);
     } finally {

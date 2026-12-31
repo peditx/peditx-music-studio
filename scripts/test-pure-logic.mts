@@ -1283,4 +1283,29 @@ plan = planPrepareEverything(foreignSnap, sel);
 assert.equal(plan.actions.length, 0);
 assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
 
+
+// Catalog <-> engine downloader registry consistency: every catalog entry
+// must resolve to a download name the bundled downloader actually accepts
+// (main-bundle components download via "main", never their catalog id).
+{
+  const { ACE_MODELS } = await import('../src/data/aceCatalog.ts');
+  const reg = await import('../src/lib/modelRegistry.ts');
+  for (const m of ACE_MODELS) {
+    assert.ok(
+      reg.ENGINE_DOWNLOAD_NAMES.includes(reg.engineDownloadName(m.id)),
+      `catalog ${m.id} -> ${reg.engineDownloadName(m.id)} not in engine registry`
+    );
+  }
+  assert.equal(reg.engineDownloadName('acestep-v15-turbo'), 'main');
+  assert.equal(reg.engineDownloadName('acestep-5Hz-lm-1.7B'), 'main');
+  assert.equal(reg.engineDownloadName('Qwen3-Embedding-0.6B'), 'main');
+  assert.equal(reg.engineDownloadName('acestep-v15-vae'), 'main');
+  assert.equal(reg.engineDownloadName('acestep-v15-base'), 'acestep-v15-base');
+  assert.equal(reg.engineDownloadName('acestep-5Hz-lm-0.6B'), 'acestep-5Hz-lm-0.6B');
+  assert.equal(reg.checkpointDirName('acestep-v15-vae'), 'vae');
+  assert.equal(reg.catalogIdForCheckpointDir('vae'), 'acestep-v15-vae');
+  assert.equal(reg.displayPath('\\\\?\\E:\\AI\\checkpoints'), 'E:\\AI\\checkpoints');
+  assert.equal(reg.displayText(String.raw`to \\?\E:\AI`), String.raw`to E:\AI`);
+}
+
 console.log('pure-logic tests: all passed');

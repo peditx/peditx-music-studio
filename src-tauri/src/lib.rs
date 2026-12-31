@@ -33,6 +33,50 @@ fn no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// Strip Windows extended-length prefixes (\\?\E:\..., \\?\UNC\...) from
+/// text shown in the UI/log. Display only; real paths are untouched.
+fn display_text(text: &str) -> String {
+    text.replace(r"\\?\UNC\", r"\\").replace(r"\\?\", "")
+}
+
+/// Catalog id -> name the bundled downloader accepts
+/// (`acestep.model_downloader --list`). Turbo, VAE, text encoder and LM 1.7B
+/// ship inside the "main" bundle and have no separate download name;
+/// passing the catalog id fails with "Unknown model". Mirror of
+/// src/lib/modelRegistry.ts.
+fn engine_download_name(catalog_id: &str) -> &str {
+    match catalog_id {
+        "acestep-v15-turbo"
+        | "acestep-5Hz-lm-1.7B"
+        | "Qwen3-Embedding-0.6B"
+        | "acestep-v15-vae" => "main",
+        other => other,
+    }
+}
+
+/// On-disk checkpoint directory for a catalog id (VAE lives in `vae`).
+fn checkpoint_dir_name(catalog_id: &str) -> &str {
+    match catalog_id {
+        "acestep-v15-vae" => "vae",
+        other => other,
+    }
+}
+
+/// Component directories inside the main bundle (model_downloader.py
+/// MAIN_MODEL_COMPONENTS).
+const MAIN_COMPONENT_DIRS: [&str; 4] = [
+    "acestep-v15-turbo",
+    "vae",
+    "Qwen3-Embedding-0.6B",
+    "acestep-5Hz-lm-1.7B",
+];
+
+fn main_model_ready(root: &Path) -> bool {
+    MAIN_COMPONENT_DIRS
+        .iter()
+        .all(|d| checkpoint_dir_ready(&root.join(d)))
+}
+
 struct EngineState {
     child: Mutex<Option<Child>>,
     started_by_app: AtomicBool,
@@ -105,7 +149,7 @@ fn push_log(logs: &Arc<Mutex<Vec<LogEntry>>>, level: &str, message: &str) {
         let entry = LogEntry {
             time: chrono_like_now(),
             level: level.to_string(),
-            message: line.to_string(),
+            message: display_text(line),
         };
         if let Ok(mut l) = logs.lock() {
             l.push(entry.clone());
@@ -1652,7 +1696,7 @@ fn probe_environment_inner(state: &EngineState) -> EnvProbe {
     let install_disk = disk_space(&install);
     let checkpoints_disk = match (disk_root(&install), disk_root(&checkpoints)) {
         (Some((a, _)), Some((b, _))) if a.eq_ignore_ascii_case(&b) => DiskSpace {
-            path: checkpoints.to_string_lossy().to_string(),
+            path: display_text(&checkpoints.to_string_lossy()),
             ..install_disk.clone()
         },
         _ => disk_space(&checkpoints),
@@ -1666,14 +1710,14 @@ fn probe_environment_inner(state: &EngineState) -> EnvProbe {
         disk_free_gb: checkpoints_disk.free_gb,
         install_disk,
         checkpoints_disk,
-        ace_project_dir: ace_dir.to_string_lossy().to_string(),
+        ace_project_dir: display_text(&ace_dir.to_string_lossy()),
         api_default_url: DEFAULT_API_URL.to_string(),
-        install_dir: install.to_string_lossy().to_string(),
-        data_dir: data_dir().to_string_lossy().to_string(),
-        checkpoints_dir: checkpoints.to_string_lossy().to_string(),
+        install_dir: display_text(&install.to_string_lossy()),
+        data_dir: display_text(&data_dir().to_string_lossy()),
+        checkpoints_dir: display_text(&checkpoints.to_string_lossy()),
         deps_installed: deps_installed(state),
         downloaded_models: downloaded_models(state),
-        log_file: log_path().to_string_lossy().to_string(),
+        log_file: display_text(&log_path().to_string_lossy()),
         engine_port: engine_port_status(state),
     }
 }
@@ -1727,12 +1771,20 @@ fn downloaded_models(state: &EngineState) -> Vec<String> {
         if let Ok(entries) = fs::read_dir(dir) {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("acestep-")
+                // Main-bundle components include `vae` and
+                // `Qwen3-Embedding-0.6B`, which lack the acestep- prefix.
+                // Report catalog ids (vae -> acestep-v15-vae).
+                let catalog_id = if name == "vae" {
+                    "acestep-v15-vae".to_string()
+                } else {
+                    name.clone()
+                };
+                if (name.starts_with("acestep-") || name == "vae" || name == "Qwen3-Embedding-0.6B")
                     && e.path().is_dir()
                     && checkpoint_dir_ready(&e.path())
-                    && !found.contains(&name)
+                    && !found.contains(&catalog_id)
                 {
-                    found.push(name);
+                    found.push(catalog_id);
                 }
             }
         }
@@ -2762,11 +2814,20 @@ fn download_one(state: &EngineState, model: &DownloadModelItem) -> Result<String
             .and_then(|d| d.clone())
             .unwrap_or_else(|| state.ace_dir().join("checkpoints")),
     );
-    let dest = dir
-        .as_ref()
-        .map(|d| d.join(&model.id))
-        .unwrap_or_else(|| state.ace_dir().join("checkpoints").join(&model.id));
-    if checkpoint_dir_ready(&dest) {
+    let engine_name = engine_download_name(&model.id);
+    let is_main = engine_name == "main";
+    let root = dir
+        .clone()
+        .unwrap_or_else(|| state.ace_dir().join("checkpoints"));
+    let dest = root.join(checkpoint_dir_name(&model.id));
+    // A main-bundle component counts as downloaded only when the whole
+    // bundle is on disk; a lone turbo folder must not skip vae/encoder/LM.
+    let already = if is_main {
+        main_model_ready(&root)
+    } else {
+        checkpoint_dir_ready(&dest)
+    };
+    if already {
         state.log(
             "info",
             &format!(
@@ -2789,7 +2850,9 @@ fn download_one(state: &EngineState, model: &DownloadModelItem) -> Result<String
             model.size_gb,
             source_flag,
             dest.display(),
-            if model.category == "dit" {
+            if is_main {
+                " (part of the main model bundle: turbo + vae + text encoder + LM 1.7B)"
+            } else if model.category == "dit" {
                 " (plus the shared main-model files into the checkpoints folder itself)"
             } else {
                 ""
@@ -2798,11 +2861,11 @@ fn download_one(state: &EngineState, model: &DownloadModelItem) -> Result<String
     );
     let mut cmd = Command::new(&py);
     no_window(&mut cmd);
-    cmd.args(["-m", "acestep.model_downloader", "--model", &model.id]);
+    cmd.args(["-m", "acestep.model_downloader", "--model", engine_name]);
     if let Some(d) = &dir {
         cmd.args(["--dir", &d.to_string_lossy()]);
     }
-    if model.category == "lm" || model.category == "dit-xl" {
+    if !is_main && (model.category == "lm" || model.category == "dit-xl") {
         cmd.arg("--skip-main");
     }
     cmd.env("ACESTEP_DOWNLOAD_SOURCE", &source_flag);
@@ -2820,7 +2883,12 @@ fn download_one(state: &EngineState, model: &DownloadModelItem) -> Result<String
     )
     .and_then(|tail| {
         // Exit code 0 is not proof: the checkpoint must really be on disk.
-        if checkpoint_dir_ready(&dest) {
+        let ready = if is_main {
+            main_model_ready(&root)
+        } else {
+            checkpoint_dir_ready(&dest)
+        };
+        if ready {
             Ok(if tail.is_empty() {
                 format!("Downloaded {} to {}", model.id, dest.display())
             } else {
@@ -2896,7 +2964,8 @@ fn ace_command_inner(state: &EngineState, action: AceCommand) -> Result<String, 
             // Downloads land in checkpoints/<id>; older layout used
             // checkpoints/<category>/<id>. Check both or removal never
             // frees space.
-            for dir in [root.join(&model_id), root.join(&category).join(&model_id)] {
+            let dir_name = checkpoint_dir_name(&model_id);
+            for dir in [root.join(dir_name), root.join(&category).join(dir_name)] {
                 if dir.exists() {
                     let display = dir.to_string_lossy().to_string();
                     fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -3065,7 +3134,7 @@ async fn ace_command(
         state.op_running.store(false, Ordering::SeqCst);
     }
     let ok = result.is_ok();
-    let message = result.unwrap_or_else(|e| e);
+    let message = display_text(&result.unwrap_or_else(|e| e));
     // Live command output is already in the log line by line; record only
     // the summary here so the tail is not duplicated. The full message
     // still returns to the UI, which shows it in the outcome banner.
