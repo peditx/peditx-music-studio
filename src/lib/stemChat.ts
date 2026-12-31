@@ -171,6 +171,13 @@ export interface StemChatAutoTuneCommand {
   lang: StemChatLang;
 }
 
+export interface StemChatVocalCommand {
+  kind: 'vocal';
+  action: 'fit' | 'harmonies';
+  raw: string;
+  lang: StemChatLang;
+}
+
 export interface StemChatHelpCommand {
   kind: 'help' | 'unknown';
   raw: string;
@@ -186,6 +193,7 @@ export type StemChatCommand =
   | StemChatFxCommand
   | StemChatAutomationCommand
   | StemChatAutoTuneCommand
+  | StemChatVocalCommand
   | StemChatHelpCommand;
 
 export interface StemChatMessage {
@@ -422,6 +430,14 @@ export function parseStemChatCommand(input: string): StemChatCommand {
 
   if (!text || has(text, ['کمک', 'راهنما', 'help', 'چی کار میتونی', 'چه کار میتونی', 'what can you do'])) {
     return { kind: 'help', raw, lang };
+  }
+
+  // --- Vocal Studio: fit vocal to the song map / harmonies ---
+  if (has(text, ['به خورد موزیک', 'به خورد اهنگ', 'به خورد آهنگ', 'make the vocal fit', 'fit the vocal', 'vocal fit'])) {
+    return { kind: 'vocal', action: 'fit', raw, lang };
+  }
+  if (has(text, ['هارمونی بساز', 'هارمونی بزن', 'add harmonies', 'make harmonies', 'harmonies'])) {
+    return { kind: 'vocal', action: 'harmonies', raw, lang };
   }
 
   // --- Auto-tune + artist vocal presets (app-side DSP, no GPU) ---

@@ -1,4 +1,4 @@
-export type ViewRoute = 'create' | 'stems' | 'lyrics' | 'models' | 'library' | 'likes' | 'training' | 'setup';
+export type ViewRoute = 'create' | 'vocal' | 'stems' | 'lyrics' | 'models' | 'library' | 'likes' | 'training' | 'setup';
 
 export type AceTaskType =
   | 'text2music'
@@ -136,7 +136,8 @@ export interface StemTrack {
   originPrompt?: string;
   takeNumber?: number;
   /** Microphone take / comp lane (Phase 2 recording); auto-tuned lane. */
-  origin?: 'recording' | 'comp' | 'autotune';
+  origin?: 'recording' | 'comp' | 'autotune' | 'vocal-studio';
+  vocalStudio?: { role: string; sourceStemId?: string; report?: string[] };
   /** Auto-tune provenance for a tuned lane (original lane id + settings). */
   autoTune?: {
     sourceStemId: string;
@@ -350,6 +351,7 @@ export interface StudioTrack {
   /** Absolute path when imported into <install>/imports (audioUrl is local-file:<path>). */
   localAudioPath?: string;
   notes?: string;
+  songMap?: SongMap;
 }
 
 export type ModelCategory = 'dit' | 'dit-xl' | 'lm' | 'core';
@@ -402,4 +404,13 @@ export interface ActiveJob {
   message: string;
   startedAt: number;
   remoteTaskId?: string;
+}
+
+/** Vocal Studio song map: estimated, user-editable. */
+export interface SongSection { id: string; label: string; startSec: number; endSec: number; energy: number }
+export interface SongMap {
+  bpm: number; tempoConfidence: number; firstBeatSec: number; beatsPerBar: number;
+  keyRootPc: number; keyScale: 'major' | 'minor'; keyConfidence: number;
+  chords: ChordBar[]; sections: SongSection[]; durationSec: number;
+  analyzedAt: string; source: 'analysis' | 'edited';
 }

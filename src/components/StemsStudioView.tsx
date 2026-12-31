@@ -55,6 +55,7 @@ import type {
   StemChatEditCommand,
   StemChatMessage,
   StemChatRunResult,
+  StemChatVocalCommand,
 } from '../lib/stemChat';
 import {
   clipTimelineDuration,
@@ -99,6 +100,7 @@ import { SpectrumAnalyzer } from './SpectrumAnalyzer';
 import { AutoTunePanel, runAutoTuneOnStem } from './AutoTunePanel';
 import { AUTOTUNE_PRESETS, type AutoTuneSettings } from '../lib/autoTune';
 import { instantiateVocalPreset, VOCAL_PRESETS } from '../lib/vocalPresets';
+import { analyzeTrackSongMap, runMakeItFit, runHarmoniesOnly, DEFAULT_VOCAL_OPTIONS } from '../lib/vocalStudioRender';
 
 interface StemsStudioViewProps {
   tracks: StudioTrack[];
@@ -918,6 +920,27 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
       commitStems(stems);
     }
     return outcome.message;
+  };
+
+  const handleChatVocal = async (command: StemChatVocalCommand): Promise<string> => {
+    const vocal = [...activeTrack.stems].reverse().find(
+      (s) => s.customAudioUrl && (s.trackClass === 'vocals' || s.origin === 'recording')
+    );
+    if (!vocal) return 'No vocal lane with audio yet. Record, import, or generate a vocal first.';
+    const map = activeTrack.songMap || (await analyzeTrackSongMap(activeTrack));
+    if (command.action === 'harmonies') {
+      const result = await runHarmoniesOnly({ track: activeTrack, vocal, map });
+      commitStems(result.stems);
+      return `Harmonies built from the chord tones:\n${result.lines.join('\n')}`;
+    }
+    const result = await runMakeItFit({
+      track: activeTrack, vocal, map, options: DEFAULT_VOCAL_OPTIONS,
+      fxBus: fxBusSettings, master: masterSettings,
+    });
+    commitStems(result.stems);
+    if (result.fxBus) onFxBusSettingsChange(result.fxBus);
+    if (result.master) onMasterSettingsChange(result.master);
+    return `Vocal fitted to the song map:\n${result.lines.join('\n')}`;
   };
 
   const addStemTrack = (cls: AceTrackClass, mode: 'new' | 'lego' | 'extract') => {
@@ -2336,6 +2359,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
             onFxCommand={handleChatFx}
             onAutomationCommand={handleChatAutomation}
             onAutoTuneCommand={handleChatAutoTune}
+            onVocalCommand={handleChatVocal}
             chordGuidance={chordGuidance}
             activeModel={activeModel}
             apiStatus={apiStatus}

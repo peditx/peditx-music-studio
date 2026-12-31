@@ -1460,4 +1460,86 @@ assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
   assert.ok(presetEn.kind === 'autotune' && presetEn.presetId === 'travis-scott');
 }
 
+// --- Vocal Studio: song analysis + fit-to-music (synthetic audio) ---
+{
+  const vs = await import('../src/lib/vocalStudio.ts');
+  const sr = 22050;
+  // Synthetic music: 120 BPM clicks + C major chord tones (C4 E4 G4).
+  const dur = 16;
+  const music = new Float32Array(sr * dur);
+  for (let i = 0; i < music.length; i++) {
+    const t = i / sr;
+    music[i] = 0.18 * Math.sin(2 * Math.PI * 261.63 * t)
+      + 0.15 * Math.sin(2 * Math.PI * 329.63 * t)
+      + 0.15 * Math.sin(2 * Math.PI * 392 * t);
+  }
+  for (let beat = 0; beat < dur * 2; beat++) {
+    const start = Math.floor(beat * 0.5 * sr);
+    for (let i = 0; i < 900 && start + i < music.length; i++) {
+      music[start + i] += 0.9 * Math.exp(-i / 140) * (((i * 1103515245 + 12345) % 2000) / 1000 - 1); // drum-like noise burst
+    }
+  }
+  const tempo = vs.estimateTempo(music, sr);
+  assert.ok(Math.abs(tempo.bpm - 120) <= 3, `tempo ${tempo.bpm} != ~120`);
+  const key = vs.estimateKeyFromChroma(vs.chromaOf(music, sr));
+  assert.equal(key.rootPc, 0, `key root ${key.rootPc} != C`);
+  assert.equal(key.scale, 'major');
+  const chord = vs.estimateChordFromChroma(vs.chromaOf(music, sr));
+  assert.equal(chord.root, 'C');
+  const map = vs.analyzeSongMap([music], sr);
+  assert.ok(map.chords.length >= 7);
+  assert.ok(map.sections.length >= 1);
+  assert.ok(vs.buildVocalGenerationPrompt(map, 'pop').includes('BPM'));
+
+  // Phrase alignment: phrase starting 120ms late snaps toward grid.
+  const moves = vs.planPhraseAlignment(
+    [{ startSec: map.firstBeatSec + 0.62, endSec: map.firstBeatSec + 1.4, peakDb: -6 }], map, 1);
+  assert.ok(Math.abs(moves[0].shiftMs) > 50, `shift ${moves[0].shiftMs}`);
+  assert.ok(vs.timingErrorMs([{ startSec: map.firstBeatSec + 0.62, endSec: 2, peakDb: -6 }], map) > 80);
+
+  // Chord-tone snapping: D (62) over C major chord -> C(60) or E(64).
+  const snapped = vs.snapToChordTones(62, { bar: 1, root: 'C', quality: 'maj' });
+  assert.ok([60, 64].includes(snapped));
+  assert.equal(vs.snapToChordTones(64.2, { bar: 1, root: 'C', quality: 'maj' }), 64);
+  // Harmony: above E over C chord is G (67); below is C (60).
+  assert.equal(vs.harmonyTargetMidi(64, { bar: 1, root: 'C', quality: 'maj' }, 'up'), 67);
+  assert.equal(vs.harmonyTargetMidi(64, { bar: 1, root: 'C', quality: 'maj' }, 'down'), 60);
+
+  // Ducking envelope dips under vocal, recovers in silence.
+  const vocalSig = new Float32Array(sr * 2);
+  for (let i = 0; i < sr; i++) vocalSig[i] = 0.5 * Math.sin(2 * Math.PI * 220 * (i / sr));
+  const env = vs.duckingEnvelope(vocalSig, sr, 6);
+  assert.ok(Math.min(...env.slice(10, 90)) < 0.6, 'ducking did not dip');
+  assert.ok(env[env.length - 1] > 0.9, 'ducking did not recover');
+
+  // Fit render: off-grid vocal phrase, report improves timing/chord %.
+  const vocal = new Float32Array(sr * 8);
+  for (let i = Math.floor(0.63 * sr); i < Math.floor(2.4 * sr); i++) {
+    vocal[i] = 0.4 * Math.sin(2 * Math.PI * 293.66 * (i / sr)); // D4, not a C-chord tone
+  }
+  const fitted = vs.renderFittedVocal([vocal], sr, { ...map, firstBeatSec: 0, bpm: 120 },
+    { timingStrength: 1, chordStrength: 1, cleanup: true, sectionEnergy: true });
+  assert.equal(fitted.channels[0].length, vocal.length);
+  assert.ok(fitted.report.phrases >= 1);
+  assert.ok(fitted.report.percentInChordAfter >= fitted.report.percentInChordBefore);
+  const harmony = vs.renderHarmony([vocal], sr, { ...map, firstBeatSec: 0, bpm: 120 }, 'up');
+  assert.equal(harmony[0].length, vocal.length);
+  const dbl = vs.renderDouble([vocal], sr);
+  assert.equal(dbl[0].length, vocal.length);
+  const suggestions = vs.adlibSuggestions(
+    [{ startSec: 0, endSec: 1, peakDb: -6 }, { startSec: 3, endSec: 4, peakDb: -6 }], map);
+  assert.equal(suggestions.length, 1);
+
+  // Chat commands FA/EN.
+  const fitFa = parseStemChatCommand('وکال رو به خورد موزیک بده');
+  assert.ok(fitFa.kind === 'vocal' && fitFa.action === 'fit');
+  const fitEn = parseStemChatCommand('make the vocal fit');
+  assert.ok(fitEn.kind === 'vocal' && fitEn.action === 'fit');
+  const harmFa = parseStemChatCommand('هارمونی بساز');
+  assert.ok(harmFa.kind === 'vocal' && harmFa.action === 'harmonies');
+  const harmEn = parseStemChatCommand('add harmonies');
+  assert.ok(harmEn.kind === 'vocal' && harmEn.action === 'harmonies');
+}
+
+
 console.log('pure-logic tests: all passed');

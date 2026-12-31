@@ -13,6 +13,7 @@ import {
   type StemChatGpuCommand,
   type StemChatMessage,
   type StemChatRunResult,
+  type StemChatVocalCommand,
 } from '../lib/stemChat';
 import type { AceModelSpec, StemTrack, StudioTrack } from '../types/studio';
 
@@ -33,6 +34,7 @@ interface StemChatPanelProps {
   onAutomationCommand?: (command: StemChatAutomationCommand) => Promise<string> | string;
   /** Auto-tune / vocal preset commands handled by Stems Studio. */
   onAutoTuneCommand?: (command: StemChatAutoTuneCommand) => Promise<string> | string;
+  onVocalCommand?: (command: StemChatVocalCommand) => Promise<string> | string;
   /** Chord guidance text that will ride along in the Lego prompt/caption. */
   chordGuidance?: string;
   activeModel: AceModelSpec;
@@ -50,6 +52,8 @@ const EXAMPLES = [
   'fade the guitar out at the end',
   'auto tune the vocal',
   'apply the Travis Scott preset',
+  'make the vocal fit',
+  'add harmonies',
 ];
 
 function newId(): string {
@@ -67,6 +71,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
   onFxCommand,
   onAutomationCommand,
   onAutoTuneCommand,
+  onVocalCommand,
   chordGuidance,
   activeModel,
   apiStatus,
@@ -184,6 +189,15 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
 
     if (command.kind === 'help' || command.kind === 'unknown') {
       append({ role: 'assistant', text: stemChatHelp('en') });
+      return;
+    }
+    if (command.kind === 'vocal') {
+      try {
+        const message = onVocalCommand ? await onVocalCommand(command) : null;
+        append({ role: 'assistant', text: message || 'Vocal Studio cannot run here yet; add a vocal lane first.' });
+      } catch (err) {
+        append({ role: 'assistant', text: err instanceof Error ? err.message : String(err), status: 'error' });
+      }
       return;
     }
     if (command.kind === 'autotune') {

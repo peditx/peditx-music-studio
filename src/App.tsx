@@ -8,6 +8,7 @@ import {
   Layers,
   Library,
   Menu,
+  Mic,
   Pause,
   Play,
   Repeat,
@@ -121,6 +122,7 @@ import { LyricsLabView } from './components/LyricsLabView';
 import { ModelsView, type SettingsSection } from './components/ModelsView';
 import { PedItxLogo } from './components/PedItxLogo';
 import { StemsStudioView } from './components/StemsStudioView';
+import { VocalStudioView } from './components/VocalStudioView';
 import { defaultMasterSettings } from './lib/autoMix';
 import { defaultFxBusSettings } from './lib/fx';
 import { SetupView } from './components/SetupView';
@@ -221,7 +223,7 @@ export default function App() {
 
   const [route, setRoute] = useState<ViewRoute>(() => {
     const v = new URLSearchParams(window.location.search).get('view');
-    const valid: ViewRoute[] = ['create', 'stems', 'lyrics', 'models', 'library', 'likes', 'training', 'setup'];
+    const valid: ViewRoute[] = ['create', 'vocal', 'stems', 'lyrics', 'models', 'library', 'likes', 'training', 'setup'];
     return valid.includes(v as ViewRoute) ? (v as ViewRoute) : 'create';
   });
   const [modelsSection, setModelsSection] = useState<SettingsSection>('all');
@@ -605,7 +607,7 @@ export default function App() {
 
   // Real stems only play in Stems Studio; elsewhere the full mix plays.
   useEffect(() => {
-    audioEngine.setStemMode(route === 'stems');
+    audioEngine.setStemMode(route === 'stems' || route === 'vocal');
   }, [route]);
 
   // Decode real waveform peaks for the active track once its audio exists.
@@ -1680,6 +1682,26 @@ export default function App() {
     [activeJob, activeTrack, activeModel, apiConfig, params, vramGb, currentTime, chordByTrack, chordProgression]
   );
 
+  const handleSongMapChange = useCallback((map: StudioTrack['songMap']) => {
+    setTracks((prev) => prev.map((t) => (t.id === activeTrack.id ? { ...t, songMap: map } : t)));
+  }, [activeTrack.id]);
+
+  const handleGenerateVocal = useCallback(async (prompt: string, lyrics: string): Promise<string> => {
+    if (lyrics.trim()) {
+      setTracks((prev) => prev.map((t) => (t.id === activeTrack.id ? { ...t, lyrics, instrumental: false } : t)));
+    }
+    const result = await handleRunStemChatCommand(
+      {
+        kind: 'gpu', task: 'lego',
+        instruments: [{ trackClass: 'vocals', promptName: 'lead vocal', labelFa: 'Vocals', labelEn: 'Vocals', mapped: false }],
+        stylePrompt: prompt, styleLabels: ['Vocals'], timingNote: false,
+        regenerate: false, raw: 'generate vocal from song map', lang: 'en',
+      },
+      () => undefined
+    );
+    return result.message;
+  }, [handleRunStemChatCommand, activeTrack.id]);
+
   /**
    * Stem tool buttons run IN PLACE through the same runner as Stem Chat.
    * Previously they only prepared a Create form and waited for a second
@@ -2105,6 +2127,7 @@ export default function App() {
 
   const navLinks: { id: ViewRoute; label: string; icon: React.ReactNode }[] = [
     { id: 'create', label: 'Create', icon: <Sparkles className="w-4 h-4" /> },
+    { id: 'vocal', label: 'Vocal Studio', icon: <Mic className="w-4 h-4" /> },
     { id: 'stems', label: 'Stems Studio', icon: <Layers className="w-4 h-4" /> },
     { id: 'lyrics', label: 'Lyrics Lab', icon: <FileText className="w-4 h-4" /> },
     { id: 'models', label: 'Models', icon: <Cpu className="w-4 h-4" /> },
@@ -2446,6 +2469,27 @@ export default function App() {
                 onNotify={notify}
                 chordProgression={chordProgression}
                 onChordProgressionChange={setChordProgression}
+              />
+            )}
+
+            {route === 'vocal' && (
+              <VocalStudioView
+                track={activeTrack}
+                tracks={tracks}
+                onSelectTrack={(t) => { setActiveTrackId(t.id); setCurrentTime(0); }}
+                songMap={activeTrack.songMap}
+                onSongMapChange={handleSongMapChange}
+                onUpdateStems={handleUpdateStems}
+                fxBus={fxBusByTrack[activeTrack.id] || defaultFxBusSettings()}
+                onFxBusChange={(settings) => setFxBusByTrack((prev) => ({ ...prev, [activeTrack.id]: settings }))}
+                master={masterByTrack[activeTrack.id] || defaultMasterSettings()}
+                onMasterChange={(settings) => setMasterByTrack((prev) => ({ ...prev, [activeTrack.id]: settings }))}
+                onImportVocalFile={(f) => handleImportAudioFile(f, true)}
+                onGenerateVocal={handleGenerateVocal}
+                onExportMix={() => void handleExportMix(true)}
+                onNavigate={(route) => setRoute(route)}
+                onNotify={notify}
+                apiStatus={apiConfig.status}
               />
             )}
 
