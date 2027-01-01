@@ -37,9 +37,12 @@ interface PosterPanelProps {
   musicJobRunning?: boolean;
   /** Report poster generation so music jobs can be blocked meanwhile. */
   onPosterRunningChange?: (running: boolean) => void;
+  /** Auto poster after music finishes (default on). */
+  autoPoster?: boolean;
+  onAutoPosterChange?: (enabled: boolean) => void;
 }
 
-function drawPoster(
+export function drawPoster(
   canvas: HTMLCanvasElement,
   opts: {
     title: string;
@@ -131,7 +134,7 @@ function drawPoster(
   }
 }
 
-export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCover, onNotify, musicJobRunning = false, onPosterRunningChange }) => {
+export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCover, onNotify, musicJobRunning = false, onPosterRunningChange, autoPoster = true, onAutoPosterChange }) => {
   const [title, setTitle] = useState(track.title);
   const [artist, setArtist] = useState('');
   const [template, setTemplate] = useState<PosterTemplateId>('wave');
@@ -278,6 +281,14 @@ export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCo
         <h3 className="text-sm font-semibold text-white">Poster / Cover</h3>
         <p className="text-[#94949D] mt-0.5">
           Template poster works now, no model. AI art is optional and downloads only when you press download.
+        </p>
+        <label className="mt-2 flex items-center gap-2 text-white font-medium cursor-pointer">
+          <input type="checkbox" checked={autoPoster}
+            onChange={(e) => onAutoPosterChange?.(e.target.checked)} />
+          Auto poster after music finishes
+        </label>
+        <p className="text-[#94949D] mt-0.5">
+          Music first, then the poster is made from the song's title, lyrics, genre, mood, BPM and key, then the poster model shuts off completely (VRAM back to 0). If the AI model is not downloaded, a template poster is made instead — it never auto-downloads.
         </p>
       </div>
 

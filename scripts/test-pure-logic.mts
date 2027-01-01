@@ -1748,6 +1748,24 @@ assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
   assert.deepEqual(poster.capPosterAiSize(3000, 3000), { width: 768, height: 768 });
   assert.deepEqual(poster.capPosterAiSize(512, 896), { width: 440, height: 768 });
   assert.deepEqual(poster.capPosterAiSize(768, 432), { width: 768, height: 432 });
+  // Auto-poster sequencing: music first, poster after, then shut off.
+  assert.deepEqual([...poster.AUTO_POSTER_STAGES],
+    ['Generating music', 'Music done', 'Making poster', 'Poster done']);
+  assert.equal(poster.autoPosterPlan({ enabled: true, modelDownloaded: true, musicStatus: 'running' }).run, false);
+  assert.equal(poster.autoPosterPlan({ enabled: true, modelDownloaded: true, musicStatus: 'failed' }).run, false);
+  assert.equal(poster.autoPosterPlan({ enabled: true, modelDownloaded: true, musicStatus: 'cancelled' }).run, false);
+  assert.equal(poster.autoPosterPlan({ enabled: false, modelDownloaded: true, musicStatus: 'completed' }).run, false);
+  assert.equal(poster.autoPosterPlan({ enabled: true, modelDownloaded: true, musicStatus: 'completed' }).mode, 'ai');
+  const templatePlan = poster.autoPosterPlan({ enabled: true, modelDownloaded: false, musicStatus: 'completed' });
+  assert.equal(templatePlan.mode, 'template');
+  assert.match(templatePlan.reason, /never auto-downloaded/);
+  const autoPrompt = poster.buildAutoPosterPrompt({
+    title: 'Rain', genre: 'Lo-Fi', mood: 'Melancholic', themes: ['Night'],
+    lyrics: '[Verse] rain on the window', bpm: 82, keyScale: 'A minor',
+  });
+  assert.match(autoPrompt, /82 BPM/);
+  assert.match(autoPrompt, /A minor/);
+  assert.match(autoPrompt, /rain on the window/);
 }
 
 console.log('pure-logic tests: all passed');

@@ -76,6 +76,8 @@ import {
   saveBinaryFile,
   saveProjectAs,
   saveUiState,
+  cancelActiveOperation,
+  generatePosterImage,
   writeProjectFile,
   writeSessionMarker,
 } from './lib/tauriBridge';
@@ -125,8 +127,11 @@ import { ModelsView, type SettingsSection } from './components/ModelsView';
 import { PedItxLogo } from './components/PedItxLogo';
 import { StemsStudioView } from './components/StemsStudioView';
 import { VocalStudioView } from './components/VocalStudioView';
-import { PosterPanel } from './components/PosterPanel';
-import { gpuJobDecision } from './lib/poster';
+import { PosterPanel, drawPoster } from './components/PosterPanel';
+import {
+  POSTER_MODEL, POSTER_NEGATIVE_PROMPT, autoPosterPlan, buildAutoPosterPrompt,
+  gpuJobDecision, paletteFor,
+} from './lib/poster';
 import { defaultMasterSettings } from './lib/autoMix';
 import { defaultFxBusSettings } from './lib/fx';
 import { SetupView } from './components/SetupView';
@@ -387,6 +392,10 @@ export default function App() {
   const [posterRunning, setPosterRunning] = useState(false);
   const posterRunningRef = useRef(false);
   posterRunningRef.current = posterRunning;
+  const [autoPoster, setAutoPoster] = useState(true);
+  const autoPosterRef = useRef(true);
+  autoPosterRef.current = autoPoster;
+  const posterJobIdRef = useRef<string | null>(null);
   const [finishedJob, setFinishedJob] = useState<ActiveJob | null>(null);
   const [highlightStemIds, setHighlightStemIds] = useState<string[]>([]);
   const cancelledJobsRef = useRef<Set<string>>(new Set());
@@ -394,6 +403,8 @@ export default function App() {
   activeJobRef.current = activeJob;
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const modelsRef = useRef(models);
+  modelsRef.current = models;
   const activeTrackIdRef = useRef(activeTrackId);
   activeTrackIdRef.current = activeTrackId;
   const handlePlayTrackRef = useRef<(track: StudioTrack) => void>(() => undefined);
@@ -756,6 +767,19 @@ export default function App() {
   const handleCancelActiveJob = useCallback(() => {
     const job = activeJobRef.current;
     if (!job) return;
+    if (posterJobIdRef.current === job.id) {
+      // Cancelling the poster never affects the finished song.
+      void cancelActiveOperation().catch(() => undefined);
+      posterJobIdRef.current = null;
+      setPosterRunning(false);
+      setActiveJob(null);
+      setFinishedJob({
+        ...job, status: 'cancelled', stage: 'Poster cancelled — your song is untouched',
+        message: 'Poster cancelled. The finished song stays exactly as it was; the poster process shuts off.',
+      });
+      notify('Poster cancelled. Your song is untouched.');
+      return;
+    }
     cancelledJobsRef.current.add(job.id);
     setActiveJob(null);
     setFinishedJob({
@@ -1324,6 +1348,91 @@ export default function App() {
     [notify]
   );
 
+  /**
+   * Auto poster, PeDram's exact sequence: music finishes first, then the
+   * poster is made from the song's info, then the poster process shuts
+   * off completely (VRAM 0). Failure/cancel never affects the song.
+   */
+  const runAutoPoster = useCallback(async (track: StudioTrack) => {
+    const modelDownloaded = Boolean(modelsRef.current.find((m) => m.id === POSTER_MODEL.id)?.downloaded);
+    const plan = autoPosterPlan({
+      enabled: autoPosterRef.current, modelDownloaded, musicStatus: 'completed',
+    });
+    if (!plan.run) return;
+    const jobId = `poster-${Date.now()}`;
+    posterJobIdRef.current = jobId;
+    const baseJob: ActiveJob = {
+      id: jobId, title: track.title, taskType: 'text2music', status: 'generating',
+      progress: 0, progressReal: null, stage: 'Music done — making poster',
+      modelId: plan.mode === 'ai' ? POSTER_MODEL.id : 'template',
+      promptSummary: `${track.genre} · ${track.mood} · ${track.bpm} BPM · ${track.keyScale}`,
+      message: plan.reason, startedAt: Date.now(), resultTrackId: track.id,
+    };
+    setActiveJob(baseJob);
+    try {
+      let coverUrl: string;
+      if (plan.mode === 'ai') {
+        setPosterRunning(true);
+        const res = await generatePosterImage({
+          prompt: buildAutoPosterPrompt({
+            title: track.title, genre: track.genre, mood: track.mood,
+            themes: track.themes || [], lyrics: track.lyrics || '',
+            bpm: track.bpm, keyScale: track.keyScale,
+          }),
+          negativePrompt: POSTER_NEGATIVE_PROMPT, width: 768, height: 768, seed: -1,
+        });
+        setPosterRunning(false); // process exited: VRAM back to 0
+        if (posterJobIdRef.current !== jobId) return; // cancelled meanwhile
+        if (!res.ok || !res.bytes) throw new Error(res.message);
+        const url = URL.createObjectURL(new Blob([res.bytes], { type: 'image/png' }));
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const i = new Image();
+          i.onload = () => resolve(i);
+          i.onerror = () => reject(new Error('Generated poster image could not be decoded.'));
+          i.src = url;
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = 1200; canvas.height = 1200;
+        drawPoster(canvas, {
+          title: track.title, artist: '', template: 'wave',
+          palette: paletteFor(track.genre, track.mood),
+          peaks: track.waveform || [], aiImage: img,
+        });
+        coverUrl = canvas.toDataURL('image/jpeg', 0.9);
+      } else {
+        const canvas = document.createElement('canvas');
+        canvas.width = 1200; canvas.height = 1200;
+        drawPoster(canvas, {
+          title: track.title, artist: '', template: 'wave',
+          palette: paletteFor(track.genre, track.mood),
+          peaks: track.waveform || [], aiImage: null,
+        });
+        coverUrl = canvas.toDataURL('image/jpeg', 0.9);
+      }
+      if (posterJobIdRef.current !== jobId) return;
+      setTracks((prev) => prev.map((t) => (t.id === track.id ? { ...t, coverUrl } : t)));
+      posterJobIdRef.current = null;
+      setActiveJob(null);
+      setFinishedJob({
+        ...baseJob, status: 'completed', stage: 'Poster done — cover set on your song',
+        message: plan.mode === 'ai'
+          ? 'Poster made from the song info and set as cover. The poster model has shut off completely (VRAM 0).'
+          : 'Template poster made from the song info and set as cover. Download Poster AI in Studio → Poster for AI art.',
+      });
+      notify('Poster done — cover set on your song.');
+    } catch (err) {
+      setPosterRunning(false);
+      if (posterJobIdRef.current !== jobId) return; // cancelled; song untouched
+      posterJobIdRef.current = null;
+      setActiveJob(null);
+      setFinishedJob({
+        ...baseJob, status: 'completed', stage: 'Music done — poster failed, song is fine',
+        message: `Poster failed (${err instanceof Error ? err.message : String(err)}). Your finished song is untouched; regenerate the poster manually in Studio → Poster.`,
+      });
+      notify('Poster failed, but your song is fine. Regenerate it in Studio → Poster.');
+    }
+  }, [notify]);
+
   const handleGenerate = useCallback(async () => {
     const decision = gpuJobDecision('music', {
       musicRunning: Boolean(activeJobRef.current),
@@ -1573,6 +1682,8 @@ export default function App() {
             );
             setActiveJob(null);
             notify(`Generated ${generated.length} track(s) via ACE-Step API.`);
+            // Music is done first; only now may the poster start.
+            void runAutoPoster(generated[0]);
             return;
           }
         }
@@ -1589,7 +1700,7 @@ export default function App() {
     setActiveJob(null);
     setRoute('setup');
     notify('Local ACE-Step engine is not running. Start it from Setup & Control.');
-  }, [songTitle, params, apiConfig, activeModel, activeLmModel.id, activeTrack, vramGb, notify, chordProgression, sleepUnlessCancelled, throwIfCancelled, jobCancelled]);
+  }, [songTitle, params, apiConfig, activeModel, activeLmModel.id, activeTrack, vramGb, notify, chordProgression, sleepUnlessCancelled, throwIfCancelled, jobCancelled, runAutoPoster]);
 
   /**
    * Run a confirmed Stem Chat GPU command in place (no trip to Create).
@@ -2742,6 +2853,8 @@ export default function App() {
                     vramGb={vramGb}
                     musicJobRunning={Boolean(activeJob)}
                     onPosterRunningChange={setPosterRunning}
+                    autoPoster={autoPoster}
+                    onAutoPosterChange={setAutoPoster}
                     onSetCover={(dataUrl) =>
                       setTracks((prev) =>
                         prev.map((t) => (t.id === activeTrack.id ? { ...t, coverUrl: dataUrl } : t))

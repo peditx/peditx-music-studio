@@ -238,3 +238,48 @@ export function capPosterAiSize(width: number, height: number): { width: number;
   const snap = (v: number) => Math.max(256, Math.min(768, Math.round((v * scale) / 8) * 8));
   return { width: snap(width), height: snap(height) };
 }
+
+/**
+ * Auto-poster sequencing (PeDram's exact flow): music generation finishes
+ * FIRST, then the poster is made from the finished song's own info, then
+ * the poster process shuts off completely (VRAM back to 0). The poster
+ * never runs during music, never auto-downloads, and its failure/cancel
+ * never affects the finished song.
+ */
+export const AUTO_POSTER_STAGES = [
+  'Generating music',
+  'Music done',
+  'Making poster',
+  'Poster done',
+] as const;
+
+export function autoPosterPlan(input: {
+  enabled: boolean;
+  modelDownloaded: boolean;
+  musicStatus: 'running' | 'completed' | 'failed' | 'cancelled';
+}): { run: boolean; mode: 'ai' | 'template' | 'none'; reason: string } {
+  if (!input.enabled) return { run: false, mode: 'none', reason: 'Auto poster is off.' };
+  if (input.musicStatus !== 'completed') {
+    return { run: false, mode: 'none', reason: 'Poster starts only after music generation finishes.' };
+  }
+  if (input.modelDownloaded) {
+    return { run: true, mode: 'ai', reason: 'Poster AI model is downloaded; it starts now and shuts off after.' };
+  }
+  return {
+    run: true,
+    mode: 'template',
+    reason: 'Poster AI model is not downloaded (never auto-downloaded); a template poster is made instead.',
+  };
+}
+
+/** Prompt from the finished song's info: title/lyrics/genre/mood/BPM/key. */
+export function buildAutoPosterPrompt(track: {
+  title: string; genre: string; mood: string; themes: string[];
+  lyrics: string; bpm: number; keyScale: string;
+}): string {
+  const base = buildPosterPrompt({
+    title: track.title, genre: track.genre, mood: track.mood,
+    themes: track.themes, lyrics: track.lyrics,
+  });
+  return `${base}, ${track.bpm} BPM energy, key of ${track.keyScale}`;
+}
