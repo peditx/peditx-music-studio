@@ -148,6 +148,7 @@ export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCo
   const [busy, setBusy] = useState<'download' | 'generate' | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState('');
+  const [posterStatus, setPosterStatus] = useState('Template preview is live below — press Make poster now to save it and set it as cover.');
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const palette = useMemo(() => paletteFor(track.genre, track.mood), [track.genre, track.mood]);
   const size = posterSize(sizeId);
@@ -206,10 +207,12 @@ export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCo
     const blob = await new Promise<Blob | null>((res) =>
       canvas.toBlob(res, format === 'png' ? 'image/png' : 'image/jpeg', 0.92)
     );
-    if (!blob) { onNotify('Poster render failed.'); return; }
+    if (!blob) { setError('Poster render failed: canvas produced no image bytes.'); onNotify('Poster render failed.'); return; }
+    setPosterStatus(`Poster rendered: ${size.width}x${size.height} ${format.toUpperCase()}, ${Math.round(blob.size/1024)} KB. Saving…`);
     const filename = posterFileName(title || track.title, sizeId, format);
     if (isDesktopRuntime()) {
-      const saved = await saveBinaryFile(filename, await blob.arrayBuffer()).catch(() => null);
+      const saved = await saveBinaryFile(filename, await blob.arrayBuffer()).catch((e) => { setError(`Poster save failed: ${e instanceof Error ? e.message : String(e)}`); return null; });
+      setPosterStatus(saved ? `Poster saved to ${saved}` : 'Poster export cancelled — preview above is still your poster.');
       onNotify(saved ? `Poster saved to ${saved}` : 'Poster export cancelled.');
     } else {
       const url = URL.createObjectURL(blob);
@@ -296,6 +299,7 @@ export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCo
         </p>
       </div>
 
+      <p role="status" className="rounded-md border border-white/[0.12] bg-white/[0.04] px-3 py-2 text-[#E4E4E7]">{posterStatus}</p>
       <canvas ref={canvasRef} className="w-full rounded-lg border border-white/[0.1]" aria-label="Poster preview" />
 
       <div className="grid grid-cols-2 gap-3">
@@ -338,6 +342,10 @@ export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCo
       </div>
 
       <div className="flex flex-wrap gap-2">
+        <button type="button" onClick={() => { setAsCover(); void exportPoster(); }}
+          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#67CE9A] hover:bg-[#7fe0ab] text-black font-bold">
+          <Sparkles className="w-3.5 h-3.5" /> Make poster now
+        </button>
         <button type="button" onClick={() => void exportPoster()}
           className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#F4F4F5] hover:bg-white text-[#09090B] font-semibold">
           <Download className="w-3.5 h-3.5" /> Export poster

@@ -98,17 +98,22 @@ export function buildReleaseTaskPayload(
   ].filter(Boolean);
 
   const isSimple = params.creationMode === 'simple' && params.taskType === 'text2music';
+  // Lyrics present => vocal MUST be generated. A stale instrumental flag
+  // (preset/sample/old state) must never silently kill the singer.
+  const hasLyrics = Boolean(params.lyrics?.trim()) && params.lyrics.trim() !== '[Instrumental]';
+  const instrumental = hasLyrics ? false : params.instrumental;
 
   // Chord progression = text guidance in prompt/caption. ACE-Step has
   // no chord-conditioning input, so this steers harmony, never guarantees it.
   const chordMeta = { keyScale: params.keyScale, bpm: params.bpm };
   const payload: AceReleaseTaskPayload = {
     prompt: injectChordGuidance(
-      isSimple ? params.simpleDescription.trim() : styleParts.join(', '),
+      (isSimple ? params.simpleDescription.trim() : styleParts.join(', ')) +
+        (hasLyrics ? ', lead vocal singing the lyrics clearly, expressive singer' : ''),
       params.chordProgression,
       chordMeta
     ),
-    lyrics: params.instrumental ? '[Instrumental]' : params.lyrics,
+    lyrics: instrumental ? '[Instrumental]' : params.lyrics,
     thinking: params.thinking,
     bpm: params.bpm,
     key_scale: params.keyScale.replace(/\b(Major|Minor)\b/, (m) => m.toLowerCase()),
@@ -127,7 +132,7 @@ export function buildReleaseTaskPayload(
     lm_top_p: params.lmTopP,
     lm_cfg_scale: params.lmCfgScale,
     audio_format: params.audioFormat,
-    instrumental: params.instrumental,
+    instrumental,
     vocal_language: vocalLanguageCode(params.language),
     task_type: params.taskType,
     model: modelId,
@@ -459,4 +464,11 @@ export function localFormatLyrics(raw: string): string {
     chunks.push(`${label}\n${lines.slice(i, i + 4).join('\n')}`);
   }
   return chunks.join('\n\n');
+}
+
+/** Vocal decision for UI/tests: lyrics always win over instrumental flag. */
+export function vocalDecision(params: Pick<GenerationParams,'lyrics'|'instrumental'|'language'>) {
+  const hasLyrics = Boolean(params.lyrics?.trim()) && params.lyrics.trim() !== '[Instrumental]';
+  return { hasLyrics, instrumental: hasLyrics ? false : params.instrumental,
+    status: hasLyrics ? `Vocal ON — singing lyrics (${params.language})` : params.instrumental ? 'Instrumental only (no lyrics)' : 'No lyrics — model may improvise vocal' };
 }

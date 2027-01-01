@@ -2358,3 +2358,50 @@ console.log('pure-logic tests: all passed');
   assert.equal(tf.deriveTrainingFlow({ ...base, hasProfile: true, samples: 10, minutes: 30, readinessPercent: 80, connected: true, trained: true, hasEval: true }).current.id, 6);
   console.log('Auto-detect retry + Training flow steps 1-6 OK');
 }
+
+// ─── Build #23 feedback: waveform/state/poster/nav regressions ──────────
+{
+  const fs = await import('node:fs');
+  const rust = fs.readFileSync('src-tauri/src/lib.rs', 'utf8');
+  // Waveform root cause: blocking reqwest inside async command panics.
+  assert.ok(rust.includes('spawn_blocking(move || ace_fetch_binary_inner'));
+  assert.ok(rust.includes('spawn_blocking(move || ace_request_multipart_inner'));
+  assert.ok(!rust.includes('#[tauri::command]\nfn ace_fetch_binary_inner'));
+  // State memory: atomic write + .bak fallback load.
+  assert.ok(rust.includes('json.bak') && rust.includes('json.tmp') && rust.includes('fs::rename'));
+  const app = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.ok(app.includes('parsed.route') && app.includes('studioDockTab,') && app.includes('autoPoster,'));
+  assert.ok(app.includes('lastFetchDiagnostic'));
+  const poster = fs.readFileSync('src/components/PosterPanel.tsx', 'utf8');
+  assert.ok(poster.includes('Make poster now') && poster.includes('posterStatus'));
+  const rvc = fs.readFileSync('src/components/RvcPanel.tsx', 'utf8');
+  assert.ok(rvc.includes('Voice training, step by step'));
+  // Peaks persist with track through migration (backend state irrelevant).
+  const tm = await import('../src/lib/trackMigration.ts');
+  const kept = tm.sanitizeSavedTracks([{ id: 't1', title: 'Untitled Track V2', source: 'api', audioUrl: 'http://127.0.0.1:8001/v1/audio?path=x.wav', waveform: [0.1, 0.9, 0.4], waveformReal: true, stems: [] } as never]);
+  assert.deepEqual(kept[0].waveform, [0.1, 0.9, 0.4]);
+  console.log('Build23 regressions: waveform spawn_blocking, atomic state+bak, route persist, poster/rvc visible OK');
+}
+{
+  const fs = await import('node:fs');
+  const stems = fs.readFileSync('src/components/StemsStudioView.tsx','utf8');
+  assert.ok(stems.includes('Main track') && stems.includes('Decoding main-track waveform'));
+  const app = fs.readFileSync('src/App.tsx','utf8');
+  assert.ok(app.includes('not a general chatbot')); // migration filter present
+  const ace = await import('../src/lib/aceApi.ts');
+  const d = ace.vocalDecision({ lyrics: 'سلام دنیا', instrumental: true, language: 'Persian' });
+  assert.equal(d.instrumental, false); assert.ok(d.status.includes('Vocal ON'));
+  assert.equal(ace.vocalDecision({ lyrics: '', instrumental: true, language: 'Persian' }).instrumental, true);
+  const sc = await import('../src/lib/stemChat.ts');
+  const parsed = JSON.stringify(sc.parseStemChatCommand ? sc.parseStemChatCommand('make strings') : sc);
+  assert.ok(/strings/i.test(parsed), parsed.slice(0,200));
+  console.log('Main lane + canned-chat migration + vocal-on + make-strings parse OK');
+}
+{
+  const fs = await import('node:fs');
+  const rust = fs.readFileSync('src-tauri/src/lib.rs','utf8');
+  assert.ok(rust.includes('load_saved_checkpoints_dir') && rust.includes('has_weights'));
+  const app = fs.readFileSync('src/App.tsx','utf8');
+  assert.ok(app.includes('downloaded_models') && app.includes('onDisk.has(m.id)'));
+  console.log('Inventory from disk across reinstall OK');
+}

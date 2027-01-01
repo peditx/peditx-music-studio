@@ -109,6 +109,7 @@ import { AUTOTUNE_PRESETS, type AutoTuneSettings } from '../lib/autoTune';
 import { instantiateVocalPreset, VOCAL_PRESETS } from '../lib/vocalPresets';
 import { analyzeTrackSongMap, runMakeItFit, runHarmoniesOnly, DEFAULT_VOCAL_OPTIONS } from '../lib/vocalStudioRender';
 import { decodePeaks, downsamplePeaks } from '../lib/waveform';
+import { WaveformBar } from './WaveformBar';
 import { songMapKeyLabel } from '../lib/vocalStudio';
 
 interface StemsStudioViewProps {
@@ -1693,7 +1694,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
           {/* Track Headers Column */}
           <div className="w-[196px] sm:w-[216px] shrink-0 bg-[#111113] border-r border-white/[0.08] flex flex-col overflow-y-auto">
             <div className="h-7 px-3 flex items-center justify-between border-b border-white/[0.08] text-[11px] font-medium text-[#71717A] shrink-0">
-              <span>{activeTrack.stems.length} Stems</span>
+              <span>{activeTrack.audioUrl ? 'Main track + ' : ''}{activeTrack.stems.length} Stems</span>
               <button
                 type="button"
                 onClick={() => setAddingTrack((v) => !v)}
@@ -1704,6 +1705,13 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
               </button>
             </div>
 
+            {activeTrack.audioUrl && (
+              <div className="h-[76px] px-3 py-2 border-b border-[#67CE9A]/30 bg-[#67CE9A]/[0.06] flex flex-col justify-center shrink-0">
+                <div className="text-xs font-bold text-white truncate">Main track</div>
+                <div className="text-[10px] text-[#A1A1AA] truncate">{activeTrack.title} · full song</div>
+                <div className="text-[10px] text-[#67CE9A]">{isPlaying ? 'Playing' : 'Ready'} · waveform {activeTrack.waveform?.length ? 'ready' : 'decoding…'}</div>
+              </div>
+            )}
             {activeTrack.stems.map((stem) => {
               const selected = stem.id === selectedStem?.id;
               const silenced = stem.muted || (anySolo && !stem.solo);
@@ -1917,6 +1925,13 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
                       width: Math.max(2, (selection.end - selection.start) * pxPerSec),
                     }}
                   />
+                )}
+                {activeTrack.audioUrl && (
+                  <div className="h-[76px] border-b border-[#67CE9A]/30 relative bg-[#67CE9A]/[0.04] px-2 py-2" style={{ width: timelineWidth }}>
+                    <WaveformBar peaks={activeTrack.waveform || []} progress={progressRatio} height={60} barCount={220}
+                      onSeek={(r) => onSeek(r * (activeTrack.duration || 0))} variant="hero" />
+                    {!activeTrack.waveform?.length && <span className="absolute inset-0 flex items-center justify-center text-[11px] text-white/70">Decoding main-track waveform…</span>}
+                  </div>
                 )}
                 {activeTrack.stems.map((stem) => {
                   const silenced = stem.muted || (anySolo && !stem.solo);

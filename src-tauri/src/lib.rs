@@ -412,17 +412,28 @@ fn ui_state_path() -> PathBuf {
 
 #[tauri::command]
 fn load_ui_state() -> Option<String> {
-    fs::read_to_string(ui_state_path()).ok()
+    // Primary, then last-known-good backup: a torn write must never
+    // make the app forget projects/tracks/settings/chat.
+    for path in [ui_state_path(), ui_state_path().with_extension("json.bak")] {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if serde_json::from_str::<Value>(&raw).is_ok() { return Some(raw); }
+        }
+    }
+    None
 }
 
 #[tauri::command]
 fn save_ui_state(content: String) -> Result<(), String> {
     // Validate JSON so a corrupt write can never replace a good state file.
     let _: Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
-    if let Some(parent) = ui_state_path().parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    fs::write(ui_state_path(), content).map_err(|e| e.to_string())
+    let path = ui_state_path();
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    // Atomic replace + backup: concurrent/rapid saves and reinstall-over
+    // can no longer truncate the only copy of the user's memory.
+    if path.exists() { let _ = fs::copy(&path, path.with_extension("json.bak")); }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &content).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 // ---- Phase 1: named projects, autosave, audio import ----
@@ -1734,6 +1745,7 @@ fn checkpoints_root(state: &EngineState) -> PathBuf {
         .lock()
         .ok()
         .and_then(|d| d.clone())
+        .or_else(load_saved_checkpoints_dir)
         .unwrap_or_else(|| state.ace_dir().join("checkpoints"))
 }
 
@@ -1756,15 +1768,20 @@ fn checkpoint_dir_ready(dir: &Path) -> bool {
     if dir.join("config.json").is_file() {
         return true;
     }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            if name.ends_with(".safetensors") || name.ends_with(".bin") {
-                return true;
+    fn has_weights(dir: &Path, depth: u8) -> bool {
+        if depth > 3 { return false; }
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                if name.ends_with(".safetensors") || name.ends_with(".bin") || name.ends_with(".gguf") {
+                    return true;
+                }
+                if e.path().is_dir() && has_weights(&e.path(), depth + 1) { return true; }
             }
         }
+        false
     }
-    false
+    has_weights(dir, 0)
 }
 
 /// Model ids actually present on disk (works while the service is stopped,
@@ -2214,6 +2231,7 @@ fn start_child(state: &EngineState) -> Result<(), String> {
         .lock()
         .ok()
         .and_then(|d| d.clone())
+        .or_else(load_saved_checkpoints_dir)
         .unwrap_or_else(|| state.ace_dir().join("checkpoints"));
     let _ = fs::create_dir_all(&checkpoints);
     cmd.env("ACESTEP_CHECKPOINTS_DIR", &checkpoints);
@@ -4244,8 +4262,7 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 /// Multipart upload through Rust. The WebView origin on Windows is
 /// http://tauri.localhost, which the ACE-Step CORS allowlist rejects, so
 /// cover/repaint uploads from the frontend fetch() would always fail.
-#[tauri::command]
-async fn ace_request_multipart(
+fn ace_request_multipart_inner(
     path: String,
     fields: Vec<(String, String)>,
     files: Vec<MultipartFile>,
@@ -4279,6 +4296,15 @@ async fn ace_request_multipart(
     Ok(json!({ "ok": status >= 200 && status < 300, "status": status, "data": data }))
 }
 
+#[tauri::command]
+async fn ace_request_multipart(path: String, fields: Vec<(String, String)>, files: Vec<MultipartFile>, base_url: Option<String>) -> Result<Value, String> {
+    // reqwest::blocking panics inside the async runtime; run it on a
+    // blocking thread. This was why waveform bytes never arrived while
+    // direct <audio> playback worked.
+    tauri::async_runtime::spawn_blocking(move || ace_request_multipart_inner(path, fields, files, base_url))
+        .await.map_err(|e| e.to_string())?
+}
+
 fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
@@ -4309,8 +4335,7 @@ fn base64_encode(data: &[u8]) -> String {
 /// real bytes; fetching them from the WebView hits the ACE-Step CORS
 /// allowlist (tauri.localhost is not allowed) and a plain <audio> element
 /// cannot be routed through WebAudio or decoded for a true waveform.
-#[tauri::command]
-async fn ace_fetch_binary(
+fn ace_fetch_binary_inner(
     path: String,
     base_url: Option<String>,
     api_key: Option<String>,
@@ -4350,6 +4375,12 @@ async fn ace_fetch_binary(
         "data_base64": base64_encode(&bytes),
         "content_type": content_type,
     }))
+}
+
+#[tauri::command]
+async fn ace_fetch_binary(path: String, base_url: Option<String>, api_key: Option<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || ace_fetch_binary_inner(path, base_url, api_key))
+        .await.map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

@@ -546,6 +546,13 @@ export const RvcPanel: React.FC<Props> = (props) => {
       </div>
 
       <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3 space-y-2">
+        <div role="status" className="rounded-lg border border-white/10 bg-white/[0.03] p-3 text-[11px] leading-relaxed">
+          <b>Voice training, step by step:</b>{' '}
+          1) Choose Singing or Speaking (never mixed) → 2) pick category + samples from a vocal lane →
+          3) Export dataset package ({datasetPaths.length} sample(s) ready) → 4) Hand to RVC &amp; train there
+          {detect?.ready ? '' : ' (first pick the RVC folder above)'} → 5) clone returns here by name for conversion + makeup.
+          {trainingStatus ? <span className="block mt-1 text-[#67CE9A]">{trainingStatus}</span> : null}
+        </div>
         <h4 className="text-xs font-bold flex items-center gap-1.5"><Package className="w-3.5 h-3.5" /> Voice dataset → train clone in RVC</h4>
         <p className="text-[11px] text-zinc-500">
           Record/import categorized samples here; the package is handed to RVC, which owns

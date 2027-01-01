@@ -177,6 +177,9 @@ interface SavedState {
   activeTrackId?: string;
   rvcInstallDir?: string | null;
   nimEndpoint?: string;
+  route?: ViewRoute;
+  studioDockTab?: StudioDockTab;
+  autoPoster?: boolean;
 }
 
 function loadSavedState(): SavedState {
@@ -491,7 +494,12 @@ export default function App() {
           }
           if (parsed.models?.length) setModels(sanitizeSavedModels(parsed.models) as AceModelSpec[]);
           setLoras(sanitizeSavedLoras(parsed.loras));
-          if (parsed.stemChats) setStemChats(pruneTrackRecords(parsed.stemChats, cleanTracks));
+          if (parsed.stemChats) {
+            // Migrate away old canned bot replies persisted by earlier builds.
+            const cleaned = Object.fromEntries(Object.entries(parsed.stemChats).map(([k, msgs]) =>
+              [k, (msgs as {text?:string}[]).filter((m) => !/not a general chatbot/i.test(m.text || ''))]));
+            setStemChats(pruneTrackRecords(cleaned as typeof parsed.stemChats, cleanTracks));
+          }
           if (parsed.masterByTrack) {
             setMasterByTrack(pruneTrackRecords(parsed.masterByTrack, cleanTracks));
           }
@@ -518,6 +526,10 @@ export default function App() {
             lastManualSaveAtRef.current = parsed.lastManualSaveAtMs;
           }
           if (parsed.setupWizardSeen) setSetupWizardSeen(true);
+          // Stay where the user was: never surprise-jump to Create on launch.
+          if (parsed.route && !new URLSearchParams(window.location.search).get('view')) setRoute(parsed.route);
+          if (parsed.studioDockTab) setStudioDockTab(parsed.studioDockTab);
+          if (parsed.autoPoster !== undefined) setAutoPoster(parsed.autoPoster);
           if (seededOnly) {
             // Title/notes/lyrics were seeded from a bundled track; clear
             // them with it instead of leaving its content in the form.
@@ -569,7 +581,14 @@ export default function App() {
       return probeWithRetry(attempt + 1);
     };
     void probeWithRetry().then((probe) => {
-      if (!alive || !probe?.hardware.vram_gb) return;
+      if (!alive) return;
+      // Disk inventory is truth across reinstall: models already in
+      // checkpoints must never show NOT DOWNLOADED.
+      if (probe?.downloaded_models?.length) {
+        const onDisk = new Set(probe.downloaded_models);
+        setModels((prev) => prev.map((m) => onDisk.has(m.id) ? { ...m, downloaded: true } : m));
+      }
+      if (!probe?.hardware.vram_gb) return;
       const vram = probe.hardware.vram_gb;
       setVramGb(Math.round(vram * 10) / 10);
       const caps = gpuCapsForVram(vram);
@@ -632,10 +651,16 @@ export default function App() {
       activeTrackId,
       rvcInstallDir,
       nimEndpoint,
+      route,
+      studioDockTab,
+      autoPoster,
     };
     const raw = JSON.stringify(payload);
     if (isDesktopRuntime()) {
-      void saveUiState(raw).catch(() => undefined);
+      // Coalesce rapid saves; Rust writes atomically with a .bak fallback.
+      const w = window as unknown as { __peditxSaveTimer?: number };
+      if (w.__peditxSaveTimer) window.clearTimeout(w.__peditxSaveTimer);
+      w.__peditxSaveTimer = window.setTimeout(() => { void saveUiState(raw).catch(() => undefined); }, 400);
     } else {
       try {
         window.localStorage.setItem(STORAGE_KEY, raw);
@@ -643,7 +668,7 @@ export default function App() {
         // Ignore quota exceeded
       }
     }
-  }, [stateHydrated, tracks, models, loras, activeModelId, activeLmId, vramGb, apiConfig.baseUrl, apiConfig.enabled, stemChats, masterByTrack, fxBusByTrack, fxUserPresets, masterAutomationByTrack, chordProgression, chordByTrack, projectName, projectPath, projectCreatedAt, recentProjects, setupWizardSeen, songTitle, notes, params, effects, activeTrackId, rvcInstallDir, nimEndpoint]);
+  }, [stateHydrated, tracks, models, loras, activeModelId, activeLmId, vramGb, apiConfig.baseUrl, apiConfig.enabled, stemChats, masterByTrack, fxBusByTrack, fxUserPresets, masterAutomationByTrack, chordProgression, chordByTrack, projectName, projectPath, projectCreatedAt, recentProjects, setupWizardSeen, songTitle, notes, params, effects, activeTrackId, rvcInstallDir, nimEndpoint, route, studioDockTab, autoPoster]);
 
   // Master chain + FX buses follow the active track's saved settings.
   useEffect(() => {
@@ -710,7 +735,7 @@ export default function App() {
         const bytes = await audioEngine.fetchAudioBytes(track.audioUrl as string);
         if (!alive) return;
         if (!bytes) {
-          throw new Error('Could not fetch the audio bytes (backend stopped or file missing).');
+          throw new Error(`Could not fetch the audio bytes. Diagnostic: ${audioEngine.lastFetchDiagnostic || 'no fetch attempted'}. Playback may still work; press Retry waveform.`);
         }
         const { peaks, duration } = await decodePeaks(bytes, 512);
         if (!alive) return;

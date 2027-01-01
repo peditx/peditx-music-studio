@@ -392,13 +392,20 @@ class StudioAudioEngine {
     return url;
   }
 
+  /** Last byte-fetch diagnostic, shown in waveform errors for screenshots. */
+  public lastFetchDiagnostic = '';
   public async fetchAudioBytes(url: string): Promise<ArrayBuffer | null> {
+    const kind = url.startsWith('blob:') ? 'blob' : url.startsWith('local-file:') ? 'local-file' : 'backend-url';
     const resolved = await this.resolveAudioUrl(url);
+    const via = resolved.startsWith('blob:') ? 'rust-bytes->blob' : 'direct-url';
     try {
       const res = await fetch(resolved);
-      if (!res.ok) return null;
-      return await res.arrayBuffer();
-    } catch {
+      if (!res.ok) { this.lastFetchDiagnostic = `source=${kind} via=${via} http=${res.status}`; return null; }
+      const bytes = await res.arrayBuffer();
+      this.lastFetchDiagnostic = `source=${kind} via=${via} bytes=${bytes.byteLength}`;
+      return bytes.byteLength ? bytes : null;
+    } catch (err) {
+      this.lastFetchDiagnostic = `source=${kind} via=${via} error=${err instanceof Error ? err.message : String(err)}`;
       return null;
     }
   }
