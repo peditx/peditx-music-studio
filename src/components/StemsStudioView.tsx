@@ -156,6 +156,7 @@ interface StemsStudioViewProps {
   jobRunning: boolean;
   onCancelJob?: () => void;
   dockTab: StudioDockTab;
+  highlightStemIds?: string[];
   onDockTabChange: (tab: StudioDockTab) => void;
   vocalPanel: React.ReactNode;
   loop: boolean;
@@ -212,6 +213,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   jobRunning,
   onCancelJob,
   dockTab,
+  highlightStemIds,
   onDockTabChange,
   vocalPanel,
   loop,
@@ -1876,7 +1878,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
                           <div
                             key={clip.id}
                             onPointerDown={(e) => clipPointerDown(e, stem, clip, 'move')}
-                            className={`absolute top-2 bottom-2 rounded-md overflow-hidden border cursor-grab ${clip.muted ? 'opacity-40' : ''} ${isSelectedClip ? 'ring-2 ring-white/70' : ''}`}
+                            className={`absolute top-2 bottom-2 rounded-md overflow-hidden border cursor-grab ${clip.muted ? 'opacity-40' : ''} ${highlightStemIds?.includes(stem.id) ? 'ring-4 ring-[#30A46C] animate-pulse' : isSelectedClip ? 'ring-2 ring-white/70' : ''}`}
                             style={{
                               left,
                               width,

@@ -118,6 +118,7 @@ import type {
   ViewRoute,
 } from './types/studio';
 import { CreateView } from './components/CreateView';
+import { GenerationPanel } from './components/GenerationPanel';
 import { LibraryView } from './components/LibraryView';
 import { LyricsLabView } from './components/LyricsLabView';
 import { ModelsView, type SettingsSection } from './components/ModelsView';
@@ -374,6 +375,8 @@ export default function App() {
   const [metronome, setMetronome] = useState(false);
   const [mutedMaster, setMutedMaster] = useState(false);
   const [activeJob, setActiveJob] = useState<ActiveJob | null>(null);
+  const [finishedJob, setFinishedJob] = useState<ActiveJob | null>(null);
+  const [highlightStemIds, setHighlightStemIds] = useState<string[]>([]);
   const cancelledJobsRef = useRef<Set<string>>(new Set());
   const activeJobRef = useRef<ActiveJob | null>(null);
   activeJobRef.current = activeJob;
@@ -743,6 +746,11 @@ export default function App() {
     if (!job) return;
     cancelledJobsRef.current.add(job.id);
     setActiveJob(null);
+    setFinishedJob({
+      ...job,
+      status: 'cancelled',
+      message: 'You changed your mind — nothing was added. The engine may finish in the background; its result is discarded.',
+    });
     notify('Cancelled. The engine may finish in the background; its result will be discarded.');
   }, [notify]);
 
@@ -1314,8 +1322,12 @@ export default function App() {
       title: baseTitle,
       taskType: params.taskType,
       status: 'planning',
-      progress: 15,
-      message: liveMode ? 'Submitting /release_task...' : 'Planning arrangement...',
+      progress: 0,
+      progressReal: null,
+      stage: 'Preparing model, lyrics and melody',
+      modelId: activeModel.id,
+      promptSummary: (params.prompt || params.lyrics || '').slice(0, 160) || undefined,
+      message: liveMode ? 'Submitting the job to the local engine…' : 'Checking the local engine…',
       startedAt: Date.now(),
     });
 
@@ -1389,8 +1401,10 @@ export default function App() {
             ? {
                 ...prev,
                 status: 'generating',
-                progress: 40,
-                message: 'Rendering on GPU...',
+                progress: 0,
+                progressReal: null,
+                stage: 'Generating audio on the GPU',
+                message: 'The engine accepted the job and is rendering.',
                 remoteTaskId: taskId,
               }
             : null
@@ -1408,9 +1422,12 @@ export default function App() {
               ? {
                   ...prev,
                   message: stats
-                    ? `Rendering on GPU · queue ${stats.queue_size} · ~${Math.round(stats.avg_job_seconds)}s/job`
-                    : 'Rendering on GPU...',
-                  progress: Math.min(95, prev.progress + 0.5),
+                    ? `Engine queue: ${stats.queue_size} job(s) waiting.`
+                    : 'Rendering on the GPU…',
+                  etaSec: stats?.avg_job_seconds
+                    ? Math.max(0, Math.round(stats.avg_job_seconds - (Date.now() - prev.startedAt) / 1000))
+                    : prev.etaSec,
+                  progressReal: null,
                 }
               : null
           );
@@ -1470,8 +1487,14 @@ export default function App() {
                   t.id === activeTrack.id ? { ...t, stems: [...t.stems, ...newStems] } : t
                 )
               );
+              setHighlightStemIds(newStems.map((x) => x.id));
+              setFinishedJob((prev) =>
+                activeJobRef.current
+                  ? { ...activeJobRef.current, status: 'completed', stage: 'Done — new lane added in Studio', resultStemIds: newStems.map((x) => x.id) }
+                  : prev
+              );
               setActiveJob(null);
-              setRoute('stems');
+              setRoute('studio');
               notify(
                 `${effectiveParams.taskType} finished: real ${meta?.label || ''} stem added to "${activeTrack.title}".`
               );
@@ -1526,6 +1549,11 @@ export default function App() {
             setCurrentTime(0);
             audioEngine.play(generated[0], 0);
             setIsPlaying(true);
+            setFinishedJob((prev) =>
+              activeJobRef.current
+                ? { ...activeJobRef.current, status: 'completed', stage: 'Done — your song is ready and playing', resultTrackId: generated[0].id }
+                : prev
+            );
             setActiveJob(null);
             notify(`Generated ${generated.length} track(s) via ACE-Step API.`);
             return;
@@ -1649,8 +1677,12 @@ export default function App() {
           title: track.title,
           taskType: command.task,
           status: 'generating',
-          progress: 30,
-          message: `Stem Chat ${command.task}...`,
+          progress: 0,
+          progressReal: null,
+          stage: command.task === 'extract' ? 'Extracting the stem on the GPU' : 'Generating audio on the GPU',
+          modelId: activeModel.id,
+          promptSummary: command.stylePrompt?.slice(0, 160),
+          message: 'Sending the job to the local engine…',
           startedAt: Date.now(),
         });
         onProgress(`Generating ${command.instruments.map((i) => i.labelEn).join(' and ')} on the GPU…`);
@@ -1755,6 +1787,12 @@ export default function App() {
                 : t.stems;
               return { ...t, stems: [...previous, ...newStems] };
             })
+          );
+          setHighlightStemIds(newStems.map((x) => x.id));
+          setFinishedJob((prev) =>
+            activeJobRef.current
+              ? { ...activeJobRef.current, status: 'completed', stage: 'Done — new lane added below', resultStemIds: newStems.map((x) => x.id) }
+              : prev
           );
           setActiveJob(null);
           const names = newStems.map((s) => s.name);
@@ -2526,6 +2564,22 @@ export default function App() {
 
           {/* Scrollable Active View */}
           <main className="flex-1 min-h-0 overflow-y-auto bg-[#0A0A0B]">
+            {(activeJob || finishedJob) && (
+              <GenerationPanel
+                job={(activeJob || finishedJob) as ActiveJob}
+                onCancel={activeJob ? handleCancelActiveJob : undefined}
+                onDismiss={() => { setFinishedJob(null); setHighlightStemIds([]); }}
+                onPlayResult={() => {
+                  const done = finishedJob;
+                  const target = done?.resultTrackId
+                    ? tracks.find((t) => t.id === done.resultTrackId) || activeTrack
+                    : activeTrack;
+                  setRoute('studio');
+                  audioEngine.play(target, 0);
+                  setIsPlaying(true);
+                }}
+              />
+            )}
             {route === 'create' && (
               <CreateView
                 songTitle={songTitle}
@@ -2636,6 +2690,7 @@ export default function App() {
                 baseDownloaded={Boolean(models.find((m) => m.id === 'acestep-v15-base')?.downloaded)}
                 jobRunning={Boolean(activeJob)}
                 onCancelJob={handleCancelActiveJob}
+                highlightStemIds={highlightStemIds}
                 dockTab={studioDockTab}
                 onDockTabChange={setStudioDockTab}
                 loop={repeat}

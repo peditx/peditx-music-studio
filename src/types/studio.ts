@@ -406,6 +406,16 @@ export interface ActiveJob {
   message: string;
   startedAt: number;
   remoteTaskId?: string;
+  /** Plain-English stage for the big generation panel. */
+  stage?: string;
+  modelId?: string;
+  promptSummary?: string;
+  /** Real backend progress 0-100; null/undefined = indeterminate, never faked. */
+  progressReal?: number | null;
+  /** ETA estimate seconds from backend stats, labeled as estimate. */
+  etaSec?: number | null;
+  resultTrackId?: string;
+  resultStemIds?: string[];
 }
 
 /** Vocal Studio song map: estimated, user-editable. */

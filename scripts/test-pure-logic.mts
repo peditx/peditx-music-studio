@@ -1634,4 +1634,32 @@ assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
   assert.ok(stemChatHelp('fa').length < 400);
 }
 
+
+// ---- Generation panel decisions: honest progress, never fake % ----
+{
+  const { jobProgressView, jobHeadline, formatElapsed } = await import('../src/lib/jobPanel.ts');
+  const base = {
+    id: 'j1', title: 'Test Song', taskType: 'text2music' as const,
+    status: 'generating' as const, progress: 0, message: '', startedAt: 1000,
+    modelId: 'acestep-v15-turbo', progressReal: null, etaSec: 42,
+  };
+  const coarse = jobProgressView(base, 61000);
+  assert.equal(coarse.mode, 'indeterminate');
+  assert.equal(coarse.percent, null);
+  assert.equal(coarse.elapsedSec, 60);
+  assert.equal(coarse.etaSec, 42);
+  assert.ok(/no fake/i.test(coarse.honestNote));
+  const real = jobProgressView({ ...base, progressReal: 37 }, 61000);
+  assert.equal(real.mode, 'determinate');
+  assert.equal(real.percent, 37);
+  const done = jobProgressView({ ...base, status: 'completed' as const }, 61000);
+  assert.equal(done.mode, 'done');
+  assert.equal(done.percent, 100);
+  const cancelled = jobProgressView({ ...base, status: 'cancelled' as const, message: 'changed mind' }, 61000);
+  assert.equal(cancelled.mode, 'cancelled');
+  assert.equal(cancelled.percent, null);
+  assert.ok(jobHeadline(base).includes('song'));
+  assert.equal(formatElapsed(65), '1:05');
+}
+
 console.log('pure-logic tests: all passed');
