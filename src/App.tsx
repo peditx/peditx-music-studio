@@ -2818,6 +2818,8 @@ export default function App() {
                 onNotify={notify}
                 chordProgression={chordProgression}
                 onChordProgressionChange={setChordProgression}
+                autoPoster={autoPoster}
+                onAutoPosterChange={setAutoPoster}
               />
             )}
 
