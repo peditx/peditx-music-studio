@@ -92,6 +92,10 @@ struct EngineState {
     logs: Arc<Mutex<Vec<LogEntry>>>,
     checkpoints_dir: Mutex<Option<PathBuf>>,
     ace_root: Mutex<Option<PathBuf>>,
+    /// Isolated PeDitX RVC Studio session (own process/folders/token).
+    rvc: Mutex<Option<RvcSession>>,
+    /// True while RVC owns the GPU: music backend stopped, GPU jobs refused.
+    music_suspended: AtomicBool,
 }
 
 impl Default for EngineState {
@@ -107,6 +111,8 @@ impl Default for EngineState {
             logs: Arc::new(Mutex::new(Vec::new())),
             checkpoints_dir: Mutex::new(load_saved_checkpoints_dir()),
             ace_root: Mutex::new(load_saved_ace_root()),
+            rvc: Mutex::new(None),
+            music_suspended: AtomicBool::new(false),
         }
     }
 }
@@ -2983,6 +2989,9 @@ async fn generate_poster_image(
     height: u32,
     seed: i64,
 ) -> Result<Value, String> {
+    if let Some(message) = music_suspended_guard(&state) {
+        return Ok(json!({"ok": false, "message": message, "path": null, "data_base64": null}));
+    }
     if state.op_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return Ok(json!({"ok": false, "message": "Another backend operation is already running; wait or cancel it first.", "path": null, "data_base64": null}));
     }
@@ -3082,6 +3091,747 @@ finally:
     Ok((out, bytes))
 }
 
+
+
+// ---- PeDitX RVC Studio isolated bridge ----
+// Entering My Voice / RVC suspends Music Studio completely: the ACE
+// backend child is stopped (VRAM freed), music GPU commands are refused,
+// and RVC runs as its own process from its own install/data folders with
+// its own token and loopback port. The only shared surface is explicit
+// audio handoff files under <music install>/handoff. Exiting kills the
+// RVC process tree fully, then resumes the music backend if it was up.
+
+struct RvcSession {
+    child: Child,
+    port: u16,
+    token: String,
+    install_dir: PathBuf,
+    data_dir: PathBuf,
+    resume_music: bool,
+}
+
+fn handoff_dir() -> PathBuf {
+    install_dir().join("handoff")
+}
+
+fn rvc_exe_in(dir: &Path) -> Option<PathBuf> {
+    for name in [
+        "PeDitX RVC Studio.exe",
+        "peditx-rvc-studio.exe",
+        "rvc-studio.exe",
+        "PeDitX RVC Studio",
+    ] {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    // Any .exe whose name mentions RVC (installer naming can drift).
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if name.ends_with(".exe") && name.contains("rvc") {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn rvc_backend_dir(install: &Path) -> Option<PathBuf> {
+    for candidate in [
+        install.join("backend"),
+        install.join("_up_").join("backend"),
+        install.join("resources").join("backend"),
+    ] {
+        if candidate.join("server.py").is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// RVC's chosen data folder, recorded by RVC itself in its settings.json
+/// under its app-data dir (identifier ir.peditx.rvcstudio). We only read
+/// it; RVC's data stays RVC's.
+fn rvc_recorded_data_dir() -> Option<PathBuf> {
+    let mut settings_candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        settings_candidates.push(
+            PathBuf::from(appdata)
+                .join("ir.peditx.rvcstudio")
+                .join("settings.json"),
+        );
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        settings_candidates.push(
+            PathBuf::from(&home)
+                .join(".local/share/ir.peditx.rvcstudio/settings.json"),
+        );
+        settings_candidates.push(
+            PathBuf::from(home)
+                .join("Library/Application Support/ir.peditx.rvcstudio/settings.json"),
+        );
+    }
+    for path in settings_candidates {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                if let Some(dir) = value.get("dataDir").and_then(|v| v.as_str()) {
+                    let dir = PathBuf::from(dir.trim());
+                    if dir.is_absolute() {
+                        return Some(dir);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn rvc_python(data_dir: &Path) -> Option<PathBuf> {
+    for candidate in [
+        data_dir.join("python-runtime").join("python").join("python.exe"),
+        data_dir
+            .join("python-runtime")
+            .join("python")
+            .join("bin")
+            .join("python3"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn rvc_candidate_dirs(saved: Option<&str>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !out
+            .iter()
+            .any(|p| p.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase())
+        {
+            out.push(path);
+        }
+    };
+    if let Some(dir) = saved.map(str::trim).filter(|s| !s.is_empty()) {
+        push(PathBuf::from(dir));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        push(PathBuf::from(local).join("Programs").join("PeDitX RVC Studio"));
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(root) = std::env::var(var) {
+            push(PathBuf::from(root).join("PeDitX RVC Studio"));
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        push(PathBuf::from(home).join("PeDitX RVC Studio"));
+    }
+    for drive in ["C", "D", "E", "F", "G", "H"] {
+        push(PathBuf::from(format!("{drive}:\\AI\\PeDitX RVC Studio")));
+        push(PathBuf::from(format!("{drive}:\\PeDitX RVC Studio")));
+    }
+    out
+}
+
+struct RvcDetection {
+    install_dir: Option<PathBuf>,
+    exe_path: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    ready: bool,
+    setup_message: Option<String>,
+    checked: Vec<String>,
+}
+
+fn rvc_detect_inner(saved: Option<&str>) -> RvcDetection {
+    let candidates = rvc_candidate_dirs(saved);
+    let checked: Vec<String> = candidates
+        .iter()
+        .map(|p| display_text(&p.to_string_lossy()))
+        .collect();
+    let data_dir = rvc_recorded_data_dir();
+    for dir in &candidates {
+        let exe = rvc_exe_in(dir);
+        let backend = rvc_backend_dir(dir);
+        if exe.is_none() && backend.is_none() {
+            continue;
+        }
+        // Found an install. Ready only when RVC has been set up by its
+        // owner: data folder chosen and its isolated runtime present.
+        let (ready, setup_message) = match (&data_dir, backend.as_ref()) {
+            (None, _) => (
+                false,
+                Some(
+                    "PeDitX RVC Studio is installed but has not chosen its data folder yet. \
+                     Open RVC Studio once, pick where its runtime/models live, then come back. \
+                     Nothing was downloaded or installed for you."
+                        .to_string(),
+                ),
+            ),
+            (Some(_), None) => (
+                false,
+                Some(
+                    "RVC backend (server.py) was not found inside that folder. \
+                     Pick the real PeDitX RVC Studio install folder."
+                        .to_string(),
+                ),
+            ),
+            (Some(data), Some(_)) => {
+                if rvc_python(data).is_some() {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some(
+                            "RVC runtime is not installed in its data folder yet. \
+                             Open RVC Studio once so it prepares its own runtime, then come back."
+                                .to_string(),
+                        ),
+                    )
+                }
+            }
+        };
+        return RvcDetection {
+            install_dir: Some(dir.clone()),
+            exe_path: exe,
+            data_dir,
+            ready,
+            setup_message,
+            checked,
+        };
+    }
+    RvcDetection {
+        install_dir: None,
+        exe_path: None,
+        data_dir,
+        ready: false,
+        setup_message: Some(
+            "PeDitX RVC Studio was not found on this machine. Pick its folder if it is \
+             installed somewhere else, or open the download page and install it yourself. \
+             Nothing downloads automatically."
+                .to_string(),
+        ),
+        checked,
+    }
+}
+
+#[tauri::command]
+fn rvc_detect(state: State<'_, EngineState>, saved_dir: Option<String>) -> Value {
+    let det = rvc_detect_inner(saved_dir.as_deref());
+    let active = state.rvc.lock().map(|g| g.is_some()).unwrap_or(false);
+    json!({
+        "found": det.install_dir.is_some(),
+        "ready": det.ready,
+        "install_dir": det.install_dir.as_ref().map(|p| display_text(&p.to_string_lossy())),
+        "exe_path": det.exe_path.as_ref().map(|p| display_text(&p.to_string_lossy())),
+        "data_dir": det.data_dir.as_ref().map(|p| display_text(&p.to_string_lossy())),
+        "setup_message": det.setup_message,
+        "candidates_checked": det.checked,
+        "handoff_in": display_text(&handoff_dir().join("in").to_string_lossy()),
+        "handoff_out": display_text(&handoff_dir().join("out").to_string_lossy()),
+        "active": active,
+        "music_suspended": state.music_suspended.load(Ordering::SeqCst),
+    })
+}
+
+fn rvc_free_port() -> Result<u16, String> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|e| format!("Could not reserve a loopback port for RVC: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Could not read the RVC port: {e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+fn rvc_token() -> String {
+    // Loopback-only, per-session token handed to the RVC backend via env
+    // and never exposed to the frontend. Seeded from time+pid+address.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut state = (nanos as u64) ^ ((std::process::id() as u64) << 32) ^ 0x9e3779b97f4a7c15;
+    let mut out = String::new();
+    for _ in 0..4 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push_str(&format!("{state:016x}"));
+    }
+    out
+}
+
+fn rvc_http(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    timeout_secs: u64,
+) -> Result<Value, String> {
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = client
+        .request(
+            reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
+                .map_err(|e| e.to_string())?,
+            &url,
+        )
+        .header("X-RVC-Token", token);
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req.send().map_err(|e| format!("{url}: {e}"))?;
+    let status = resp.status().as_u16();
+    let data: Value = resp.json().unwrap_or(Value::Null);
+    Ok(json!({ "ok": status >= 200 && status < 300, "status": status, "data": data }))
+}
+
+fn stop_rvc_session(state: &EngineState) -> bool {
+    let session = {
+        let mut guard = match state.rvc.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        guard.take()
+    };
+    let Some(mut session) = session else {
+        state.music_suspended.store(false, Ordering::SeqCst);
+        return false;
+    };
+    let pid = session.child.id();
+    kill_process_tree(pid, false);
+    if !wait_child_exit(&mut session.child, std::time::Duration::from_secs(6)) {
+        kill_process_tree(pid, true);
+        let _ = session.child.kill();
+        let _ = wait_child_exit(&mut session.child, std::time::Duration::from_secs(4));
+    }
+    let _ = session.child.wait();
+    state.music_suspended.store(false, Ordering::SeqCst);
+    session.resume_music
+}
+
+#[tauri::command]
+async fn rvc_enter(state: State<'_, EngineState>, install_dir: String) -> Result<Value, String> {
+    if state.rvc.lock().map(|g| g.is_some()).unwrap_or(false) {
+        return Ok(json!({ "ok": true, "message": "RVC is already active and isolated." }));
+    }
+    if state.op_running.load(Ordering::SeqCst) {
+        return Ok(json!({
+            "ok": false,
+            "message": "A music backend operation is still running. Wait for it or cancel it, then enter RVC. Nothing was suspended halfway."
+        }));
+    }
+    let det = rvc_detect_inner(Some(&install_dir));
+    if !det.ready {
+        return Ok(json!({
+            "ok": false,
+            "message": det.setup_message.unwrap_or_else(|| "RVC is not set up yet.".into())
+        }));
+    }
+    let install = det.install_dir.clone().unwrap();
+    let data_dir = det.data_dir.clone().unwrap();
+    let backend = rvc_backend_dir(&install).unwrap();
+    let python = rvc_python(&data_dir).unwrap();
+
+    // Suspend Music Studio completely first: stop the ACE backend child
+    // so its VRAM is freed before RVC touches the GPU.
+    reap_dead_child(&state);
+    let music_was_running = state.child.lock().map(|c| c.is_some()).unwrap_or(false)
+        || health_ok();
+    if music_was_running {
+        stop_child(&state)?;
+    }
+    state.music_suspended.store(true, Ordering::SeqCst);
+    state.log(
+        "info",
+        "Music Studio suspended for isolated PeDitX RVC Studio (ACE backend stopped, VRAM freed).",
+    );
+
+    let resume_on_fail = |state: &EngineState| {
+        state.music_suspended.store(false, Ordering::SeqCst);
+        if music_was_running {
+            let _ = start_child(state);
+        }
+    };
+
+    let port = match rvc_free_port() {
+        Ok(p) => p,
+        Err(e) => {
+            resume_on_fail(&state);
+            return Ok(json!({ "ok": false, "message": e }));
+        }
+    };
+    let token = rvc_token();
+    let log_dir = data_dir.join("logs");
+    let _ = fs::create_dir_all(&log_dir);
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join("backend.log"));
+    let (stdout, stderr) = match log_file {
+        Ok(file) => {
+            let clone = file.try_clone().unwrap_or_else(|_| {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log_dir.join("backend.log"))
+                    .expect("rvc log")
+            });
+            (Stdio::from(file), Stdio::from(clone))
+        }
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+    let python_home = data_dir.join("python-runtime").join("python");
+    let mut cmd = Command::new(&python);
+    no_window(&mut cmd);
+    cmd.arg("-I")
+        .arg(backend.join("server.py"))
+        .current_dir(&backend)
+        .env("RVC_API_TOKEN", &token)
+        .env("RVC_API_PORT", port.to_string())
+        .env("RVC_DATA_DIR", &data_dir)
+        .env("PYTHONHOME", &python_home)
+        .env("PYTHONNOUSERSITE", "1")
+        .env_remove("PYTHONPATH")
+        .env_remove("VIRTUAL_ENV")
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            resume_on_fail(&state);
+            return Ok(json!({
+                "ok": false,
+                "message": format!("Could not start the isolated RVC backend: {e}. Music Studio resumed.")
+            }));
+        }
+    };
+    let pid = child.id();
+    {
+        let mut guard = state.rvc.lock().map_err(|e| e.to_string())?;
+        *guard = Some(RvcSession {
+            child,
+            port,
+            token: token.clone(),
+            install_dir: install.clone(),
+            data_dir: data_dir.clone(),
+            resume_music: music_was_running,
+        });
+    }
+    // Wait for RVC health; on failure kill the tree and resume music.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if let Ok(res) = rvc_http(port, &token, "GET", "/api/health", None, 3) {
+            if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                break;
+            }
+        }
+        let died = {
+            let mut guard = state.rvc.lock().map_err(|e| e.to_string())?;
+            match guard.as_mut() {
+                Some(session) => matches!(session.child.try_wait(), Ok(Some(_))),
+                None => true,
+            }
+        };
+        if died || std::time::Instant::now() > deadline {
+            let _ = stop_rvc_session(&state);
+            resume_on_fail(&state);
+            return Ok(json!({
+                "ok": false,
+                "message": format!(
+                    "RVC backend did not answer (see {}). Music Studio resumed; nothing was left running.",
+                    display_text(&log_dir.join("backend.log").to_string_lossy())
+                )
+            }));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
+    state.log(
+        "info",
+        &format!("Isolated RVC backend up (PID {pid}, port {port}); music stays suspended until exit."),
+    );
+    Ok(json!({
+        "ok": true,
+        "message": "Music Studio suspended. RVC is running isolated with its own folders."
+    }))
+}
+
+#[tauri::command]
+async fn rvc_exit(state: State<'_, EngineState>) -> Result<Value, String> {
+    let resume = stop_rvc_session(&state);
+    if resume {
+        match start_child(&state) {
+            Ok(()) => Ok(json!({
+                "ok": true,
+                "message": "RVC closed completely (process tree killed). Music backend resumed."
+            })),
+            Err(e) => Ok(json!({
+                "ok": false,
+                "message": format!("RVC closed completely, but the music backend did not restart: {e} Start it in Setup.")
+            })),
+        }
+    } else {
+        Ok(json!({
+            "ok": true,
+            "message": "RVC closed completely (process tree killed). Music Studio is back."
+        }))
+    }
+}
+
+/// Allowlisted RVC API paths. Anything else is refused in Rust, so the
+/// bridge can never become a general-purpose proxy into RVC.
+fn rvc_path_allowed(method: &str, path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    matches!(
+        (method.to_uppercase().as_str(), path),
+        ("GET", "/api/health")
+            | ("GET", "/api/models/inventory")
+            | ("GET", "/api/tasks")
+            | ("GET", "/api/profiles")
+            | ("POST", "/api/profiles")
+            | ("POST", "/api/profiles/active")
+            | ("POST", "/api/recordings/import")
+            | ("POST", "/api/recordings/send-to-dataset")
+            | ("POST", "/api/training/one-click")
+            | ("POST", "/api/training/stop")
+            | ("POST", "/api/inference/convert")
+            | ("POST", "/api/inference/convert/cancel")
+    )
+}
+
+#[tauri::command]
+fn rvc_request(
+    state: State<'_, EngineState>,
+    method: String,
+    path: String,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    if !rvc_path_allowed(&method, &path) {
+        return Ok(json!({
+            "ok": false, "status": 403,
+            "data": { "error": "That RVC endpoint is not part of the Music Studio bridge." }
+        }));
+    }
+    let (port, token) = {
+        let guard = state.rvc.lock().map_err(|e| e.to_string())?;
+        match guard.as_ref() {
+            Some(session) => (session.port, session.token.clone()),
+            None => {
+                return Ok(json!({
+                    "ok": false, "status": 0,
+                    "data": { "error": "RVC is not active. Enter My Voice / RVC first." }
+                }))
+            }
+        }
+    };
+    rvc_http(port, &token, &method, &path, body, 120)
+}
+
+#[tauri::command]
+fn rvc_handoff_prepare(filename: String, data_base64: String) -> Result<Value, String> {
+    // Filename may carry a dataset subpath; every segment is sanitized
+    // and the result must stay inside <install>/handoff/in.
+    let bytes = base64_decode(&data_base64)?;
+    let root = handoff_dir().join("in");
+    let mut target = root.clone();
+    for segment in filename.split(['/', '\\']) {
+        let safe = sanitize_file_name(segment);
+        if safe == "project" && segment.trim().is_empty() {
+            continue;
+        }
+        target = target.join(safe);
+    }
+    if !target.starts_with(&root) || target == root {
+        return Err("Handoff filename escapes the handoff folder.".into());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let target = unique_path(
+        target.parent().unwrap_or(&root),
+        &target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "vocal.wav".into()),
+    );
+    fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+    let out_dir = handoff_dir().join("out");
+    let _ = fs::create_dir_all(&out_dir);
+    Ok(json!({
+        "path": target.to_string_lossy(),
+        "handoff_out": out_dir.to_string_lossy(),
+    }))
+}
+
+#[tauri::command]
+fn rvc_open_setup(install_dir: Option<String>) -> Result<Value, String> {
+    let det = rvc_detect_inner(install_dir.as_deref());
+    // Installed but not set up: launch RVC itself so its own first-run
+    // storage choice happens there. Not installed: open the download
+    // page. Either way the user pressed the button; nothing auto-installs.
+    let target = match &det.exe_path {
+        Some(exe) => exe.to_string_lossy().into_owned(),
+        None => "https://github.com/peditx/rvc-studio/releases".to_string(),
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", &target]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(&target);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(&target);
+        c
+    };
+    no_window(&mut cmd);
+    cmd.spawn()
+        .map_err(|e| format!("Could not open {target}: {e}"))?;
+    Ok(json!({
+        "ok": true,
+        "message": if det.exe_path.is_some() {
+            "Opened PeDitX RVC Studio. Finish its storage choice there, then come back and Check again."
+        } else {
+            "Opened the PeDitX RVC Studio download page. Install it, open it once, then come back."
+        }
+    }))
+}
+
+fn music_suspended_guard(state: &EngineState) -> Option<String> {
+    if state.music_suspended.load(Ordering::SeqCst) {
+        Some(
+            "Music Studio is suspended while PeDitX RVC Studio runs isolated. \
+             Exit RVC to resume music; nothing was started on the GPU."
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+
+// ---- Optional NVIDIA NIM connector (user-run endpoint only) ----
+// Studio Voice NIM needs Linux + Docker + NVIDIA Container Toolkit; it
+// does not run natively on Windows and is never downloaded here. The API
+// key lives only in memory for this session — never in plain config.
+
+static NIM_API_KEY: Mutex<Option<String>> = Mutex::new(None);
+
+#[tauri::command]
+fn nim_set_api_key(key: String) -> Value {
+    let trimmed = key.trim().to_string();
+    if let Ok(mut guard) = NIM_API_KEY.lock() {
+        *guard = if trimmed.is_empty() { None } else { Some(trimmed) };
+    }
+    json!({ "ok": true, "has_key": NIM_API_KEY.lock().map(|g| g.is_some()).unwrap_or(false) })
+}
+
+fn nim_endpoint_ok(endpoint: &str) -> bool {
+    (endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+        && !endpoint.contains(char::is_whitespace)
+}
+
+#[tauri::command]
+fn nim_health(endpoint: String) -> Value {
+    let base = endpoint.trim().trim_end_matches('/');
+    if !nim_endpoint_ok(base) {
+        return json!({ "ok": false, "message": "Enter a valid NIM endpoint URL first." });
+    }
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return json!({ "ok": false, "message": e.to_string() }),
+    };
+    let mut req = client.get(format!("{base}/v1/health"));
+    if let Ok(guard) = NIM_API_KEY.lock() {
+        if let Some(key) = guard.as_ref() {
+            req = req.bearer_auth(key);
+        }
+    }
+    match req.send() {
+        Ok(resp) if resp.status().is_success() => {
+            json!({ "ok": true, "message": "NIM endpoint reachable." })
+        }
+        Ok(resp) => json!({
+            "ok": false,
+            "message": format!("NIM endpoint answered HTTP {}. Built-in DSP makeup will be used.", resp.status().as_u16())
+        }),
+        Err(e) => json!({
+            "ok": false,
+            "message": format!("NIM endpoint unreachable ({e}). Built-in DSP makeup will be used.")
+        }),
+    }
+}
+
+#[tauri::command]
+fn nim_enhance(endpoint: String, filename: String, data_base64: String) -> Result<Value, String> {
+    let base = endpoint.trim().trim_end_matches('/');
+    if !nim_endpoint_ok(base) {
+        return Ok(json!({ "ok": false, "message": "Invalid NIM endpoint.", "data_base64": null }));
+    }
+    let bytes = base64_decode(&data_base64)?;
+    let part = reqwest::blocking::multipart::Part::bytes(bytes)
+        .file_name(sanitize_file_name(&filename))
+        .mime_str("audio/wav")
+        .map_err(|e| e.to_string())?;
+    let form = reqwest::blocking::multipart::Form::new().part("file", part);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = client
+        .post(format!("{base}/v1/audio/enhancements"))
+        .multipart(form);
+    if let Ok(guard) = NIM_API_KEY.lock() {
+        if let Some(key) = guard.as_ref() {
+            req = req.bearer_auth(key);
+        }
+    }
+    match req.send() {
+        Ok(resp) if resp.status().is_success() => {
+            let audio = resp.bytes().map_err(|e| e.to_string())?;
+            if audio.is_empty() {
+                return Ok(json!({ "ok": false, "message": "NIM returned empty audio; DSP fallback.", "data_base64": null }));
+            }
+            Ok(json!({
+                "ok": true,
+                "message": "Studio Voice NIM enhancement applied.",
+                "data_base64": base64_encode(&audio),
+            }))
+        }
+        Ok(resp) => Ok(json!({
+            "ok": false,
+            "message": format!("NIM enhancement failed HTTP {}; DSP fallback.", resp.status().as_u16()),
+            "data_base64": null
+        })),
+        Err(e) => Ok(json!({
+            "ok": false,
+            "message": format!("NIM enhancement unreachable ({e}); DSP fallback."),
+            "data_base64": null
+        })),
+    }
+}
 
 fn ace_command_inner(state: &EngineState, action: AceCommand) -> Result<String, String> {
     match action {
@@ -3283,6 +4033,12 @@ async fn ace_command(
         action,
         AceCommand::StopService | AceCommand::TestPort | AceCommand::TestDownloadSource { .. }
     );
+    if exclusive {
+        if let Some(message) = music_suspended_guard(&state) {
+            state.log("warn", &message);
+            return Ok(ActionResult { ok: false, message: message.clone(), log: Some(message) });
+        }
+    }
     if exclusive {
         if state
             .op_running
@@ -4035,7 +4791,16 @@ pub fn run() {
             save_recording_file,
             save_files_to_folder,
             generate_poster_image,
-            profile_fs
+            profile_fs,
+            rvc_detect,
+            rvc_enter,
+            rvc_exit,
+            rvc_request,
+            rvc_handoff_prepare,
+            rvc_open_setup,
+            nim_set_api_key,
+            nim_health,
+            nim_enhance
         ])
         .build(tauri::generate_context!())
         .expect("error while building PeDitX Music Studio")
@@ -4044,6 +4809,7 @@ pub fn run() {
                 // Never leave an orphan engine holding port 8001 and
                 // locking the .venv after the app closes.
                 let state = app.state::<EngineState>();
+                let _ = stop_rvc_session(&state);
                 let has_child = state.child.lock().map(|c| c.is_some()).unwrap_or(false);
                 if has_child || state.started_by_app.load(Ordering::SeqCst) {
                     let _ = stop_child(&state);

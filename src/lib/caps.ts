@@ -7,7 +7,7 @@
  */
 import { gpuCapsForVram } from './gpuCaps.ts';
 
-export type JobKind = 'music' | 'stem' | 'vocal' | 'poster' | 'training' | 'autotune' | 'download';
+export type JobKind = 'music' | 'stem' | 'vocal' | 'poster' | 'training' | 'autotune' | 'download' | 'rvc';
 
 export interface Hardware {
   vramGb: number; // 0 = no GPU detected / unknown
@@ -72,7 +72,7 @@ export interface Preflight {
   effective: Required<Pick<JobRequest, 'durationSec' | 'batch' | 'steps' | 'posterLongSide' | 'trainingRank'>>;
 }
 
-const GPU_KINDS: JobKind[] = ['music', 'stem', 'vocal', 'poster', 'training'];
+const GPU_KINDS: JobKind[] = ['music', 'stem', 'vocal', 'poster', 'training', 'rvc'];
 
 export function preflightJob(kind: JobKind, req: JobRequest, hw: Hardware): Preflight {
   const caps = capsForHardware(hw);
@@ -91,7 +91,7 @@ export function preflightJob(kind: JobKind, req: JobRequest, hw: Hardware): Pref
   if (GPU_KINDS.includes(kind) && !caps.hasGpu) {
     return block(
       'No GPU detected, so this job cannot run here.',
-      kind === 'poster' ? 'Use a template poster (no GPU needed).' : 'Template poster, editing, mix/FX and autotune still work on CPU. Connect/start the GPU backend in Setup.');
+      kind === 'poster' ? 'Use a template poster (no GPU needed).' : kind === 'rvc' ? 'RVC voice conversion needs the GPU here; template poster, editing, mix/FX and autotune still work on CPU.' : 'Template poster, editing, mix/FX and autotune still work on CPU. Connect/start the GPU backend in Setup.');
   }
   if (req.modelVramMinGb && hw.vramGb > 0 && hw.vramGb < req.modelVramMinGb) {
     return block(
@@ -157,6 +157,9 @@ export function preflightJob(kind: JobKind, req: JobRequest, hw: Hardware): Pref
     peak = Math.round(Math.max(base * 0.7, peak) * 10) / 10;
   } else if (kind === 'poster') {
     peak = Math.round((1.6 + (eff.posterLongSide / 768) ** 2 * 1.2) * 10) / 10;
+  } else if (kind === 'rvc') {
+    // RVC inference peak with Music Studio fully suspended (VRAM freed).
+    peak = 3.5;
   } else if (kind === 'training') {
     peak = Math.round((4.5 + eff.trainingRank / 16 + (caps.trainingBatch - 1) * 1.5) * 10) / 10;
   }

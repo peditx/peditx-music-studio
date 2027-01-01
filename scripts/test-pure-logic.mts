@@ -1869,3 +1869,76 @@ console.log('pure-logic tests: all passed');
   assert.equal(capsMod.oomRecovery('file not found'), null);
   assert.ok(capsMod.capsSummaryLine({ vramGb: 10 }).includes('max 480s'));
 }
+
+// --- PeDitX RVC Studio isolated bridge ---
+{
+  const rvc = await import('../src/lib/rvc.ts');
+  // Suspend/resume state machine: music locked only while RVC owns GPU
+  assert.equal(rvc.rvcTransition('idle', 'enter'), 'entering');
+  assert.equal(rvc.rvcTransition('entering', 'entered'), 'active');
+  assert.equal(rvc.rvcTransition('active', 'convert'), 'converting');
+  assert.equal(rvc.rvcTransition('converting', 'converted'), 'active');
+  assert.equal(rvc.rvcTransition('active', 'exit'), 'exiting');
+  assert.equal(rvc.rvcTransition('exiting', 'exited'), 'idle');
+  assert.equal(rvc.rvcTransition('idle', 'convert'), 'idle'); // illegal stays
+  assert.equal(rvc.musicSuspended('active'), true);
+  assert.equal(rvc.musicSuspended('converting'), true);
+  assert.equal(rvc.musicSuspended('idle'), false);
+  assert.equal(rvc.musicSuspended('setup'), false);
+  // Detection candidates: saved first, deduped
+  const cands = rvc.rvcCandidateDirs({ saved: 'E:\\AI\\PeDitX RVC Studio', localAppData: 'C:\\Users\\x\\AppData\\Local', drives: ['E'] });
+  assert.equal(cands[0], 'E:\\AI\\PeDitX RVC Studio');
+  assert.equal(cands.filter((c) => c.toLowerCase() === 'e:\\ai\\peditx rvc studio').length, 1);
+  // Model inventory parsing (envelope shape verified in rvc-studio)
+  const models = rvc.parseRvcModels({ data: { models: [
+    { id: 'a', name: 'My Voice', filePath: 'E:\\rvc\\my.pth', associatedIndexPath: 'E:\\rvc\\my.index', speakerInfo: [{ id: 0, name: 'Me' }] },
+    { id: 'bad', name: 'No path' },
+  ] } });
+  assert.equal(models.length, 1);
+  assert.equal(models[0].associatedIndexPath, 'E:\\rvc\\my.index');
+  // Convert body matches RVC schema, settings clamped
+  const body = rvc.buildRvcConvertBody({
+    model: models[0], speakerId: 0, inputAudioPath: 'E:\\music\\handoff\\in\\v.wav',
+    outputDir: 'E:\\music\\handoff\\out',
+    settings: { pitchSemitones: 99, indexRate: 2, protect: 9 },
+  });
+  assert.equal(body.f0UpKey, 24);
+  assert.equal(body.indexRate, 1);
+  assert.equal(body.protect, 0.5);
+  assert.equal(body.outputFormat, 'wav');
+  // Task parsing
+  const done = rvc.parseRvcTask({ data: { tasks: { 'inference.single': {
+    state: 'completed', progress: { percent: 100, detail: 'done' },
+    result: { outputPath: 'E:\\music\\handoff\\out\\v_rvc.wav' },
+  } } } });
+  assert.equal(done.state, 'done');
+  assert.equal(done.outputPath, 'E:\\music\\handoff\\out\\v_rvc.wav');
+  assert.equal(rvc.parseRvcTask({ data: { tasks: {} } }).state, 'unknown');
+  // Handoff import: only inside handoff/out, only audio
+  assert.equal(rvc.handoffImportDecision('E:\\music\\handoff\\out\\v_rvc.wav', 'E:\\music\\handoff\\out').ok, true);
+  assert.equal(rvc.handoffImportDecision('E:\\elsewhere\\v.wav', 'E:\\music\\handoff\\out').ok, false);
+  assert.equal(rvc.handoffImportDecision('E:\\music\\handoff\\out\\evil.exe', 'E:\\music\\handoff\\out').ok, false);
+  assert.equal(rvc.handoffImportDecision(null, 'E:\\music\\handoff\\out').ok, false);
+  // Caps: RVC blocked without GPU, fits 10GB with music suspended
+  const capsMod = await import('../src/lib/caps.ts');
+  assert.equal(capsMod.preflightJob('rvc', { modelVramMinGb: 3 }, { vramGb: 0 }).ok, false);
+  const rvcPre = capsMod.preflightJob('rvc', { modelVramMinGb: 3 }, { vramGb: 10 });
+  assert.equal(rvcPre.ok, true);
+  assert.equal(rvcPre.estimatedPeakGb, 3.5);
+}
+
+// --- Optional NVIDIA NIM connector ---
+{
+  const nim = await import('../src/lib/nim.ts');
+  assert.equal(nim.normalizeNimEndpoint(' http://127.0.0.1:9000/ '), 'http://127.0.0.1:9000');
+  assert.equal(nim.normalizeNimEndpoint('ftp://x'), null);
+  assert.equal(nim.normalizeNimEndpoint(''), null);
+  const base = { config: { endpoint: 'http://127.0.0.1:9000', enabled: true }, vramGb: 10, hasApiKey: false };
+  assert.equal(nim.nimDecision({ ...base, healthy: true }).use, true);
+  assert.equal(nim.nimDecision({ ...base, healthy: false }).use, false); // DSP fallback
+  assert.equal(nim.nimDecision({ ...base, healthy: null }).use, false);
+  assert.equal(nim.nimDecision({ ...base, healthy: true, vramGb: 2 }).use, false); // over caps
+  assert.equal(nim.nimDecision({ ...base, healthy: true, config: { endpoint: 'https://integrate.api.nvidia.com', enabled: true } }).use, false); // no key
+  assert.equal(nim.nimDecision({ ...base, healthy: true, hasApiKey: true, config: { endpoint: 'https://integrate.api.nvidia.com', enabled: true } }).use, true);
+  assert.ok(nim.NIM_EXPLANATION.includes('does not run natively on Windows'));
+}

@@ -7,6 +7,7 @@ import { peaksFromChannelData } from './waveform';
 import { normalizeClip, syncClipBars } from './clipEdit';
 import { newFxInsert } from './fx';
 import { VOCAL_PRESETS, instantiateVocalPreset } from './vocalPresets';
+import { analyzeAutoTune, renderAutoTuneChannels, NOTE_NAMES } from './autoTune';
 import {
   analyzeSongMap, renderFittedVocal, renderHarmony, renderDouble, renderAdlibs,
   type FitReport,
@@ -19,6 +20,8 @@ export interface VocalStudioOptions {
   timingStrength: number; chordStrength: number; cleanup: boolean; sectionEnergy: boolean;
   double: boolean; harmonyUp: boolean; harmonyDown: boolean; backing: boolean; adlibs: boolean;
   pocket: boolean; presetId?: string; targetLufs: number;
+  /** Autotune to the song-map key before fitting (dry RVC vocal makeup). */
+  autotune?: boolean;
 }
 export const DEFAULT_VOCAL_OPTIONS: VocalStudioOptions = {
   timingStrength: 0.8, chordStrength: 0.9, cleanup: true, sectionEnergy: true,
@@ -86,10 +89,30 @@ export async function runMakeItFit(args: {
   const decoded = await audioEngine.decodeChannels(vocal.customAudioUrl);
   if (!decoded) throw new Error(`Could not decode "${vocal.name}".`);
   const secPerBar = (60 / map.bpm) * map.beatsPerBar;
-  const fitted = renderFittedVocal(decoded.channels, decoded.sampleRate, map, options);
+  let vocalChannels = decoded.channels;
+  const makeupLines: string[] = [];
+  if (options.autotune) {
+    const keyName = `${NOTE_NAMES[map.keyRootPc]} ${map.keyScale === 'minor' ? 'Minor' : 'Major'}`;
+    const analysis = analyzeAutoTune(vocalChannels, decoded.sampleRate,
+      { strength: 0.85, retuneMs: 60, humanize: 0.25, keyOverride: null }, keyName, map.chords);
+    vocalChannels = renderAutoTuneChannels(
+      vocalChannels, analysis.frames, analysis.correction.shiftCents, decoded.sampleRate);
+    makeupLines.push(
+      `Autotune to song key ${keyName}: ${Math.round(analysis.correction.stats.percentCorrected)}% of voiced frames corrected.`);
+  }
+  const fitted = renderFittedVocal(vocalChannels, decoded.sampleRate, map, options);
   const preset = VOCAL_PRESETS.find((p) => p.id === options.presetId);
   const leadFx = preset ? instantiateVocalPreset(preset)
-    : vocal.fxChain?.map((f) => ({ ...f, params: { ...f.params } }));
+    : vocal.fxChain?.length ? vocal.fxChain.map((f) => ({ ...f, params: { ...f.params } }))
+    : [
+        // Dry-vocal cleanup makeup: gate -> de-ess -> EQ -> comp -> saturation.
+        newFxInsert('gate', { thresholdDb: -44, releaseMs: 180 }),
+        newFxInsert('deesser', { freqHz: 6500, amountDb: 4 }),
+        newFxInsert('eq4', { hpfHz: 80, lowDb: -1.5, midDb: 1.5, midHz: 3000, highDb: 2 }),
+        newFxInsert('compressor', { thresholdDb: -18, ratio: 3, attackMs: 8, releaseMs: 140, makeupDb: 3 }),
+        newFxInsert('saturation', { drive: 0.18, mix: 0.25 }),
+      ];
+  if (!preset) makeupLines.push('Cleanup makeup: gate, de-esser, EQ, compression, gentle saturation.');
   const leadSends = preset ? { ...preset.sends } : vocal.sends ? { ...vocal.sends } : { reverb: 0.3, delay: 0.18 };
   const lanes: StemTrack[] = [];
   const lead = await laneFromChannels({
@@ -149,7 +172,7 @@ export async function runMakeItFit(args: {
     );
     if (preset) pocketLines.push(`Artist style chain applied: ${preset.name} (inspired-by, not official settings).`);
   }
-  const lines = [...fitted.report.lines, ...adlibLines, ...pocketLines,
+  const lines = [...makeupLines, ...fitted.report.lines, ...adlibLines, ...pocketLines,
     'Original vocal kept and muted for A/B. Undo in Stems Studio reverts.'];
   return { stems: [...stems, ...lanes], report: fitted.report, lines, fxBus, master };
 }

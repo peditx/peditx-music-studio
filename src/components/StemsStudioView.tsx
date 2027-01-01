@@ -160,6 +160,7 @@ interface StemsStudioViewProps {
   onDockTabChange: (tab: StudioDockTab) => void;
   vocalPanel: React.ReactNode;
   posterPanel: React.ReactNode;
+  rvcPanel: React.ReactNode;
   onProfileCommand?: (query: string) => Promise<string> | string;
   loop: boolean;
   onToggleLoop: () => void;
@@ -219,6 +220,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   onDockTabChange,
   vocalPanel,
   posterPanel,
+  rvcPanel,
   onProfileCommand,
   loop,
   onToggleLoop,
@@ -1274,7 +1276,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
             ● Record
           </button>
           <div className="flex items-center gap-1" role="tablist" aria-label="Studio dock">
-            {([['chat', 'Chat'], ['vocal', 'Vocal'], ['mix', 'Mix / FX'], ['poster', 'Poster']] as const).map(([tab, label]) => (
+            {([['chat', 'Chat'], ['vocal', 'Vocal'], ['rvc', 'My Voice'], ['mix', 'Mix / FX'], ['poster', 'Poster']] as const).map(([tab, label]) => (
               <button
                 key={tab} type="button" role="tab" aria-selected={dockTab === tab}
                 onClick={() => onDockTabChange(tab)}
@@ -2466,7 +2468,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
       </div>
       <aside className="w-[380px] max-w-[46vw] shrink-0 border-l border-white/[0.08] min-h-0 flex flex-col bg-[#0F0F11]">
         <div className="flex items-center gap-1 px-2.5 py-2 border-b border-white/[0.08] shrink-0" role="tablist" aria-label="Studio panels">
-          {([['chat', 'Chat'], ['vocal', 'Vocal'], ['mix', 'Mix / FX'], ['poster', 'Poster']] as const).map(([tab, label]) => (
+          {([['chat', 'Chat'], ['vocal', 'Vocal'], ['rvc', 'My Voice'], ['mix', 'Mix / FX'], ['poster', 'Poster']] as const).map(([tab, label]) => (
             <button key={tab} type="button" role="tab" aria-selected={dockTab === tab}
               onClick={() => onDockTabChange(tab)}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${dockTab === tab ? 'bg-white/[0.14] border-white/30 text-white' : 'bg-white/[0.04] border-white/[0.08] text-[#94949D] hover:text-white'}`}>
@@ -2504,6 +2506,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
           )}
           {dockTab === 'vocal' && vocalPanel}
           {dockTab === 'poster' && (<div className="flex-1 min-h-0 overflow-y-auto p-3">{posterPanel}</div>)}
+          {dockTab === 'rvc' && (<div className="flex-1 min-h-0 overflow-y-auto p-3">{rvcPanel}</div>)}
           {dockTab === 'mix' && (
             <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 text-xs">
               <div>

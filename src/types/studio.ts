@@ -1,6 +1,6 @@
 /** 'vocal'/'stems' are legacy routes kept for migration into the unified Studio. */
 export type ViewRoute = 'create' | 'studio' | 'vocal' | 'stems' | 'lyrics' | 'models' | 'library' | 'likes' | 'training' | 'setup';
-export type StudioDockTab = 'chat' | 'vocal' | 'mix' | 'poster';
+export type StudioDockTab = 'chat' | 'vocal' | 'mix' | 'poster' | 'rvc';
 
 export type AceTaskType =
   | 'text2music'
@@ -138,7 +138,7 @@ export interface StemTrack {
   originPrompt?: string;
   takeNumber?: number;
   /** Microphone take / comp lane (Phase 2 recording); auto-tuned lane. */
-  origin?: 'recording' | 'comp' | 'autotune' | 'vocal-studio';
+  origin?: 'recording' | 'comp' | 'autotune' | 'vocal-studio' | 'rvc';
   vocalStudio?: { role: string; sourceStemId?: string; report?: string[] };
   /** Auto-tune provenance for a tuned lane (original lane id + settings). */
   autoTune?: {

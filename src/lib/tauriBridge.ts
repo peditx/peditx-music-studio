@@ -539,3 +539,104 @@ export async function profileFs(action: string, payload: Record<string, unknown>
   if (!invoke) throw new Error('Training profiles run in the desktop app.');
   return invoke('profile_fs', { action, payload });
 }
+
+/** PeDitX RVC Studio isolated bridge (explicit user action only). */
+export interface RvcDetectResult {
+  found: boolean;
+  ready: boolean;
+  install_dir: string | null;
+  exe_path: string | null;
+  data_dir: string | null;
+  setup_message: string | null;
+  candidates_checked: string[];
+  handoff_in: string;
+  handoff_out: string;
+  active: boolean;
+  music_suspended: boolean;
+}
+
+export async function rvcDetect(savedDir?: string | null): Promise<RvcDetectResult | null> {
+  const invoke = await getInvoke();
+  if (!invoke) return null;
+  return invoke<RvcDetectResult>('rvc_detect', { savedDir: savedDir || null });
+}
+
+/** Suspend Music Studio completely and start the isolated RVC backend. */
+export async function rvcEnter(installDir: string): Promise<{ ok: boolean; message: string }> {
+  const invoke = await getInvoke();
+  if (!invoke) return { ok: false, message: 'Desktop runtime not detected. RVC runs in the desktop app.' };
+  return invoke('rvc_enter', { installDir });
+}
+
+/** Kill the RVC process tree fully and resume the music backend. */
+export async function rvcExit(): Promise<{ ok: boolean; message: string }> {
+  const invoke = await getInvoke();
+  if (!invoke) return { ok: false, message: 'Desktop runtime not detected.' };
+  return invoke('rvc_exit');
+}
+
+/** Allowlisted proxy to the isolated RVC backend; token stays in Rust. */
+export async function rvcRequest(
+  method: string,
+  path: string,
+  body?: unknown
+): Promise<{ ok: boolean; status: number; data: unknown }> {
+  const invoke = await getInvoke();
+  if (!invoke) return { ok: false, status: 0, data: { error: 'Desktop runtime not detected.' } };
+  return invoke('rvc_request', { method, path, body: body === undefined ? null : body });
+}
+
+/** Write lane audio into <install>/handoff/in before music suspends. */
+export async function rvcHandoffPrepare(
+  filename: string,
+  bytes: ArrayBuffer
+): Promise<{ path: string; handoff_out: string } | null> {
+  const invoke = await getInvoke();
+  if (!invoke) return null;
+  return invoke('rvc_handoff_prepare', {
+    filename,
+    dataBase64: bytesToBase64(new Uint8Array(bytes)),
+  });
+}
+
+/** Open the RVC download page or launch its setup exe (user pressed it). */
+export async function rvcOpenSetup(installDir?: string | null): Promise<{ ok: boolean; message: string }> {
+  const invoke = await getInvoke();
+  if (!invoke) return { ok: false, message: 'Desktop runtime not detected.' };
+  return invoke('rvc_open_setup', { installDir: installDir || null });
+}
+
+/** Optional NVIDIA NIM connector: key stays in Rust memory, never config. */
+export async function nimSetApiKey(key: string): Promise<boolean> {
+  const invoke = await getInvoke();
+  if (!invoke) return false;
+  const res = await invoke<{ ok: boolean; has_key: boolean }>('nim_set_api_key', { key });
+  return res.has_key;
+}
+
+export async function nimHealth(endpoint: string): Promise<{ ok: boolean; message: string }> {
+  const invoke = await getInvoke();
+  if (!invoke) return { ok: false, message: 'Desktop runtime not detected.' };
+  return invoke('nim_health', { endpoint });
+}
+
+export async function nimEnhance(
+  endpoint: string,
+  filename: string,
+  bytes: ArrayBuffer
+): Promise<{ ok: boolean; message: string; bytes: ArrayBuffer | null }> {
+  const invoke = await getInvoke();
+  if (!invoke) return { ok: false, message: 'Desktop runtime not detected.', bytes: null };
+  const res = await invoke<{ ok: boolean; message: string; data_base64: string | null }>(
+    'nim_enhance',
+    { endpoint, filename, dataBase64: bytesToBase64(new Uint8Array(bytes)) }
+  );
+  let out: ArrayBuffer | null = null;
+  if (res.data_base64) {
+    const binary = atob(res.data_base64);
+    const arr = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) arr[i] = binary.charCodeAt(i);
+    out = arr.buffer;
+  }
+  return { ok: res.ok, message: res.message, bytes: out };
+}

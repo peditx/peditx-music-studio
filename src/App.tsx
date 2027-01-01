@@ -130,6 +130,7 @@ import { PedItxLogo } from './components/PedItxLogo';
 import { StemsStudioView } from './components/StemsStudioView';
 import { VocalStudioView } from './components/VocalStudioView';
 import { PosterPanel, drawPoster } from './components/PosterPanel';
+import { RvcPanel } from './components/RvcPanel';
 import {
   POSTER_MODEL, POSTER_NEGATIVE_PROMPT, autoPosterPlan, buildAutoPosterPrompt,
   gpuJobDecision, paletteFor,
@@ -173,6 +174,8 @@ interface SavedState {
   params?: ProjectState['params'];
   effects?: SynthEffects;
   activeTrackId?: string;
+  rvcInstallDir?: string | null;
+  nimEndpoint?: string;
 }
 
 function loadSavedState(): SavedState {
@@ -403,6 +406,9 @@ export default function App() {
   const selectedProfilesRef = useRef<SelectedProfile[]>([]);
   selectedProfilesRef.current = selectedProfiles;
   const [trainingRunning, setTrainingRunning] = useState(false);
+  const [rvcSuspended, setRvcSuspended] = useState(false);
+  const [rvcInstallDir, setRvcInstallDir] = useState<string | null>(saved.rvcInstallDir || null);
+  const [nimEndpoint, setNimEndpoint] = useState<string>(saved.nimEndpoint || '');
   const trainingRunningRef = useRef(false);
   trainingRunningRef.current = trainingRunning;
   const refreshProfiles = useCallback(async () => {
@@ -615,6 +621,8 @@ export default function App() {
       params: serializeParams(params),
       effects,
       activeTrackId,
+      rvcInstallDir,
+      nimEndpoint,
     };
     const raw = JSON.stringify(payload);
     if (isDesktopRuntime()) {
@@ -626,7 +634,7 @@ export default function App() {
         // Ignore quota exceeded
       }
     }
-  }, [stateHydrated, tracks, models, loras, activeModelId, activeLmId, vramGb, apiConfig.baseUrl, apiConfig.enabled, stemChats, masterByTrack, fxBusByTrack, fxUserPresets, masterAutomationByTrack, chordProgression, chordByTrack, projectName, projectPath, projectCreatedAt, recentProjects, setupWizardSeen, songTitle, notes, params, effects, activeTrackId]);
+  }, [stateHydrated, tracks, models, loras, activeModelId, activeLmId, vramGb, apiConfig.baseUrl, apiConfig.enabled, stemChats, masterByTrack, fxBusByTrack, fxUserPresets, masterAutomationByTrack, chordProgression, chordByTrack, projectName, projectPath, projectCreatedAt, recentProjects, setupWizardSeen, songTitle, notes, params, effects, activeTrackId, rvcInstallDir, nimEndpoint]);
 
   // Master chain + FX buses follow the active track's saved settings.
   useEffect(() => {
@@ -2743,6 +2751,12 @@ export default function App() {
 
           {/* Scrollable Active View */}
           <main className="flex-1 min-h-0 overflow-y-auto bg-[#0A0A0B]">
+            {rvcSuspended && (
+              <div className="mx-3 mt-3 rounded-xl border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
+                Music Studio is suspended — PeDitX RVC Studio owns the GPU in isolation.
+                Exit RVC (Studio → My Voice) to resume music.
+              </div>
+            )}
             {(activeJob || finishedJob) && (
               <GenerationPanel
                 job={(activeJob || finishedJob) as ActiveJob}
@@ -2913,6 +2927,31 @@ export default function App() {
                         prev.map((t) => (t.id === activeTrack.id ? { ...t, coverUrl: dataUrl } : t))
                       )
                     }
+                    onNotify={notify}
+                  />
+                )}
+                rvcPanel={(
+                  <RvcPanel
+                    track={activeTrack}
+                    vramGb={vramGb}
+                    jobRunning={Boolean(activeJob) || posterRunning || trainingRunning}
+                    onCancelMusicJob={handleCancelActiveJob}
+                    savedDir={rvcInstallDir}
+                    onSavedDir={setRvcInstallDir}
+                    onSuspendChange={setRvcSuspended}
+                    songMap={activeTrack.songMap}
+                    onSongMapChange={handleSongMapChange}
+                    fxBus={fxBusByTrack[activeTrack.id] || defaultFxBusSettings()}
+                    master={masterByTrack[activeTrack.id] || defaultMasterSettings()}
+                    onApplyStems={(stems, fxBus, master) => {
+                      handleUpdateStems(stems);
+                      if (fxBus) setFxBusByTrack((prev) => ({ ...prev, [activeTrack.id]: fxBus }));
+                      if (master) setMasterByTrack((prev) => ({ ...prev, [activeTrack.id]: master }));
+                    }}
+                    onExportComplete={() => void handleExportMix(true)}
+                    styleProfileNames={selectedProfiles.map((x) => x.name)}
+                    nimEndpoint={nimEndpoint}
+                    onNimEndpoint={setNimEndpoint}
                     onNotify={notify}
                   />
                 )}
