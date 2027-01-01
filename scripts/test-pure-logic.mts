@@ -1299,6 +1299,7 @@ assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
   const { ACE_MODELS } = await import('../src/data/aceCatalog.ts');
   const reg = await import('../src/lib/modelRegistry.ts');
   for (const m of ACE_MODELS) {
+    if (m.category === 'poster') continue; // optional image model, own downloader
     assert.ok(
       reg.ENGINE_DOWNLOAD_NAMES.includes(reg.engineDownloadName(m.id)),
       `catalog ${m.id} -> ${reg.engineDownloadName(m.id)} not in engine registry`
@@ -1696,6 +1697,39 @@ assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
   assert.ok(names.includes('G4'), `G4 in ${names.join(',')}`);
   assert.ok(notes.every((n) => n.confidence > 0.5));
   assert.equal(midiNoteName(69), 'A4');
+}
+
+// Poster: template decisions, prompt building, catalog consistency.
+{
+  const poster = await import('../src/lib/poster.ts');
+  const { ACE_MODELS } = await import('../src/data/aceCatalog.ts');
+  const entry = ACE_MODELS.find((m) => m.id === poster.POSTER_MODEL.id);
+  assert.ok(entry, 'poster model in catalog');
+  assert.equal(entry!.category, 'poster');
+  assert.equal(entry!.sizeGb, poster.POSTER_MODEL.sizeGb);
+  assert.equal(entry!.vramMinGb, poster.POSTER_MODEL.vramMinGb);
+  assert.ok(poster.POSTER_MODEL.allowPatterns.every((p) => !p.includes('onnx')));
+  assert.deepEqual(poster.POSTER_SIZES.map((x) => [x.width, x.height]),
+    [[3000, 3000], [1080, 1920], [1920, 1080]]);
+  assert.deepEqual(poster.wrapTitle('Midnight Drive Home Tonight'), ['Midnight Drive', 'Home Tonight']);
+  assert.deepEqual(poster.wrapTitle(''), ['Untitled']);
+  assert.ok(poster.titleFontScale(['Short']) > poster.titleFontScale(['A very long title line here']));
+  assert.equal(poster.posterFileName('My Song!', 'square', 'png'), 'my-song-poster-square.png');
+  assert.equal(poster.paletteFor('EDM', 'Energetic').accent, '#22D3EE');
+  const prompt = poster.buildPosterPrompt({
+    title: 'Rain', genre: 'Lo-Fi', mood: 'Melancholic', themes: ['Night Drive'],
+    lyrics: '[Verse] rain on the window', style: 'oil painting',
+  });
+  assert.match(prompt, /no text/);
+  assert.match(prompt, /Lo-Fi/);
+  assert.match(prompt, /oil painting/);
+  assert.match(prompt, /rain on the window/);
+  assert.equal(poster.posterVramGate(10).ok, true);
+  assert.equal(poster.posterVramGate(2).ok, false);
+  assert.equal(poster.posterVramGate(0).ok, true); // unknown never blocks
+  assert.equal(parseStemChatCommand('پوستر بساز').kind, 'poster');
+  assert.equal(parseStemChatCommand('make a poster').kind, 'poster');
+  assert.equal(parseStemChatCommand('poster besaz').kind, 'poster');
 }
 
 console.log('pure-logic tests: all passed');

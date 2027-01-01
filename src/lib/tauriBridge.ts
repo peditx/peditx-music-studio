@@ -500,3 +500,35 @@ export async function saveFilesToFolder(
     })),
   });
 }
+
+/** Optional local poster AI image (explicit user action only). */
+export async function generatePosterImage(input: {
+  prompt: string;
+  negativePrompt: string;
+  width: number;
+  height: number;
+  seed: number;
+}): Promise<{ ok: boolean; message: string; path: string | null; bytes: ArrayBuffer | null }> {
+  const invoke = await getInvoke();
+  if (!invoke) {
+    return { ok: false, message: 'Desktop runtime not detected. Poster AI runs in the desktop app.', path: null, bytes: null };
+  }
+  const res = await invoke<{ ok: boolean; message: string; path: string | null; data_base64: string | null }>(
+    'generate_poster_image',
+    {
+      prompt: input.prompt,
+      negativePrompt: input.negativePrompt,
+      width: input.width,
+      height: input.height,
+      seed: input.seed,
+    }
+  );
+  let bytes: ArrayBuffer | null = null;
+  if (res.data_base64) {
+    const binary = atob(res.data_base64);
+    const arr = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) arr[i] = binary.charCodeAt(i);
+    bytes = arr.buffer;
+  }
+  return { ok: res.ok, message: res.message, path: res.path, bytes };
+}

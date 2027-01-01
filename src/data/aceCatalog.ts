@@ -382,6 +382,27 @@ export const ACE_MODELS: AceModelSpec[] = [
     license: 'Apache-2.0',
     architecture: 'Stereo VAE',
   },
+  {
+    // Optional poster/cover image model. NOT an ACE-Step checkpoint and
+    // never downloaded automatically: explicit download only, into
+    // checkpoints/poster-lcm-dreamshaper-v7. See src/lib/poster.ts.
+    id: 'poster-lcm-dreamshaper-v7',
+    name: 'Poster AI — LCM Dreamshaper v7',
+    category: 'poster',
+    familyLabel: 'Poster · 4-Step Image',
+    sizeGb: 4.3,
+    vramMinGb: 4,
+    vramRecommendedGb: 6,
+    stepsDefault: 4,
+    supportsTasks: [],
+    description:
+      'Optional small image model for AI poster/cover art from your lyrics, genre and mood. Template posters need no model; this download is explicit-only and lands in the checkpoints folder.',
+    gradient: 'linear-gradient(135deg, #1B1030 0%, #2A1650 60%, #3D1E66 100%)',
+    downloaded: false,
+    loaded: false,
+    license: 'MIT (repo) · OpenRAIL upstream',
+    architecture: 'LCM UNet 0.86B · SD 1.5 lineage',
+  },
 ];
 
 export const SIMPLE_MODE_SAMPLES: {

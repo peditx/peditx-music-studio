@@ -1,6 +1,6 @@
 /** 'vocal'/'stems' are legacy routes kept for migration into the unified Studio. */
 export type ViewRoute = 'create' | 'studio' | 'vocal' | 'stems' | 'lyrics' | 'models' | 'library' | 'likes' | 'training' | 'setup';
-export type StudioDockTab = 'chat' | 'vocal' | 'mix';
+export type StudioDockTab = 'chat' | 'vocal' | 'mix' | 'poster';
 
 export type AceTaskType =
   | 'text2music'
@@ -356,7 +356,7 @@ export interface StudioTrack {
   songMap?: SongMap;
 }
 
-export type ModelCategory = 'dit' | 'dit-xl' | 'lm' | 'core';
+export type ModelCategory = 'dit' | 'dit-xl' | 'lm' | 'core' | 'poster';
 
 export interface AceModelSpec {
   id: string;

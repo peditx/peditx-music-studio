@@ -125,6 +125,7 @@ import { ModelsView, type SettingsSection } from './components/ModelsView';
 import { PedItxLogo } from './components/PedItxLogo';
 import { StemsStudioView } from './components/StemsStudioView';
 import { VocalStudioView } from './components/VocalStudioView';
+import { PosterPanel } from './components/PosterPanel';
 import { defaultMasterSettings } from './lib/autoMix';
 import { defaultFxBusSettings } from './lib/fx';
 import { SetupView } from './components/SetupView';
@@ -181,7 +182,12 @@ function loadSavedState(): SavedState {
 function sanitizeSavedModels(models?: AceModelSpec[]): AceModelSpec[] | undefined {
   // Never trust persisted downloaded/loaded flags: the backend inventory
   // is the only source of truth, refreshed after a real connection.
-  return models?.map((m) => ({ ...m, downloaded: false, loaded: false }));
+  if (!models) return undefined;
+  const merged = models.map((m) => ({ ...m, downloaded: false, loaded: false }));
+  for (const spec of ACE_MODELS) {
+    if (!merged.some((m) => m.id === spec.id)) merged.push({ ...spec });
+  }
+  return merged;
 }
 
 const FAKE_LORA_IDS = new Set(['lora-analog-tape', 'lora-cinematic-strings']);
@@ -2716,6 +2722,18 @@ export default function App() {
                 onNotify={notify}
                 apiStatus={apiConfig.status}
               />
+                )}
+                posterPanel={(
+                  <PosterPanel
+                    track={activeTrack}
+                    vramGb={vramGb}
+                    onSetCover={(dataUrl) =>
+                      setTracks((prev) =>
+                        prev.map((t) => (t.id === activeTrack.id ? { ...t, coverUrl: dataUrl } : t))
+                      )
+                    }
+                    onNotify={notify}
+                  />
                 )}
                 onNavigate={(route) => setRoute(route)}
                 onSwitchToBase={() => {

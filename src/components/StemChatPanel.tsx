@@ -18,6 +18,7 @@ import {
   type StemChatGpuCommand,
   type StemChatMessage,
   type StemChatRunResult,
+  type StemChatPosterCommand,
   type StemChatVocalCommand,
 } from '../lib/stemChat';
 import type { AceModelSpec, StemTrack, StudioTrack } from '../types/studio';
@@ -40,6 +41,7 @@ interface StemChatPanelProps {
   /** Auto-tune / vocal preset commands handled by Stems Studio. */
   onAutoTuneCommand?: (command: StemChatAutoTuneCommand) => Promise<string> | string;
   onVocalCommand?: (command: StemChatVocalCommand) => Promise<string> | string;
+  onPosterCommand?: (command: StemChatPosterCommand) => Promise<string> | string;
   /** Chord guidance text that will ride along in the Lego prompt/caption. */
   chordGuidance?: string;
   activeModel: AceModelSpec;
@@ -76,6 +78,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
   onAutomationCommand,
   onAutoTuneCommand,
   onVocalCommand,
+  onPosterCommand,
   chordGuidance,
   activeModel,
   apiStatus,
@@ -204,6 +207,15 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
       try {
         const message = onVocalCommand ? await onVocalCommand(command) : null;
         append({ role: 'assistant', text: (message || 'Vocal tools cannot run here yet; add a vocal lane first.') + (message ? undoHint(style) : '') });
+      } catch (err) {
+        append({ role: 'assistant', text: err instanceof Error ? err.message : String(err), status: 'error' });
+      }
+      return;
+    }
+    if (command.kind === 'poster') {
+      try {
+        const message = onPosterCommand ? await onPosterCommand(command) : null;
+        append({ role: 'assistant', text: message || 'Poster panel is in Studio -> Poster.' });
       } catch (err) {
         append({ role: 'assistant', text: err instanceof Error ? err.message : String(err), status: 'error' });
       }

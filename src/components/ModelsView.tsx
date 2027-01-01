@@ -53,6 +53,7 @@ export type SettingsSection =
   | 'dit-xl'
   | 'lm'
   | 'core'
+  | 'poster'
   | 'api'
   | 'loras'
   | 'training'
@@ -190,6 +191,12 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
         items: filterList(models.filter((m) => m.category === 'lm')),
       },
       {
+        id: 'poster',
+        title: 'Poster AI (Optional)',
+        subtitle: 'Small image model for AI cover art. Template posters need no model; this download is explicit-only.',
+        items: filterList(models.filter((m) => m.category === 'poster')),
+      },
+      {
         id: 'core',
         title: 'Core Checkpoints (VAE & Text Encoder)',
         subtitle: 'Shared multilingual embeddings and 48kHz stereo codec required by all pipelines.',
@@ -238,6 +245,12 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       icon: <Sliders className="w-4 h-4" />,
     },
     {
+      id: 'poster',
+      label: 'Poster AI',
+      count: models.filter((m) => m.category === 'poster').length,
+      icon: <Sparkles className="w-4 h-4" />,
+    },
+    {
       id: 'core',
       label: 'Core (VAE / Embed)',
       count: models.filter((m) => m.category === 'core').length,
@@ -253,7 +266,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
   ];
 
   const isModelView =
-    section === 'all' || section === 'dit' || section === 'dit-xl' || section === 'lm' || section === 'core';
+    section === 'all' || section === 'dit' || section === 'dit-xl' || section === 'lm' || section === 'core' || section === 'poster';
 
   return (
     <div className="flex flex-col lg:flex-row h-full min-h-0 bg-[#0F0F11] overflow-hidden">
@@ -613,12 +626,16 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                             </p>
 
                             <div className="text-xs text-[#75757E]">
-                              Tasks: {model.supportsTasks.join(', ')}
+                              {model.category === 'poster' ? 'Optional · explicit download only · Studio → Poster' : `Tasks: ${model.supportsTasks.join(', ')}`}
                             </div>
 
                             {/* Action Row */}
                             <div className="pt-2 flex items-center gap-2">
-                              {model.category === 'core' ? (
+                              {model.category === 'poster' && model.downloaded ? (
+                                <span className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 rounded-xl text-xs font-semibold bg-[#30A46C]/12 text-[#67CE9A] border border-[#30A46C]/25">
+                                  <Check className="w-3.5 h-3.5" /> Downloaded · Studio → Poster
+                                </span>
+                              ) : model.category === 'core' ? (
                                 <span className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 rounded-xl text-xs font-semibold bg-[#30A46C]/12 text-[#67CE9A] border border-[#30A46C]/25">
                                   <Check className="w-3.5 h-3.5" />
                                   {model.downloaded ? 'Required · Downloaded' : 'Required · Not downloaded'}

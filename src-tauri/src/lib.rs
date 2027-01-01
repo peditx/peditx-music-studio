@@ -1779,7 +1779,7 @@ fn downloaded_models(state: &EngineState) -> Vec<String> {
                 } else {
                     name.clone()
                 };
-                if (name.starts_with("acestep-") || name == "vae" || name == "Qwen3-Embedding-0.6B")
+                if (name.starts_with("acestep-") || name.starts_with("poster-") || name == "vae" || name == "Qwen3-Embedding-0.6B")
                     && e.path().is_dir()
                     && checkpoint_dir_ready(&e.path())
                     && !found.contains(&catalog_id)
@@ -1790,7 +1790,7 @@ fn downloaded_models(state: &EngineState) -> Vec<String> {
         }
     };
     scan(&root, &mut found);
-    for category in ["dit", "dit-xl", "lm", "core"] {
+    for category in ["dit", "dit-xl", "lm", "core", "poster"] {
         scan(&root.join(category), &mut found);
     }
     found.sort();
@@ -2801,6 +2801,9 @@ fn download_one(state: &EngineState, model: &DownloadModelItem) -> Result<String
             venv_dir(state).display()
         ));
     }
+    if model.category == "poster" {
+        return download_poster_model(state, model);
+    }
     let source_flag = if model.source == "modelscope" {
         "modelscope"
     } else {
@@ -2912,6 +2915,156 @@ fn download_one(state: &EngineState, model: &DownloadModelItem) -> Result<String
         }
     })
 }
+
+// ---- Optional poster image model (explicit download only) ----
+// LCM Dreamshaper v7 (SimianLuo/LCM_Dreamshaper_v7): 4-step latent
+// consistency model, MIT-declared repo (upstream OpenRAIL terms apply).
+// Selective diffusers-components download ~4.3 GB into
+// checkpoints/poster-lcm-dreamshaper-v7; fp16 load fits 10 GB VRAM.
+const POSTER_MODEL_ID: &str = "poster-lcm-dreamshaper-v7";
+const POSTER_REPO_ID: &str = "SimianLuo/LCM_Dreamshaper_v7";
+
+fn poster_model_ready(dir: &Path) -> bool {
+    dir.join("model_index.json").is_file()
+        && dir.join("unet").join("diffusion_pytorch_model.safetensors").is_file()
+        && dir.join("text_encoder").join("model.safetensors").is_file()
+        && dir.join("vae").join("diffusion_pytorch_model.safetensors").is_file()
+}
+
+fn download_poster_model(state: &EngineState, model: &DownloadModelItem) -> Result<String, String> {
+    let root = checkpoints_root(state);
+    let dest = root.join(POSTER_MODEL_ID);
+    if poster_model_ready(&dest) {
+        return Ok(format!("Already downloaded: {} at {} (skipped)", model.id, dest.display()));
+    }
+    let _ = fs::create_dir_all(&dest);
+    state.log("info", &format!(
+        "Downloading poster model {} ({:.1} GB, optional) from Hugging Face to {}",
+        POSTER_REPO_ID, model.size_gb, dest.display()
+    ));
+    let script = r#"
+import sys
+from huggingface_hub import snapshot_download
+dest = sys.argv[1]
+patterns = ["model_index.json","scheduler/*","text_encoder/config.json",
+ "text_encoder/model.safetensors","tokenizer/*","unet/config.json",
+ "unet/diffusion_pytorch_model.safetensors","vae/config.json",
+ "vae/diffusion_pytorch_model.safetensors"]
+print("Downloading poster model components to " + dest, flush=True)
+snapshot_download("SimianLuo/LCM_Dreamshaper_v7", local_dir=dest, allow_patterns=patterns)
+print("Poster model download complete.", flush=True)
+"#;
+    let py = venv_python(state);
+    let mut cmd = Command::new(&py);
+    no_window(&mut cmd);
+    cmd.args(["-c", script]).arg(&dest);
+    cmd.env("HF_HUB_DISABLE_TELEMETRY", "1");
+    run_command_checked(cmd.current_dir(state.ace_dir()), &state.cancel,
+        "Download poster model", &state.logs)
+    .and_then(|tail| {
+        if poster_model_ready(&dest) {
+            Ok(format!("Downloaded {} to {}\n{}", model.id, dest.display(), tail))
+        } else {
+            Err(format!("Poster download reported success but weights are missing in {}. It is NOT downloaded; press download again to resume.", dest.display()))
+        }
+    })
+    .map_err(|e| format!("Download {} to {} failed: {}", model.id, dest.display(), e))
+}
+
+/// Generate one AI poster image with the optional local model. Returns
+/// { ok, message, path, data_base64 }; the PNG also lands in
+/// <install>/outputs. Cancellable via cancel_active_operation.
+#[tauri::command]
+async fn generate_poster_image(
+    state: State<'_, EngineState>,
+    prompt: String,
+    negative_prompt: String,
+    width: u32,
+    height: u32,
+    seed: i64,
+) -> Result<Value, String> {
+    if state.op_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return Ok(json!({"ok": false, "message": "Another backend operation is already running; wait or cancel it first.", "path": null, "data_base64": null}));
+    }
+    state.cancel.store(false, Ordering::SeqCst);
+    let result = generate_poster_inner(&state, &prompt, &negative_prompt, width, height, seed);
+    state.op_running.store(false, Ordering::SeqCst);
+    match result {
+        Ok((path, bytes)) => Ok(json!({
+            "ok": true,
+            "message": format!("Poster image generated: {}", path.display()),
+            "path": path.to_string_lossy(),
+            "data_base64": base64_encode(&bytes),
+        })),
+        Err(e) => Ok(json!({"ok": false, "message": display_text(&e), "path": null, "data_base64": null})),
+    }
+}
+
+fn generate_poster_inner(
+    state: &EngineState,
+    prompt: &str,
+    negative_prompt: &str,
+    width: u32,
+    height: u32,
+    seed: i64,
+) -> Result<(PathBuf, Vec<u8>), String> {
+    let model_dir = checkpoints_root(state).join(POSTER_MODEL_ID);
+    if !poster_model_ready(&model_dir) {
+        return Err(format!(
+            "Poster AI model is not downloaded yet (expected in {}). Download it explicitly from Models or Studio -> Poster first; template posters need no model.",
+            model_dir.display()
+        ));
+    }
+    let facts = venv_facts(state);
+    if facts.health != VenvHealth::Healthy || !deps_installed(state) {
+        return Err("Python environment is not ready. Run Prepare in Setup first.".into());
+    }
+    let outputs = install_dir().join("outputs");
+    let _ = fs::create_dir_all(&outputs);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let out = outputs.join(format!("poster-ai-{}.png", stamp));
+    let script = r#"
+import sys
+import torch
+from diffusers import DiffusionPipeline, LCMScheduler
+model_dir, out, prompt, negative = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+width, height, seed = int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
+cuda = torch.cuda.is_available()
+print("Loading poster model (" + ("CUDA fp16" if cuda else "CPU fp32, slow") + ")...", flush=True)
+pipe = DiffusionPipeline.from_pretrained(
+    model_dir,
+    torch_dtype=torch.float16 if cuda else torch.float32,
+    safety_checker=None, requires_safety_checker=False,
+)
+pipe.scheduler = LCMScheduler.from_config(pipe.scheduler.config)
+pipe = pipe.to("cuda" if cuda else "cpu")
+gen = torch.Generator(device="cuda" if cuda else "cpu")
+if seed >= 0:
+    gen.manual_seed(seed)
+def cb(pipe_, step, timestep, kwargs):
+    print(f"Generating poster step {step + 1} of 4", flush=True)
+    return kwargs
+image = pipe(prompt=prompt, negative_prompt=negative, width=width, height=height,
+             num_inference_steps=4, guidance_scale=8.0, generator=gen,
+             callback_on_step_end=cb).images[0]
+image.save(out)
+print("Poster saved: " + out, flush=True)
+"#;
+    let py = venv_python(state);
+    let mut cmd = Command::new(&py);
+    no_window(&mut cmd);
+    cmd.args(["-c", script])
+        .arg(&model_dir).arg(&out).arg(prompt).arg(negative_prompt)
+        .arg(width.to_string()).arg(height.to_string()).arg(seed.to_string());
+    cmd.env("HF_HUB_OFFLINE", "1");
+    cmd.env("HF_HUB_DISABLE_TELEMETRY", "1");
+    run_command_checked(cmd.current_dir(state.ace_dir()), &state.cancel,
+        "Generate poster image", &state.logs)?;
+    let bytes = fs::read(&out).map_err(|e| format!("Poster file missing after generation: {}", e))?;
+    Ok((out, bytes))
+}
+
 
 fn ace_command_inner(state: &EngineState, action: AceCommand) -> Result<String, String> {
     match action {
@@ -3695,7 +3848,8 @@ pub fn run() {
             import_audio_file,
             read_local_audio,
             save_recording_file,
-            save_files_to_folder
+            save_files_to_folder,
+            generate_poster_image
         ])
         .build(tauri::generate_context!())
         .expect("error while building PeDitX Music Studio")

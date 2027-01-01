@@ -178,6 +178,12 @@ export interface StemChatVocalCommand {
   lang: StemChatLang;
 }
 
+export interface StemChatPosterCommand {
+  kind: 'poster';
+  raw: string;
+  lang: StemChatLang;
+}
+
 export interface StemChatHelpCommand {
   kind: 'help' | 'unknown';
   raw: string;
@@ -194,6 +200,7 @@ export type StemChatCommand =
   | StemChatAutomationCommand
   | StemChatAutoTuneCommand
   | StemChatVocalCommand
+  | StemChatPosterCommand
   | StemChatHelpCommand;
 
 export interface StemChatMessage {
@@ -440,6 +447,11 @@ export function parseStemChatCommand(input: string): StemChatCommand {
   }
   if (has(text, ['هارمونی بساز', 'هارمونی بزن', 'add harmonies', 'make harmonies', 'harmonies'])) {
     return { kind: 'vocal', action: 'harmonies', raw, lang };
+  }
+
+  // --- Poster / cover art ---
+  if (has(text, ['پوستر بساز', 'پوستر درست کن', 'کاور بساز', 'کاور درست کن', 'make a poster', 'make poster', 'poster', 'cover art', 'album cover'])) {
+    return { kind: 'poster', raw, lang };
   }
 
   // --- Auto-tune + artist vocal presets (app-side DSP, no GPU) ---
