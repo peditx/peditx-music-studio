@@ -78,7 +78,11 @@ export function sanitizeSavedTracks(
     stems: (t.stems || [])
       .filter((s) => s.customAudioUrl && !s.customAudioUrl.startsWith('blob:'))
       .map(sanitizeStem),
-    waveform: t.waveformReal ? t.waveform || [] : [],
+    // All-zero "real" peaks from older builds are invalid: clear them so
+    // the track re-decodes instead of showing a flat line forever.
+    waveform:
+      t.waveformReal && (t.waveform || []).some((p) => p > 0.001) ? t.waveform || [] : [],
+    waveformReal: !!(t.waveformReal && (t.waveform || []).some((p) => p > 0.001)),
   }));
 }
 

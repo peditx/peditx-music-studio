@@ -39,7 +39,8 @@ import {
   pruneTrackRecords,
   sanitizeSavedTracks,
 } from './lib/trackMigration';
-import { decodePeaks } from './lib/waveform';
+import { decodePeaks, hasUsablePeaks } from './lib/waveform';
+import { rustWaveformPeaks } from './lib/tauriBridge';
 import type {
   StemChatGpuCommand,
   StemChatMessage,
@@ -837,17 +838,29 @@ export default function App() {
   const [waveformRetry, setWaveformRetry] = useState(0);
   useEffect(() => {
     const track = activeTrack;
-    if (!track.audioUrl || (track.waveformReal && track.waveform.length)) return;
+    if (!track.audioUrl || (track.waveformReal && hasUsablePeaks(track.waveform))) return;
     let alive = true;
     setWaveformStatus((prev) => ({ ...prev, [track.id]: { state: 'loading' } }));
     void (async () => {
       try {
+        // Rust first: peaks computed from the file/backend bytes in Rust
+        // (WAV), bypassing WebView decode entirely. Frontend decode is
+        // the fallback for MP3/FLAC/OGG and non-desktop.
+        const rust = await rustWaveformPeaks(track.audioUrl as string, 512, apiConfig.apiKey).catch(() => null);
+        if (!alive) return;
+        if (rust && hasUsablePeaks(rust.peaks)) {
+          setTracks((prev) => prev.map((t) => t.id === track.id
+            ? { ...t, waveform: rust.peaks, waveformReal: true, waveformDiag: rust.diag, duration: rust.duration ? Math.round(rust.duration) : t.duration }
+            : t));
+          setWaveformStatus((prev) => { const n = { ...prev }; delete n[track.id]; return n; });
+          return;
+        }
         const bytes = await audioEngine.fetchAudioBytes(track.audioUrl as string);
         if (!alive) return;
         if (!bytes) {
           throw new Error(`Could not fetch the audio bytes. Diagnostic: ${audioEngine.lastFetchDiagnostic || 'no fetch attempted'}. Playback may still work; press Retry waveform.`);
         }
-        const { peaks, duration } = await decodePeaks(bytes, 512);
+        const { peaks, duration, diag } = await decodePeaks(bytes, 512);
         if (!alive) return;
         if (!peaks.length || !peaks.some((x) => x > 0)) {
           throw new Error('Decoded audio produced no waveform peaks (silent or empty file).');
@@ -855,7 +868,7 @@ export default function App() {
         setTracks((prev) =>
           prev.map((t) =>
             t.id === track.id
-              ? { ...t, waveform: peaks, waveformReal: true, duration: Math.round(duration) }
+              ? { ...t, waveform: peaks, waveformReal: true, waveformDiag: diag, duration: Math.round(duration) }
               : t
           )
         );

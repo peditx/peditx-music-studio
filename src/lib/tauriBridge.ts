@@ -641,3 +641,36 @@ export async function nimEnhance(
   }
   return { ok: res.ok, message: res.message, bytes: out };
 }
+
+/** Peaks computed in Rust from the actual file/backend bytes (WAV).
+ *  Returns null for non-WAV / non-desktop so the frontend decoder runs. */
+export async function rustWaveformPeaks(
+  url: string,
+  bars = 512,
+  apiKey?: string
+): Promise<{ peaks: number[]; duration: number; diag: string } | null> {
+  const invoke = await getInvoke();
+  if (!invoke) return null;
+  let path = '';
+  let baseUrl = '';
+  let localPath = '';
+  if (url.startsWith('local-file:')) {
+    localPath = url.slice('local-file:'.length);
+  } else {
+    try {
+      const parsed = new URL(url);
+      path = `${parsed.pathname}${parsed.search}`;
+      baseUrl = parsed.origin;
+    } catch {
+      return null;
+    }
+  }
+  const res = await invoke<{
+    ok: boolean;
+    peaks: number[];
+    duration: number;
+    diag: string;
+  }>('waveform_peaks', { path, baseUrl, localPath, bars, apiKey: apiKey || '' });
+  if (!res.ok || !res.peaks?.length) return null;
+  return { peaks: res.peaks, duration: res.duration || 0, diag: res.diag || 'rust' };
+}

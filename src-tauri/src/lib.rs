@@ -4383,9 +4383,187 @@ async fn ace_fetch_binary(path: String, base_url: Option<String>, api_key: Optio
         .await.map_err(|e| e.to_string())?
 }
 
+/// Waveform peaks computed in Rust from the actual audio bytes (WAV:
+/// PCM 8/16/24/32, float32/64, WAVE_FORMAT_EXTENSIBLE). The WebView
+/// decode path produced flat lines on songs that play fine; this path
+/// is deterministic and returns a diagnostic (bytes/samples/peakMax)
+/// the UI shows. Non-WAV returns ok=false so the frontend decodes.
+fn wav_peaks(bytes: &[u8], bars: usize) -> Option<(Vec<f64>, f64, String)> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let u16le = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]) as usize;
+    let u32le = |o: usize| {
+        u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]) as usize
+    };
+    let (mut format, mut channels, mut rate, mut bits) = (1usize, 1usize, 44100usize, 16usize);
+    let (mut data_start, mut data_len) = (0usize, 0usize);
+    let mut off = 12usize;
+    while off + 8 <= bytes.len() {
+        let id = &bytes[off..off + 4];
+        let size = u32le(off + 4);
+        if id == b"fmt " && off + 8 + 16 <= bytes.len() {
+            format = u16le(off + 8);
+            channels = u16le(off + 10).max(1);
+            rate = u32le(off + 12).max(1);
+            bits = u16le(off + 22);
+            if format == 0xfffe && size >= 40 && off + 8 + 26 <= bytes.len() {
+                format = u16le(off + 8 + 24); // SubFormat GUID first u16
+            }
+        } else if id == b"data" {
+            data_start = off + 8;
+            data_len = size.min(bytes.len().saturating_sub(data_start));
+            break;
+        }
+        off += 8 + size + (size % 2);
+    }
+    if data_start == 0 || data_len == 0 || bits == 0 {
+        return None;
+    }
+    let bps = (bits / 8).max(1);
+    let frame = bps * channels;
+    let frames = data_len / frame;
+    if frames == 0 {
+        return None;
+    }
+    let sample = |pos: usize| -> f64 {
+        match (format, bits) {
+            (3, 32) => f32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as f64,
+            (3, 64) => f64::from_le_bytes([
+                bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3],
+                bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7],
+            ]),
+            (_, 16) => i16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as f64 / 32768.0,
+            (_, 24) => {
+                let raw = bytes[pos] as i32 | ((bytes[pos + 1] as i32) << 8) | ((bytes[pos + 2] as i32) << 16);
+                (if raw & 0x800000 != 0 { raw - 0x1000000 } else { raw }) as f64 / 8388608.0
+            }
+            (_, 32) => i32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as f64 / 2147483648.0,
+            (_, 8) => (bytes[pos] as f64 - 128.0) / 128.0,
+            _ => 0.0,
+        }
+    };
+    let bars = bars.clamp(16, 2048);
+    let mut peaks = vec![0f64; bars];
+    let mut raw_max = 0f64;
+    for bar in 0..bars {
+        let start = bar * frames / bars;
+        let end = ((bar + 1) * frames / bars).max(start + 1).min(frames);
+        let mut peak = 0f64;
+        for f in start..end {
+            for ch in 0..channels {
+                let v = sample(data_start + f * frame + ch * bps).abs();
+                if v > peak {
+                    peak = v;
+                }
+            }
+        }
+        if peak > raw_max {
+            raw_max = peak;
+        }
+        peaks[bar] = peak;
+    }
+    if raw_max <= 0.0 {
+        return Some((peaks, frames as f64 / rate as f64,
+            format!("rust-wav bytes={} samples={} channels={} bits={} peakMax=0.000 SILENT", bytes.len(), frames, channels, bits)));
+    }
+    // Normalize any nonzero master to full scale (quiet renders were
+    // rounding to a flat line in the frontend).
+    for p in peaks.iter_mut() {
+        *p = ((*p / raw_max).min(1.0) * 10000.0).round() / 10000.0;
+    }
+    Some((peaks, frames as f64 / rate as f64,
+        format!("rust-wav bytes={} samples={} channels={} bits={} rawPeak={:.4} peakMax=1.000 bars={}",
+            bytes.len(), frames, channels, bits, raw_max, bars)))
+}
+
+fn waveform_peaks_inner(
+    path: String,
+    base_url: String,
+    local_path: String,
+    bars: usize,
+    api_key: String,
+) -> Result<Value, String> {
+    let bytes: Vec<u8> = if !local_path.trim().is_empty() {
+        let canonical = fs::canonicalize(&local_path).map_err(|e| e.to_string())?;
+        let root = fs::canonicalize(install_dir()).map_err(|e| e.to_string())?;
+        if !canonical.starts_with(&root) {
+            return Err("Imported audio must live inside the install folder.".into());
+        }
+        fs::read(&canonical).map_err(|e| e.to_string())?
+    } else {
+        let base = if base_url.trim().is_empty() { DEFAULT_API_URL.to_string() } else { base_url };
+        let url = format!("{}{}", base.trim_end_matches('/'), path);
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut req = client.get(&url);
+        if !api_key.trim().is_empty() {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", api_key.trim()));
+        }
+        let resp = req.send().map_err(|e| format!("{}: {}", url, e))?;
+        if !resp.status().is_success() {
+            return Ok(json!({ "ok": false, "peaks": [], "duration": 0, "diag": format!("rust http={}", resp.status().as_u16()) }));
+        }
+        resp.bytes().map_err(|e| e.to_string())?.to_vec()
+    };
+    match wav_peaks(&bytes, bars) {
+        Some((peaks, duration, diag)) => Ok(json!({
+            "ok": peaks.iter().any(|p| *p > 0.001),
+            "peaks": peaks, "duration": duration, "diag": diag,
+        })),
+        None => Ok(json!({ "ok": false, "peaks": [], "duration": 0,
+            "diag": format!("rust not-wav bytes={} head={:?}", bytes.len(), &bytes[..bytes.len().min(4)]) })),
+    }
+}
+
+#[tauri::command]
+async fn waveform_peaks(
+    path: String,
+    base_url: String,
+    local_path: String,
+    bars: usize,
+    api_key: String,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        waveform_peaks_inner(path, base_url, local_path, bars, api_key)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synth_wav(amplitude: f32, frames: usize) -> Vec<u8> {
+        let mut b = Vec::new();
+        let data_len = (frames * 4) as u32;
+        b.extend(b"RIFF"); b.extend((36 + data_len).to_le_bytes()); b.extend(b"WAVE");
+        b.extend(b"fmt "); b.extend(16u32.to_le_bytes());
+        b.extend(3u16.to_le_bytes()); b.extend(1u16.to_le_bytes());
+        b.extend(44100u32.to_le_bytes()); b.extend((44100u32 * 4).to_le_bytes());
+        b.extend(4u16.to_le_bytes()); b.extend(32u16.to_le_bytes());
+        b.extend(b"data"); b.extend(data_len.to_le_bytes());
+        for i in 0..frames {
+            let v = amplitude * ((i as f32) * 0.1).sin();
+            b.extend(v.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn wav_peaks_loud_and_quiet_both_visible() {
+        for amp in [0.9f32, 0.004, 0.0001] {
+            let (peaks, dur, diag) = wav_peaks(&synth_wav(amp, 44100), 512).unwrap();
+            assert!(peaks.iter().any(|p| *p > 0.9), "amp {amp} diag {diag}");
+            assert!((dur - 1.0).abs() < 0.01);
+        }
+        let (peaks, _, diag) = wav_peaks(&synth_wav(0.0, 4410), 64).unwrap();
+        assert!(peaks.iter().all(|p| *p == 0.0) && diag.contains("SILENT"));
+        assert!(wav_peaks(b"ID3xxxx", 64).is_none());
+    }
 
     #[test]
     fn probe_environment_is_read_only_and_returns_project_paths() {
@@ -5161,6 +5339,7 @@ pub fn run() {
             ace_request,
             ace_request_multipart,
             ace_fetch_binary,
+            waveform_peaks,
             load_ui_state,
             save_ui_state,
             save_project_file,

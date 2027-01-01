@@ -392,6 +392,8 @@ export interface StudioTrack {
   waveform: number[];
   /** True only when waveform peaks were decoded from the real audio. */
   waveformReal?: boolean;
+  /** Visible waveform diagnostic: source, bytes, samples, peak max. */
+  waveformDiag?: string;
   stems: StemTrack[];
   liked: boolean;
   createdAt: string;

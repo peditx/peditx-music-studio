@@ -23,22 +23,47 @@ export function peaksFromChannelData(
         if (v > peak) peak = v;
       }
     }
-    peaks.push(Number(Math.min(1, peak).toFixed(3)));
+    peaks.push(Math.min(1, peak));
   }
-  // Normalize so quiet masters still read clearly, but keep true silence flat.
+  // Normalize ANY nonzero master to full scale: a quiet render peaking at
+  // 0.004 previously rounded every bar to 0.000 — a flat line on a song
+  // that plays fine. True silence (max === 0) stays flat and is an error
+  // upstream, never stored as a "real" waveform.
   const max = Math.max(...peaks);
-  if (max > 0.01 && max < 0.9) {
-    return peaks.map((p) => Number(Math.min(1, p / max).toFixed(3)));
+  if (max > 0) {
+    return peaks.map((p) => Number(Math.min(1, p / max).toFixed(4)));
   }
   return peaks;
 }
 
 let decodeCtx: AudioContext | null = null;
 
+/** Stored peaks are usable only if some bar is visibly nonzero. All-zero
+ *  arrays from older builds must never block a fresh decode. */
+export function hasUsablePeaks(peaks?: number[] | null): boolean {
+  return !!peaks?.length && peaks.some((p) => Number.isFinite(p) && p > 0.001);
+}
+
+export function peakMax(peaks?: number[] | null): number {
+  return peaks?.length ? Math.max(...peaks.map((p) => Math.abs(p) || 0)) : 0;
+}
+
 export async function decodePeaks(
   bytes: ArrayBuffer,
   barCount = 148
-): Promise<{ peaks: number[]; duration: number }> {
+): Promise<{ peaks: number[]; duration: number; diag: string }> {
+  const format = sniffAudioFormat(bytes);
+  // WAV first through the pure parser: deterministic, no WebView codec
+  // quirks (the engine writes WAV). Fall through to WebView only if the
+  // parser finds silence in a nonempty file.
+  if (format === 'wav') {
+    try {
+      const wav = peaksFromWavBytes(bytes, barCount);
+      if (hasUsablePeaks(wav.peaks)) {
+        return { ...wav, diag: `wav-parser bytes=${bytes.byteLength} peakMax=${peakMax(wav.peaks).toFixed(3)} bars=${wav.peaks.length}` };
+      }
+    } catch { /* try WebView below */ }
+  }
   if (!decodeCtx) {
     const AC =
       window.AudioContext ||
@@ -52,7 +77,7 @@ export async function decodePeaks(
   } catch (err) {
     // WebView codec refusal must not mean a silently empty waveform:
     // WAV (what the engine writes) decodes through the pure parser.
-    if (sniffAudioFormat(bytes) === 'wav') return peaksFromWavBytes(bytes, barCount);
+    if (sniffAudioFormat(bytes) === 'wav') { const w = peaksFromWavBytes(bytes, barCount); return { ...w, diag: `wav-parser bytes=${bytes.byteLength} peakMax=${peakMax(w.peaks).toFixed(3)}` }; }
     throw new Error(
       `Could not decode ${sniffAudioFormat(bytes).toUpperCase()} audio for the waveform (${err instanceof Error ? err.message : String(err)}).`
     );
@@ -61,7 +86,13 @@ export async function decodePeaks(
   for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
     channels.push(buffer.getChannelData(ch));
   }
-  return { peaks: peaksFromChannelData(channels, barCount), duration: buffer.duration };
+  const peaks = peaksFromChannelData(channels, barCount);
+  const samples = channels[0]?.length || 0;
+  return {
+    peaks,
+    duration: buffer.duration,
+    diag: `${format}-webview bytes=${bytes.byteLength} samples=${samples} channels=${buffer.numberOfChannels} peakMax=${peakMax(peaks).toFixed(3)} bars=${peaks.length}`,
+  };
 }
 
 /** Max-pool peaks to a display width; nearest-neighbour sampling hid transients. */
@@ -146,6 +177,12 @@ export function channelsFromWavBytes(
       channels = Math.max(1, view.getUint16(offset + 10, true));
       sampleRate = view.getUint32(offset + 12, true) || 44100;
       bitsPerSample = view.getUint16(offset + 22, true);
+      // WAVE_FORMAT_EXTENSIBLE (0xFFFE): real format is the SubFormat GUID
+      // at fmt+24 (1=PCM, 3=float); ValidBitsPerSample at fmt+18. Reading
+      // float-extensible as int32 gave near-zero garbage peaks.
+      if (audioFormat === 0xfffe && size >= 40) {
+        audioFormat = view.getUint16(offset + 32, true);
+      }
     } else if (id === 'data') {
       dataStart = offset + 8;
       dataLength = Math.min(size, bytes.byteLength - dataStart);

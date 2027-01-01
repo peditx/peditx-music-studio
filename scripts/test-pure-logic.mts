@@ -39,7 +39,7 @@ assert.deepEqual(peaksFromChannelData([new Float32Array(1000)], 10), new Array(1
 const impulse = new Float32Array(1000);
 impulse[550] = 0.9;
 const peaks = peaksFromChannelData([impulse], 10);
-assert.equal(peaks[5], 0.9);
+assert.equal(peaks[5], 1); // normalized to full scale (quiet masters must not flat-line)
 assert.equal(peaks[0], 0);
 // Tail samples land in the last bar (exact bucket boundaries, no dropped tail)
 const tail = new Float32Array(1003); tail[1002] = 0.8;
@@ -2541,4 +2541,35 @@ console.log('pure-logic tests: all passed');
   assert.ok(app.includes('engineStatus.message') && app.includes('Prepare') && app.includes('Retry'));
   assert.ok(!app.includes('Start it from Setup'));
   console.log('Engine auto-start launch sequence + context activation OK');
+}
+
+// ─── Flat-line waveform: quiet normalize, zero-peak invalidation, Rust path ──
+{
+  const wf = await import('../src/lib/waveform.ts');
+  const tm = await import('../src/lib/trackMigration.ts');
+  const fs = await import('node:fs');
+  // Loud, quiet, very quiet synthetic masters all render full-scale.
+  for (const amp of [0.9, 0.004, 0.0001]) {
+    const data = new Float32Array(44100);
+    for (let i = 0; i < data.length; i++) data[i] = amp * Math.sin(i * 0.1);
+    const peaks = wf.peaksFromChannelData([data], 512);
+    assert.ok(Math.max(...peaks) > 0.9, `amp ${amp} must not flat-line`);
+    assert.ok(wf.hasUsablePeaks(peaks));
+  }
+  // True silence stays zero and unusable (error upstream, never stored).
+  const silent = wf.peaksFromChannelData([new Float32Array(4410)], 64);
+  assert.ok(silent.every((p) => p === 0) && !wf.hasUsablePeaks(silent));
+  assert.ok(!wf.hasUsablePeaks(new Array(512).fill(0)));
+  // Stored all-zero "real" peaks are invalidated on load -> re-decode.
+  const kept = tm.sanitizeSavedTracks([{ id: 't9', title: 'Flat', source: 'api', audioUrl: 'http://127.0.0.1:8001/v1/audio?path=x.wav', waveform: new Array(512).fill(0), waveformReal: true, stems: [] } as never]);
+  assert.deepEqual(kept[0].waveform, []);
+  assert.equal(kept[0].waveformReal, false);
+  // Wiring: Rust peaks first, usable-peak gate, visible diagnostic.
+  const app = fs.readFileSync('src/App.tsx', 'utf8');
+  const rust = fs.readFileSync('src-tauri/src/lib.rs', 'utf8');
+  const create = fs.readFileSync('src/components/CreateView.tsx', 'utf8');
+  assert.ok(app.includes('rustWaveformPeaks') && app.includes('hasUsablePeaks(track.waveform)'));
+  assert.ok(rust.includes('fn wav_peaks') && rust.includes('waveform_peaks,'));
+  assert.ok(create.includes('waveformDiag') && create.includes('hasUsablePeaks(p.activeTrack.waveform)'));
+  console.log('Flat-line waveform: quiet normalize + zero invalidation + Rust peaks OK');
 }

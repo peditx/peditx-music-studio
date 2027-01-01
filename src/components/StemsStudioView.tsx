@@ -1930,7 +1930,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
                   <div className="h-[76px] border-b border-[#67CE9A]/30 relative bg-[#67CE9A]/[0.04] px-2 py-2" style={{ width: timelineWidth }}>
                     <WaveformBar peaks={activeTrack.waveform || []} progress={progressRatio} height={60} barCount={220}
                       onSeek={(r) => onSeek(r * (activeTrack.duration || 0))} variant="hero" />
-                    {!activeTrack.waveform?.length && <span className="absolute inset-0 flex items-center justify-center text-[11px] text-white/70">Decoding main-track waveform…</span>}
+                    {!(activeTrack.waveform || []).some((p) => p > 0.001) && <span className="absolute inset-0 flex items-center justify-center text-[11px] text-white/70">Decoding main-track waveform…</span>}
                   </div>
                 )}
                 {activeTrack.stems.map((stem) => {

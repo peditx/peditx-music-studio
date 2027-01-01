@@ -15,6 +15,7 @@ import { ChordTrackEditor } from './ChordTrackEditor';
 import { WaveformBar } from './WaveformBar';
 import { gpuCapsForVram, maxBatch, maxDuration } from '../lib/gpuCaps';
 import { capsForHardware } from '../lib/caps';
+import { hasUsablePeaks } from '../lib/waveform';
 
 interface CreateViewProps {
   songTitle: string;
@@ -540,9 +541,9 @@ export const CreateView: React.FC<CreateViewProps> = (p) => {
               </button>
             </div>
           </div>
-          {p.waveformStatus?.state === 'loading' && !p.activeTrack.waveform.length && (
+          {p.waveformStatus?.state === 'loading' && !hasUsablePeaks(p.activeTrack.waveform) && (
             <p className="text-xs text-[#9A9AA4] mt-3">Decoding waveform from the real audio…</p>)}
-          {p.waveformStatus?.state === 'error' && !p.activeTrack.waveform.length && (
+          {p.waveformStatus?.state === 'error' && !hasUsablePeaks(p.activeTrack.waveform) && (
             <div className="flex flex-wrap items-center gap-2 text-xs text-[#FFD7D9] mt-3" role="alert">
               <span>Waveform failed: {p.waveformStatus.message}</span>
               {p.onRetryWaveform && <button type="button" onClick={p.onRetryWaveform}
@@ -553,7 +554,9 @@ export const CreateView: React.FC<CreateViewProps> = (p) => {
               variant="hero" onSeek={(r) => p.onSeek(r * p.activeTrack.duration)} />
           </div>
           <div className="flex justify-between text-[11px] font-mono text-[#777780] mt-1.5">
-            <span>{formatTime(p.currentTime)}</span><span>{formatTime(p.activeTrack.duration)}</span>
+            <span>{formatTime(p.currentTime)}</span>
+            {p.activeTrack.waveformDiag && <span title="Waveform diagnostic">waveform: {p.activeTrack.waveformDiag}</span>}
+            <span>{formatTime(p.activeTrack.duration)}</span>
           </div>
         </section>
 
