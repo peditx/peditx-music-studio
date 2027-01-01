@@ -6,6 +6,8 @@
  * (/v1/dataset/* + /v1/training/*), recall loads adapters via /v1/lora/*.
  */
 
+import type { SampleDna, StyleDna, StyleMakeupPreset } from './styleDna';
+
 export type ProfileType = 'language' | 'style' | 'instrument' | 'voice';
 
 export interface ProfileDatasetItem {
@@ -23,6 +25,7 @@ export interface ProfileDatasetItem {
   peak: number; // 0..1 linear
   silenceRatio: number; // 0..1
   hash: string;
+  dna?: SampleDna;
 }
 
 export interface TrainingProfile {
@@ -39,6 +42,8 @@ export interface TrainingProfile {
   checkpoints: string[];
   lastTrainedAt?: string;
   epochs?: number;
+  styleDna?: StyleDna;
+  makeup?: StyleMakeupPreset;
 }
 
 export const PROFILE_TYPES: { id: ProfileType; label: string; hint: string }[] = [
@@ -109,11 +114,12 @@ export function trainingPlan(vramGb: number, type: ProfileType, minutes: number)
   return { rank: 64, alpha: 128, batch: 2, gradAccum: 2, gradientCheckpointing: false, useFp8: false, epochs, learningRate: 1e-4, saveEvery: 4, note: 'Large-VRAM plan: rank 64, batch 2.' };
 }
 
-export interface SelectedProfile { id: string; name: string; trigger: string; adapterPath: string; strength: number }
+export interface SelectedProfile { id: string; name: string; trigger: string; adapterPath: string; strength: number; guidance?: string }
 
 /** Inject trigger phrases into the generation prompt, once each. */
 export function injectTriggers(prompt: string, selected: SelectedProfile[]): string {
-  const missing = selected.map((s) => s.trigger).filter((t) => t && !prompt.toLowerCase().includes(t.toLowerCase()));
+  const missing = selected.flatMap((s) => [s.trigger, s.guidance || ''])
+    .filter((t) => t && !prompt.toLowerCase().includes(t.toLowerCase()));
   if (!missing.length) return prompt;
   return [prompt.trim(), ...missing].filter(Boolean).join(', ');
 }

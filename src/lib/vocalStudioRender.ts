@@ -7,6 +7,7 @@ import { peaksFromChannelData } from './waveform';
 import { normalizeClip, syncClipBars } from './clipEdit';
 import { newFxInsert } from './fx';
 import { VOCAL_PRESETS, instantiateVocalPreset } from './vocalPresets';
+import { makeupFxChain, type StyleMakeupPreset } from './styleDna';
 import { analyzeAutoTune, renderAutoTuneChannels, NOTE_NAMES } from './autoTune';
 import {
   analyzeSongMap, renderFittedVocal, renderHarmony, renderDouble, renderAdlibs,
@@ -22,6 +23,8 @@ export interface VocalStudioOptions {
   pocket: boolean; presetId?: string; targetLufs: number;
   /** Autotune to the song-map key before fitting (dry RVC vocal makeup). */
   autotune?: boolean;
+  /** Style DNA makeup from the selected training profile (RVC dry vocal). */
+  styleMakeup?: StyleMakeupPreset;
 }
 export const DEFAULT_VOCAL_OPTIONS: VocalStudioOptions = {
   timingStrength: 0.8, chordStrength: 0.9, cleanup: true, sectionEnergy: true,
@@ -94,7 +97,7 @@ export async function runMakeItFit(args: {
   if (options.autotune) {
     const keyName = `${NOTE_NAMES[map.keyRootPc]} ${map.keyScale === 'minor' ? 'Minor' : 'Major'}`;
     const analysis = analyzeAutoTune(vocalChannels, decoded.sampleRate,
-      { strength: 0.85, retuneMs: 60, humanize: 0.25, keyOverride: null }, keyName, map.chords);
+      { ...(options.styleMakeup?.autotune ?? { strength: 0.85, retuneMs: 60, humanize: 0.25 }), keyOverride: null }, keyName, map.chords);
     vocalChannels = renderAutoTuneChannels(
       vocalChannels, analysis.frames, analysis.correction.shiftCents, decoded.sampleRate);
     makeupLines.push(
@@ -102,7 +105,8 @@ export async function runMakeItFit(args: {
   }
   const fitted = renderFittedVocal(vocalChannels, decoded.sampleRate, map, options);
   const preset = VOCAL_PRESETS.find((p) => p.id === options.presetId);
-  const leadFx = preset ? instantiateVocalPreset(preset)
+  const leadFx = options.styleMakeup ? makeupFxChain(options.styleMakeup)
+    : preset ? instantiateVocalPreset(preset)
     : vocal.fxChain?.length ? vocal.fxChain.map((f) => ({ ...f, params: { ...f.params } }))
     : [
         // Dry-vocal cleanup makeup: gate -> de-ess -> EQ -> comp -> saturation.
@@ -112,8 +116,14 @@ export async function runMakeItFit(args: {
         newFxInsert('compressor', { thresholdDb: -18, ratio: 3, attackMs: 8, releaseMs: 140, makeupDb: 3 }),
         newFxInsert('saturation', { drive: 0.18, mix: 0.25 }),
       ];
-  if (!preset) makeupLines.push('Cleanup makeup: gate, de-esser, EQ, compression, gentle saturation.');
-  const leadSends = preset ? { ...preset.sends } : vocal.sends ? { ...vocal.sends } : { reverb: 0.3, delay: 0.18 };
+  if (options.styleMakeup) makeupLines.push(
+      `Style DNA makeup "${options.styleMakeup.name}": EQ high ${options.styleMakeup.eq.highDb}dB, ` +
+      `comp ${options.styleMakeup.comp.ratio}:1, reverb send ${options.styleMakeup.reverbSend}, ` +
+      `delay send ${options.styleMakeup.delaySend}, autotune strength ${options.styleMakeup.autotune.strength}, ` +
+      `sidechain amount ${options.styleMakeup.sidechainAmount}. Dry lane kept for A/B.`);
+    else if (!preset) makeupLines.push('Cleanup makeup: gate, de-esser, EQ, compression, gentle saturation.');
+  const leadSends = options.styleMakeup ? { reverb: options.styleMakeup.reverbSend, delay: options.styleMakeup.delaySend }
+    : preset ? { ...preset.sends } : vocal.sends ? { ...vocal.sends } : { reverb: 0.3, delay: 0.18 };
   const lanes: StemTrack[] = [];
   const lead = await laneFromChannels({
     name: `${vocal.name} (Fitted)`, role: 'lead', channels: fitted.channels,
@@ -127,12 +137,12 @@ export async function runMakeItFit(args: {
       volume, pan, trackClass: cls, sends: { reverb: 0.42, delay: 0.22 },
     }));
   };
-  if (options.double) await layer('Chorus Double', 'double', renderDouble(fitted.channels, decoded.sampleRate), 0.42);
-  if (options.harmonyUp) await layer('Harmony Up', 'harmony-up', renderHarmony(fitted.channels, decoded.sampleRate, map, 'up'), 0.38, -0.25);
+  if (options.double) await layer('Chorus Double', 'double', renderDouble(fitted.channels, decoded.sampleRate), options.styleMakeup ? options.styleMakeup.doubleAmount : 0.42);
+  if (options.harmonyUp) await layer('Harmony Up', 'harmony-up', renderHarmony(fitted.channels, decoded.sampleRate, map, 'up'), options.styleMakeup ? options.styleMakeup.harmonyAmount : 0.38, -0.25);
   if (options.harmonyDown) await layer('Harmony Down', 'harmony-down', renderHarmony(fitted.channels, decoded.sampleRate, map, 'down'), 0.34, 0.25);
   if (options.backing) {
     const back = renderHarmony(fitted.channels, decoded.sampleRate, map, 'up');
-    await layer('Backing Vocal', 'backing', back, 0.3, 0.15);
+    await layer('Backing Vocal', 'backing', back, options.styleMakeup ? options.styleMakeup.backingAmount : 0.3, 0.15);
   }
   let adlibLines: string[] = [];
   if (options.adlibs) {
@@ -157,15 +167,17 @@ export async function runMakeItFit(args: {
         mix: {
           highPassHz: s.mix?.highPassHz ?? 40, deMudDb: -2, presenceDb: s.mix?.presenceDb ?? 0,
           compThresholdDb: s.mix?.compThresholdDb ?? -18, compRatio: s.mix?.compRatio ?? 3,
-          duckDb: 4,
+          duckDb: options.styleMakeup ? Math.round(options.styleMakeup.sidechainAmount * 8 * 10) / 10 : 4,
         },
       };
     });
     fxBus = {
-      ...args.fxBus, reverbType: 'hall', reverbSizeSec: Math.min(3.2, 120 / map.bpm),
-      delayDivision: '1/8d', delayFeedback: 0.32, delayPingPong: true,
+      ...args.fxBus, reverbType: 'hall',
+      reverbSizeSec: options.styleMakeup?.reverbSizeSec ?? Math.min(3.2, 120 / map.bpm),
+      delayDivision: options.styleMakeup?.delayDivision ?? '1/8d',
+      delayFeedback: 0.32, delayPingPong: true,
     };
-    master = { ...args.master, enabled: true, bypass: false, targetLufs: options.targetLufs, ceilingDbTp: -1 };
+    master = { ...args.master, enabled: true, bypass: false, targetLufs: options.styleMakeup?.targetLufs ?? options.targetLufs, ceilingDbTp: -1 };
     pocketLines.push(
       `Pocket mix: music carved at 2.8 kHz (-3.5 dB) and ducked 4 dB under the vocal; ` +
       `dotted-8th delay at ${map.bpm} BPM; master target ${options.targetLufs} LUFS.`

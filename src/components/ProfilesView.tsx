@@ -17,6 +17,11 @@ import {
 } from '../lib/profiles';
 import type { ApiConnectionConfig } from '../types/studio';
 import { capsForHardware, capsSummaryLine, preflightJob } from '../lib/caps';
+import {
+  aggregateStyleDna, analyzeSampleDna, checkpointEvalPlan, datasetBalance,
+  dnaGuidancePrompt, dnaSummaryLine, languageGuidance, lyricsAlignmentScore,
+  makeupFromDna, type StyleMakeupPreset,
+} from '../lib/styleDna';
 
 interface Props {
   apiConfig: ApiConnectionConfig;
@@ -39,11 +44,16 @@ async function analyzeFile(file: File): Promise<Omit<ProfileDatasetItem, 'captio
   const view = new Uint8Array(bytes);
   for (let i = 0; i < view.length; i += 4096) hash = (hash * 31 + view[i]) >>> 0;
   let durationSec = 0; let peak = 0; let silenceRatio = 0;
+  let dna: ProfileDatasetItem['dna'];
   try {
-    const ctx = new OfflineAudioContext(1, 44100, 44100);
+    const ctx = new OfflineAudioContext(2, 44100, 44100);
     const buf = await ctx.decodeAudioData(bytes.slice(0));
     durationSec = buf.duration;
     const ch = buf.getChannelData(0);
+    try {
+      const chans = [buf.getChannelData(0), ...(buf.numberOfChannels > 1 ? [buf.getChannelData(1)] : [])];
+      dna = analyzeSampleDna(chans, buf.sampleRate);
+    } catch { /* DNA stays unset; labels still train */ }
     let silent = 0;
     for (let i = 0; i < ch.length; i += 16) {
       const a = Math.abs(ch[i]);
@@ -52,7 +62,7 @@ async function analyzeFile(file: File): Promise<Omit<ProfileDatasetItem, 'captio
     }
     silenceRatio = silent / Math.max(1, Math.ceil(ch.length / 16));
   } catch { /* quality stays unknown; engine scan is the real gate */ }
-  return { file: file.name, durationSec, peak, silenceRatio, hash: `${file.size}-${hash}` };
+  return { file: file.name, durationSec, peak, silenceRatio, hash: `${file.size}-${hash}`, dna, bpm: dna?.bpm };
 }
 
 function toBase64(bytes: ArrayBuffer): string {
@@ -293,7 +303,7 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
         onNotify(`This card runs at most ${caps.maxProfiles} profile(s) at once. Turn one off first — more would risk out-of-memory.`);
         return;
       }
-      onSelectedChange([...selected, { id: p.id, name: p.name, trigger: p.trigger, adapterPath: p.adapterPath, strength: Math.min(0.8, caps.maxTotalStrength - selected.reduce((s, x) => s + x.strength, 0)) }]);
+      onSelectedChange([...selected, { id: p.id, name: p.name, trigger: p.trigger, adapterPath: p.adapterPath, strength: Math.min(0.8, caps.maxTotalStrength - selected.reduce((s, x) => s + x.strength, 0)), guidance: p.styleDna ? dnaGuidancePrompt(p.styleDna, p.name) : undefined }]);
     } else {
       onNotify(`"${p.name}" is not trained yet — train it first, then it can be called by name.`);
     }
@@ -432,6 +442,79 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
             {!active.items.length && <p className="text-xs text-[#94949D]">No samples yet.</p>}
           </div>
 
+
+          {(() => {
+            const dna = aggregateStyleDna(active.items) || active.styleDna || null;
+            const makeup: StyleMakeupPreset | null = active.makeup || (dna ? makeupFromDna(dna, active.name) : null);
+            const balance = datasetBalance(active.items);
+            const lang = active.items.find((i) => i.language && i.language !== 'unknown')?.language
+              || (active.type === 'language' ? 'fa' : 'en');
+            const evalPlan = checkpointEvalPlan(active.name, lang, dna);
+            const setMakeup = (patch: Partial<StyleMakeupPreset>) => {
+              if (!makeup || !dna) return;
+              void saveMeta({ ...active, styleDna: dna, makeup: { ...makeup, ...patch } });
+            };
+            return (
+              <div className="border-t border-white/[0.08] pt-3 space-y-2">
+                <h4 className="text-xs font-semibold text-white">Style DNA — instrumentation · rhythm · structure · production</h4>
+                {dna ? (
+                  <>
+                    <p className="text-[11px] text-[#94949D]">{dnaSummaryLine(dna)} · {dna.samplesAnalyzed} sample(s), {dna.minutesAnalyzed.toFixed(1)} min analyzed</p>
+                    <p className="text-[11px] text-[#94949D]">
+                      Instrumentation: {dna.instrumentation.map((i) => `${i.name} ${Math.round(i.presence * 100)}%`).join(', ') || 'label instruments/tags to fingerprint the band'}
+                      {' · '}Structure: {dna.structure.order.join(' → ') || '—'}
+                      {' · '}Energy curve: {dna.structure.energyCurve.map((e) => e.toFixed(2)).join(' ')}
+                      {' · '}Vocal: {dna.vocal.lowMidi != null ? `MIDI ${dna.vocal.lowMidi}–${dna.vocal.highMidi}` : 'range unknown'},
+                      {' '}{dna.vocal.phrasesPerMin.toFixed(1)} phrases/min, melisma {dna.vocal.melisma.toFixed(1)} notes/phrase
+                      {' · '}Production: width {dna.production.stereoWidth.toFixed(2)}, brightness {dna.production.brightnessDb.toFixed(1)} dB,
+                      vocal vs music {dna.production.vocalVsMusicDb.toFixed(1)} dB (proxy), pumping {Math.round(dna.rhythm.sidechainPumping * 100)}%
+                    </p>
+                    <p className="text-[11px] text-[#71717A]">Generation guidance injected with the LoRA: {dnaGuidancePrompt(dna, active.name)}</p>
+                    {makeup && (
+                      <div className="space-y-1">
+                        <p className="text-[11px] text-white">Makeup from DNA (applied to the dry RVC clone vocal + mix): {makeup.name}</p>
+                        {([
+                          ['Reverb send', makeup.reverbSend, (v: number) => setMakeup({ reverbSend: v })],
+                          ['Delay send', makeup.delaySend, (v: number) => setMakeup({ delaySend: v })],
+                          ['Autotune strength', makeup.autotune.strength, (v: number) => setMakeup({ autotune: { ...makeup.autotune, strength: v } })],
+                          ['Sidechain amount', makeup.sidechainAmount, (v: number) => setMakeup({ sidechainAmount: v })],
+                          ['Double amount', makeup.doubleAmount, (v: number) => setMakeup({ doubleAmount: v })],
+                        ] as [string, number, (v: number) => void][]).map(([label, value, apply]) => (
+                          <label key={label} className="flex items-center gap-2 text-[11px] text-[#94949D]">
+                            <span className="w-32">{label}</span>
+                            <input type="range" min={0} max={1} step={0.05} value={value} className="w-40"
+                              onChange={(e) => apply(Number(e.target.value))} />
+                            <span>{value.toFixed(2)}</span>
+                          </label>
+                        ))}
+                        <button type="button" className={btnCls}
+                          onClick={() => void saveMeta({ ...active, styleDna: dna, makeup })}>
+                          Save DNA + makeup with profile
+                        </button>
+                        <span className="text-[11px] text-[#71717A]"> Singer voice comes from RVC; this makeup is the style. Select the profile in generation and My Voice applies it, dry lane kept for A/B.</span>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <p className="text-[11px] text-[#94949D]">No DNA yet — add audio files (not folder import) so samples are analyzed for instrumentation, rhythm, structure and production.</p>
+                )}
+                <h4 className="text-xs font-semibold text-white pt-1">Language training</h4>
+                <p className="text-[11px] text-[#94949D]">{languageGuidance(lang)}</p>
+                <p className="text-[11px] text-[#94949D]">
+                  Average lyrics alignment: {balance.avgAlignment}/100
+                  {active.items.filter((i) => i.lyrics && i.lyrics !== '[Instrumental]').slice(0, 3).map((i) =>
+                    ` · ${i.file} ${lyricsAlignmentScore(i).score}/100`).join('')}
+                </p>
+                {balance.warnings.map((w) => <p key={w} className="text-[11px] text-amber-300">{w}</p>)}
+                <details className="text-[11px] text-[#94949D]">
+                  <summary className="cursor-pointer text-white">Checkpoint evaluation (same seed {evalPlan.seed} every time)</summary>
+                  <p className="mt-1">Prompt: {evalPlan.prompt}</p>
+                  <p>Lyrics: {evalPlan.lyrics}</p>
+                  {evalPlan.checklist.map((c) => <p key={c}>• {c}</p>)}
+                </details>
+              </div>
+            );
+          })()}
           <div className="border-t border-white/[0.08] pt-3 space-y-2">
             {(() => { const sum = styleSummary(active.items); return (
               <p className="text-[11px] text-[#94949D]">
@@ -505,7 +588,7 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
 
 /** Compact profile picker shown in Create and Studio. */
 export const ProfilePicker: React.FC<{
-  profiles: { id: string; name: string; trigger: string; adapterPath: string; trained: boolean }[];
+  profiles: TrainingProfile[];
   selected: SelectedProfile[];
   onSelectedChange: (s: SelectedProfile[]) => void;
   onOpenProfiles: () => void;
@@ -522,7 +605,7 @@ export const ProfilePicker: React.FC<{
             <button type="button"
               className={`px-2 py-1 rounded text-[11px] ${sel ? 'bg-white text-black' : 'bg-white/[0.07] text-white'}`}
               onClick={() => onSelectedChange(sel ? selected.filter((s) => s.id !== p.id)
-                : [...selected, { id: p.id, name: p.name, trigger: p.trigger, adapterPath: p.adapterPath, strength: 0.8 }])}>
+                : [...selected, { id: p.id, name: p.name, trigger: p.trigger, adapterPath: p.adapterPath, strength: 0.8, guidance: p.styleDna ? dnaGuidancePrompt(p.styleDna, p.name) : undefined }])}>
               {p.name}
             </button>
             {sel && (

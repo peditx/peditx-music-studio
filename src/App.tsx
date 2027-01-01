@@ -141,6 +141,7 @@ import { SetupView } from './components/SetupView';
 import { TrainingView } from './components/TrainingView';
 import { ProfilesView, ProfilePicker } from './components/ProfilesView';
 import { injectTriggers, matchProfileInText, type SelectedProfile, type TrainingProfile } from './lib/profiles';
+import { dnaGuidancePrompt, makeupFromDna } from './lib/styleDna';
 
 const STORAGE_KEY = 'acestep_studio_state_v1';
 
@@ -2952,6 +2953,12 @@ export default function App() {
                     }}
                     onExportComplete={() => void handleExportMix(true)}
                     styleProfileNames={selectedProfiles.map((x) => x.name)}
+                    styleMakeup={(() => {
+                      const sel = selectedProfiles
+                        .map((x) => trainingProfiles.find((tp) => tp.id === x.id))
+                        .find((tp) => tp && (tp.makeup || tp.styleDna));
+                      return sel ? (sel.makeup || (sel.styleDna ? makeupFromDna(sel.styleDna, sel.name) : null)) : null;
+                    })()}
                     nimEndpoint={nimEndpoint}
                     onNimEndpoint={setNimEndpoint}
                     onNotify={notify}
@@ -2966,7 +2973,7 @@ export default function App() {
                   const profile = trainingProfiles.find((p) => p.id === match.id);
                   if (!profile?.trained || !profile.adapterPath) return `"${match.name}" exists but is not trained yet. Open Training → Profiles and train it first.`;
                   setSelectedProfiles((prev) => prev.some((x) => x.id === profile.id) ? prev
-                    : [...prev, { id: profile.id, name: profile.name, trigger: profile.trigger, adapterPath: profile.adapterPath, strength: 0.8 }]);
+                    : [...prev, { id: profile.id, name: profile.name, trigger: profile.trigger, adapterPath: profile.adapterPath, strength: 0.8, guidance: profile.styleDna ? dnaGuidancePrompt(profile.styleDna, profile.name) : undefined }]);
                   return `Profile "${profile.name}" is on (strength 0.8, trigger "${profile.trigger}"). Generate now and it will shape the result; adjust strength in the profile bar above.`;
                 }}
                 onNavigate={(route) => setRoute(route)}

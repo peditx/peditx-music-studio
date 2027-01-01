@@ -18,6 +18,7 @@ import {
   type RvcDetectResult,
 } from '../lib/tauriBridge';
 import { NIM_EXPLANATION, nimDecision } from '../lib/nim';
+import type { StyleMakeupPreset } from '../lib/styleDna';
 
 interface Props {
   track: StudioTrack;
@@ -34,6 +35,8 @@ interface Props {
   onApplyStems: (stems: StemTrack[], fxBus?: FxBusSettings, master?: MasterSettings) => void;
   onExportComplete: () => void;
   styleProfileNames: string[];
+  /** Style DNA makeup from the selected training profile, if analyzed. */
+  styleMakeup?: StyleMakeupPreset | null;
   nimEndpoint: string;
   onNimEndpoint: (endpoint: string) => void;
   onNotify: (msg: string) => void;
@@ -262,6 +265,7 @@ export const RvcPanel: React.FC<Props> = (props) => {
         adlibs: layers.adlibs,
         pocket: true,
         presetId: chosenPreset || undefined,
+        styleMakeup: props.styleMakeup || undefined,
         targetLufs: -14,
       },
       fxBus: props.fxBus,
@@ -469,7 +473,7 @@ export const RvcPanel: React.FC<Props> = (props) => {
         </div>
         <label className="text-[11px] text-zinc-400">Makeup artist preset (optional, style-inspired)
           <select className={`${inputCls} w-full mt-1`} value={presetId} onChange={(e) => setPresetId(e.target.value)}>
-            <option value="">Auto from song style / training profile</option>
+            <option value="">{props.styleMakeup ? `Style DNA makeup: ${props.styleMakeup.name}` : 'Auto from song style / training profile'}</option>
             {VOCAL_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         </label>

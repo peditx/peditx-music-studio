@@ -2129,3 +2129,75 @@ console.log('pure-logic tests: all passed');
   assert.equal(scheduleCalls.length, 2, 'sidechain scheduled in BOTH live and export paths');
   assert.ok(engineSrc.includes('scSourceIds'), 'export decodes sidechain sources pre-fader');
 }
+
+// --- Style DNA: instrumentation/rhythm/structure/production + makeup ---
+{
+  const dnaLib = await import('../src/lib/styleDna.ts');
+  const sr2 = 22050;
+  // Synthetic style sample: 120 BPM kick+bass+vocal-ish melody, stereo, 16 s.
+  const secs = 16;
+  const left = new Float32Array(sr2 * secs); const right = new Float32Array(sr2 * secs);
+  const notes = [261.63, 329.63, 392, 523.25];
+  for (let i = 0; i < left.length; i += 1) {
+    const t = i / sr2;
+    const beatPhase = (t * 2) % 1; // 120 BPM
+    const kick = beatPhase < 0.09 ? Math.sin(2 * Math.PI * 55 * t) * Math.exp(-beatPhase * 40) * 0.9 : 0;
+    const bass = Math.sin(2 * Math.PI * 110 * t) * 0.25;
+    const note = notes[Math.floor(t / 2) % 4];
+    const vocal = t % 4 < 3 ? Math.sin(2 * Math.PI * note * t) * 0.3 : 0;
+    const hat = ((t * 4) % 1) < 0.03 ? (Math.random() - 0.5) * 0.15 : 0;
+    left[i] = kick + bass + vocal + hat;
+    right[i] = kick + bass * 0.9 + vocal * 0.7 - hat;
+  }
+  const sampleDna = dnaLib.analyzeSampleDna([left, right], sr2);
+  assert.ok(Math.abs(sampleDna.bpm - 120) <= 6, `DNA bpm ${sampleDna.bpm}`);
+  assert.ok(sampleDna.onsetPerBeat > 0.5, `onsets/beat ${sampleDna.onsetPerBeat}`);
+  assert.ok(sampleDna.stereoWidth > 0.05, `width ${sampleDna.stereoWidth}`);
+  assert.ok(sampleDna.sections.length >= 1, 'sections detected');
+  assert.ok(Number.isFinite(sampleDna.lufs), 'lufs measured');
+  const item = (file: string, instrument: string, tags: string) => ({
+    file, caption: `${instrument} persian pop`, lyrics: 'امشب دلم هوای تو را دارد\nبرگرد که شهر بی تو خاموش است\n'.repeat(4),
+    tags, language: 'fa', instrument, durationSec: secs, peak: 0.8, silenceRatio: 0.1,
+    hash: file, dna: sampleDna,
+  });
+  const items = [item('a.wav', 'santur', 'persian pop santur drums bass vocals'),
+    item('b.wav', 'tar', 'persian pop tar drums bass vocals')];
+  const dna = dnaLib.aggregateStyleDna(items as any);
+  assert.ok(dna, 'DNA aggregated');
+  assert.ok(dna!.instrumentation.some((i) => i.name === 'santur' && i.presence >= 0.4), 'santur fingerprint');
+  assert.ok(dna!.instrumentation.some((i) => i.name === 'drums'), 'drums fingerprint');
+  assert.equal(dna!.structure.energyCurve.length, 8);
+  assert.ok(dna!.confidence > 0, 'confidence');
+  const guidance = dnaLib.dnaGuidancePrompt(dna!, 'Persian Rock');
+  assert.ok(/BPM/.test(guidance) && /instrumentation/.test(guidance), guidance);
+  // Makeup derived + rendered measurably different from dry.
+  const makeup = dnaLib.makeupFromDna(dna!, 'Persian Rock');
+  assert.ok(makeup.reverbSend > 0 && makeup.autotune.strength > 0.4 && makeup.sidechainAmount > 0);
+  const dryTone = [new Float32Array(sr2 * 2), new Float32Array(sr2 * 2)];
+  for (let i = 0; i < dryTone[0].length; i += 1) {
+    const v = i > sr2 * 0.2 && i < sr2 * 0.7 ? Math.sin(2 * Math.PI * 440 * i / sr2) * 0.4 : 0;
+    dryTone[0][i] = v; dryTone[1][i] = v;
+  }
+  const wet = dnaLib.renderStyleMakeupChannels(dryTone, sr2, makeup);
+  const tailRms = (ch: Float32Array) => {
+    let sum = 0; let n = 0;
+    for (let i = Math.floor(sr2 * 1.2); i < ch.length; i += 1) { sum += ch[i] * ch[i]; n += 1; }
+    return Math.sqrt(sum / n);
+  };
+  assert.ok(tailRms(dryTone[0]) < 1e-6, 'dry tail silent');
+  assert.ok(tailRms(wet[0]) > 0.002, `makeup reverb/delay tail ${tailRms(wet[0])}`);
+  const chain = dnaLib.makeupFxChain(makeup);
+  assert.ok(chain.length >= 5 && chain.some((f) => f.type === 'compressor'), 'fx chain');
+  // Language alignment: aligned Persian scores high, wrong script low.
+  const good = dnaLib.lyricsAlignmentScore(items[0] as any);
+  assert.ok(good.score >= 70, `fa alignment ${good.score} ${good.warnings}`);
+  const bad = dnaLib.lyricsAlignmentScore({ ...items[0], lyrics: 'hello world this is english only lyrics here now' } as any);
+  assert.ok(bad.score < good.score, 'script mismatch penalized');
+  const uz = dnaLib.checkpointEvalPlan('Uzbek Pop', 'uz', dna);
+  assert.ok(uz.lyrics.includes('yuragim') && uz.checklist.length >= 4 && uz.seed === 42);
+  assert.ok(/oʻ/.test(dnaLib.languageGuidance('uz')), 'uzbek guidance');
+  const balance = dnaLib.datasetBalance(items as any);
+  assert.ok(balance.avgAlignment >= 70, `avg alignment ${balance.avgAlignment}`);
+  console.log(`Style DNA: bpm=${sampleDna.bpm} onsets/beat=${sampleDna.onsetPerBeat} width=${sampleDna.stereoWidth} `
+    + `lufs=${sampleDna.lufs} pumping=${sampleDna.sidechainPumping} makeupTail=${tailRms(wet[0]).toFixed(4)} faAlign=${good.score}`);
+}
