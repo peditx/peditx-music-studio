@@ -16,6 +16,7 @@ import {
   type TrainingProfile,
 } from '../lib/profiles';
 import type { ApiConnectionConfig } from '../types/studio';
+import { capsForHardware, capsSummaryLine, preflightJob } from '../lib/caps';
 
 interface Props {
   apiConfig: ApiConnectionConfig;
@@ -220,7 +221,12 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
     if (readiness.level === 'empty') { onNotify(readiness.message); return; }
     const basePlan = trainingPlan(vramGb, active.type, readiness.minutes);
     const preset = TRAINING_PRESETS.find((x) => x.id === presetId) || presetForMinutes(readiness.minutes);
-    const plan = { ...basePlan, epochs: preset.epochs, rank: basePlan.rank + preset.rankBoost, alpha: (basePlan.rank + preset.rankBoost) * 2 };
+    const wantedRank = basePlan.rank + preset.rankBoost;
+    const pre = preflightJob('training', { trainingRank: wantedRank, datasetGb: readiness.minutes * 0.02 }, { vramGb });
+    if (!pre.ok) { onNotify(`${pre.blockedReason} ${pre.alternative ?? ''}`); return; }
+    if (pre.applied.length) onNotify(`Card caps applied: ${pre.applied.join(', ')}.`);
+    const cappedRank = pre.effective.trainingRank;
+    const plan = { ...basePlan, epochs: preset.epochs, rank: cappedRank, alpha: cappedRank * 2, batch: Math.min(basePlan.batch, pre.caps.trainingBatch) };
     setBusy('train');
     onTrainingRunningChange(true);
     setTrainStartedAt(Date.now());
@@ -282,7 +288,12 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
     if (selected.some((s) => s.id === p.id)) {
       onSelectedChange(selected.filter((s) => s.id !== p.id));
     } else if (p.trained && p.adapterPath) {
-      onSelectedChange([...selected, { id: p.id, name: p.name, trigger: p.trigger, adapterPath: p.adapterPath, strength: 0.8 }]);
+      const caps = capsForHardware({ vramGb });
+      if (selected.length >= caps.maxProfiles) {
+        onNotify(`This card runs at most ${caps.maxProfiles} profile(s) at once. Turn one off first — more would risk out-of-memory.`);
+        return;
+      }
+      onSelectedChange([...selected, { id: p.id, name: p.name, trigger: p.trigger, adapterPath: p.adapterPath, strength: Math.min(0.8, caps.maxTotalStrength - selected.reduce((s, x) => s + x.strength, 0)) }]);
     } else {
       onNotify(`"${p.name}" is not trained yet — train it first, then it can be called by name.`);
     }
@@ -297,6 +308,7 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
     <div className="space-y-4 p-4 overflow-y-auto">
       <div>
         <h2 className="text-base font-semibold text-white">Training Profiles</h2>
+        <p className="text-xs text-amber-300">{capsSummaryLine({ vramGb })}</p>
         <p className="text-xs text-[#94949D]">Teach the existing model your language, style, instrument or voice style. Name it, train it once, then call it by name when you make music. Profiles live inside the install folder.</p>
       </div>
 

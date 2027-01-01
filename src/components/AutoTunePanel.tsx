@@ -62,6 +62,10 @@ export async function runAutoTuneOnStem(args: {
   if (!decoded) {
     return { stems, outcome: { message: `Could not decode "${stem.name}" audio for auto-tune.` } };
   }
+  const tuneDurationSec = (decoded.channels[0]?.length || 0) / decoded.sampleRate;
+  if (tuneDurationSec > 1800) {
+    return { stems, outcome: { message: `Auto-tune render is capped at 1800s per pass (RAM cap); this lane is ${Math.round(tuneDurationSec)}s. Split the lane or render a range.` } };
+  }
   const analysis = analyzeAutoTune(
     decoded.channels,
     decoded.sampleRate,

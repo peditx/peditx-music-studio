@@ -1826,3 +1826,46 @@ assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
   assert.match(profiles.datasetReadiness('style', []).message, /dilute/);
 }
 console.log('pure-logic tests: all passed');
+
+// --- Unified caps / preflight (never unusable) ---
+{
+  const capsMod = await import('../src/lib/caps.ts');
+  const tiers = [0, 4, 6, 8, 10, 16, 24].map((v) => capsMod.capsForHardware({ vramGb: v }));
+  assert.equal(tiers[0].hasGpu, false);
+  assert.equal(tiers[4].trainingRank, 32); // his 10GB card
+  assert.equal(tiers[4].maxProfiles, 2);
+  assert.equal(tiers[4].maxDurationSec, 480);
+  assert.ok(tiers.every((c, i) => i === 0 || c.maxDurationSec >= tiers[i - 1].maxDurationSec));
+  // No GPU: GPU jobs blocked with alternative, autotune allowed
+  const noGpu = capsMod.preflightJob('music', { durationSec: 120 }, { vramGb: 0 });
+  assert.equal(noGpu.ok, false); assert.ok(noGpu.alternative);
+  assert.equal(capsMod.preflightJob('autotune', { durationSec: 120 }, { vramGb: 0 }).ok, true);
+  // 10GB: oversize request capped, not crashed
+  const capped = capsMod.preflightJob('music', { durationSec: 900, batch: 8, steps: 200 }, { vramGb: 10 });
+  assert.equal(capped.ok, true);
+  assert.equal(capped.effective.durationSec, 480);
+  assert.equal(capped.effective.batch, 2);
+  assert.equal(capped.effective.steps, 60);
+  assert.ok(capped.applied.length >= 3);
+  // Deep training rank 64 capped to 32 on 10GB so profile always loads
+  const train = capsMod.preflightJob('training', { trainingRank: 64 }, { vramGb: 10 });
+  assert.equal(train.effective.trainingRank, 32);
+  // Too many profiles / strength blocked
+  assert.equal(capsMod.preflightJob('music', { profileCount: 3 }, { vramGb: 10 }).ok, false);
+  assert.equal(capsMod.preflightJob('music', { profileCount: 2, totalStrength: 2 }, { vramGb: 10 }).ok, false);
+  assert.equal(capsMod.preflightJob('music', { profileCount: 2, totalStrength: 1.6 }, { vramGb: 10 }).ok, true);
+  // Disk preflight with reserve
+  assert.equal(capsMod.preflightJob('download', { downloadGb: 20 }, { vramGb: 10, freeDiskGb: 22 }).ok, false);
+  assert.equal(capsMod.preflightJob('download', { downloadGb: 20 }, { vramGb: 10, freeDiskGb: 40 }).ok, true);
+  // Poster capped per tier
+  assert.equal(capsMod.preflightJob('poster', { posterLongSide: 1024 }, { vramGb: 10 }).effective.posterLongSide, 768);
+  assert.equal(capsMod.preflightJob('poster', {}, { vramGb: 0 }).ok, false);
+  // Profile import validation
+  assert.equal(capsMod.validateProfileImport({ baseModel: 'acestep-v15-base', adapterMb: 900 }, 'acestep-v15-base', { vramGb: 10 }).ok, false);
+  assert.equal(capsMod.validateProfileImport({ baseModel: 'other', adapterMb: 100 }, 'acestep-v15-base', { vramGb: 10 }).ok, false);
+  assert.equal(capsMod.validateProfileImport({ baseModel: 'acestep-v15-base', adapterMb: 100 }, 'acestep-v15-base', { vramGb: 10 }).ok, true);
+  // OOM recovery, never dead end
+  assert.ok(capsMod.oomRecovery('CUDA out of memory')?.includes('retry smaller'));
+  assert.equal(capsMod.oomRecovery('file not found'), null);
+  assert.ok(capsMod.capsSummaryLine({ vramGb: 10 }).includes('max 480s'));
+}

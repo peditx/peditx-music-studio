@@ -33,6 +33,7 @@ import {
   formatTime,
 } from './data/aceCatalog';
 import { clampToCaps, gpuCapsForVram, maxDuration } from './lib/gpuCaps';
+import { oomRecovery, preflightJob } from './lib/caps';
 import {
   isLegacyBundledTitle,
   pruneTrackRecords,
@@ -1526,8 +1527,20 @@ export default function App() {
           notify(`Select the source audio file first — ${params.taskType} needs real input audio.`);
           return;
         }
+        const pre = preflightJob('music', {
+          durationSec: params.duration, batch: params.batchSize, steps: params.inferenceSteps,
+          modelVramMinGb: activeModel.vramMinGb,
+          profileCount: selectedProfilesRef.current.length,
+          totalStrength: selectedProfilesRef.current.reduce((s, p) => s + p.strength, 0),
+        }, { vramGb });
+        if (!pre.ok) {
+          setActiveJob(null);
+          notify(`${pre.blockedReason} ${pre.alternative ?? ''}`);
+          return;
+        }
         const caps = gpuCapsForVram(vramGb);
-        let effectiveParams = params;
+        let effectiveParams = { ...params, inferenceSteps: pre.effective.steps || params.inferenceSteps };
+        if (pre.applied.length) notify(`Card caps applied: ${pre.applied.join(', ')}. Estimated peak ${pre.estimatedPeakGb} GB.`);
         if (caps) {
           const withLm = params.thinking || params.creationMode === 'simple';
           const { duration, batchSize, clamped } = clampToCaps(
@@ -1721,7 +1734,7 @@ export default function App() {
       } catch (err) {
         if (jobCancelled(jobId)) return; // user cancelled; UI already freed
         setActiveJob(null);
-        notify(err instanceof Error ? err.message : 'ACE-Step API request failed.');
+        notify(oomRecovery(err instanceof Error ? err.message : '') ?? (err instanceof Error ? err.message : 'ACE-Step API request failed.'));
         return;
       }
     }
@@ -1767,6 +1780,11 @@ export default function App() {
           `This model needs at least ${activeModel.vramMinGb} GB VRAM; this GPU has ${vramGb.toFixed(1)} GB.`
         );
       }
+      const pre = preflightJob('stem', {
+        durationSec: track.duration, batch: 1, steps: activeModel.stepsDefault,
+        modelVramMinGb: activeModel.vramMinGb,
+      }, { vramGb });
+      if (!pre.ok) return fail(`${pre.blockedReason} ${pre.alternative ?? ''}`);
       const caps = gpuCapsForVram(vramGb);
       if (caps && track.duration > maxDuration(caps, false)) {
         return fail(

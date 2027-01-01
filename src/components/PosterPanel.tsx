@@ -18,6 +18,7 @@ import {
   type PosterSizeId,
   type PosterTemplateId,
 } from '../lib/poster';
+import { preflightJob } from '../lib/caps';
 import {
   cancelActiveOperation,
   generatePosterImage,
@@ -251,6 +252,8 @@ export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCo
     const decision = gpuJobDecision('poster', { musicRunning: musicJobRunning, posterRunning: false });
     if (!decision.ok) { setError(decision.message); return; }
     if (!gate.ok) { setError(gate.message); return; }
+    const pre = preflightJob('poster', { posterLongSide: Math.max(size.aiWidth, size.aiHeight) }, { vramGb });
+    if (!pre.ok) { setError(`${pre.blockedReason} ${pre.alternative ?? ''}`); return; }
     setBusy('generate'); setElapsed(0); setError('');
     try {
       const res = await generatePosterImage({
@@ -259,7 +262,8 @@ export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCo
           themes: track.themes || [], lyrics: track.lyrics || '', style,
         }),
         negativePrompt: POSTER_NEGATIVE_PROMPT,
-        width: capPosterAiSize(size.aiWidth, size.aiHeight).width, height: capPosterAiSize(size.aiWidth, size.aiHeight).height, seed: -1,
+        width: Math.min(capPosterAiSize(size.aiWidth, size.aiHeight).width, pre.effective.posterLongSide),
+        height: Math.min(capPosterAiSize(size.aiWidth, size.aiHeight).height, pre.effective.posterLongSide), seed: -1,
       });
       if (!res.ok || !res.bytes) { setError(res.message); return; }
       const url = URL.createObjectURL(new Blob([res.bytes], { type: 'image/png' }));

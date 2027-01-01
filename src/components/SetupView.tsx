@@ -44,6 +44,7 @@ import {
 } from '../lib/tauriBridge';
 import type { ApiConnectionConfig } from '../types/studio';
 import { gpuCapsForVram } from '../lib/gpuCaps';
+import { capsSummaryLine } from '../lib/caps';
 import { checkpointDirName, displayPath, displayText, isMainComponent } from '../lib/modelRegistry';
 import {
   diskSpaceForPath,
@@ -1246,6 +1247,8 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 Checkpoints (model downloads): {checkpointsRoot}
                 <br />
                 Free disk: {diskSummary}
+                <br />
+                Card caps: {capsSummaryLine({ vramGb: probe?.hardware.vram_gb ?? 0 })}
                 <br />
                 Setup/service log file: {logFilePath}
                 {probe?.ace_project_dir?.match(/^[Cc]:/) && (
