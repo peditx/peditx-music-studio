@@ -11,6 +11,8 @@ export interface BuiltChain {
   input: GainNode;
   output: GainNode;
   gateGains: { gain: GainNode; thresholdDb: number; releaseMs: number }[];
+  /** Automatable AudioParams keyed `${insertId}:${paramKey}`. */
+  paramNodes: Map<string, AudioParam>;
 }
 
 function saturationCurve(drive: number): Float32Array<ArrayBuffer> {
@@ -39,8 +41,10 @@ function lfo(ctx: BaseAudioContext, rateHz: number, depth: number, target: Audio
 function buildInsert(
   ctx: BaseAudioContext,
   insert: FxInsert,
-  gateGains: BuiltChain['gateGains']
+  gateGains: BuiltChain['gateGains'],
+  paramNodes: Map<string, AudioParam>
 ): { input: AudioNode; output: AudioNode } {
+  const reg = (key: string, param: AudioParam) => paramNodes.set(`${insert.id}:${key}`, param);
   const input = ctx.createGain();
   const output = ctx.createGain();
   const p = insert.params;
@@ -54,6 +58,7 @@ function buildInsert(
     input.connect(wetNode);
     wetNode.connect(wet);
     wet.connect(output);
+    reg('mix', wet.gain);
   };
 
   switch (insert.type) {
@@ -79,6 +84,9 @@ function buildInsert(
       high.type = 'highshelf';
       high.frequency.value = 8000;
       high.gain.value = p.highDb || 0;
+      reg('lowDb', low.gain);
+      reg('midDb', mid.gain);
+      reg('highDb', high.gain);
       head.connect(low);
       low.connect(mid);
       mid.connect(high);
@@ -92,7 +100,10 @@ function buildInsert(
       comp.attack.value = (p.attackMs ?? 8) / 1000;
       comp.release.value = (p.releaseMs ?? 160) / 1000;
       comp.knee.value = 18;
+      reg('thresholdDb', comp.threshold);
+      reg('ratio', comp.ratio);
       const makeup = ctx.createGain();
+      reg('makeupDb', makeup.gain);
       makeup.gain.value = Math.pow(10, (p.makeupDb || 0) / 20);
       input.connect(comp);
       comp.connect(makeup);
@@ -128,6 +139,7 @@ function buildInsert(
       comp.release.value = 0.06;
       const highGain = ctx.createGain();
       highGain.gain.value = Math.pow(10, -(p.amountDb || 0) / 40);
+      reg('amountDb', highGain.gain);
       input.connect(lowpass);
       lowpass.connect(output);
       input.connect(highpass);
@@ -197,6 +209,7 @@ function buildInsert(
       midGainR.gain.value = 0.5;
       const sideGainL = ctx.createGain();
       sideGainL.gain.value = width / 2;
+      reg('width', sideGainL.gain);
       const sideGainR = ctx.createGain();
       sideGainR.gain.value = -width / 2;
       const mid = ctx.createGain();
@@ -233,6 +246,7 @@ function buildInsert(
       peak.frequency.value = 1600;
       peak.Q.value = 1.1;
       peak.gain.value = amount * 5;
+      reg('amount', peak.gain);
       const shaper = ctx.createWaveShaper();
       shaper.curve = saturationCurve(p.drive ?? 18);
       shaper.oversample = '2x';
@@ -251,15 +265,16 @@ export function buildInsertChain(ctx: BaseAudioContext, inserts: FxInsert[]): Bu
   const input = ctx.createGain();
   const output = ctx.createGain();
   const gateGains: BuiltChain['gateGains'] = [];
+  const paramNodes = new Map<string, AudioParam>();
   let head: AudioNode = input;
   for (const insert of inserts) {
     if (insert.bypass) continue;
-    const built = buildInsert(ctx, insert, gateGains);
+    const built = buildInsert(ctx, insert, gateGains, paramNodes);
     head.connect(built.input);
     head = built.output;
   }
   head.connect(output);
-  return { input, output, gateGains };
+  return { input, output, gateGains, paramNodes };
 }
 
 export interface SendBuses {

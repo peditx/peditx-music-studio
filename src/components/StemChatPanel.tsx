@@ -19,6 +19,7 @@ import {
   type StemChatMessage,
   type StemChatRunResult,
   type StemChatPosterCommand,
+  type StemChatSidechainCommand,
   type StemChatVocalCommand,
 } from '../lib/stemChat';
 import type { AceModelSpec, StemTrack, StudioTrack } from '../types/studio';
@@ -38,6 +39,7 @@ interface StemChatPanelProps {
   onFxCommand?: (command: Extract<StemChatCommand, { kind: 'fx' }>) => Promise<string> | string;
   /** Automation envelope commands handled by Stems Studio (undoable). */
   onAutomationCommand?: (command: StemChatAutomationCommand) => Promise<string> | string;
+  onSidechainCommand?: (command: StemChatSidechainCommand) => Promise<string> | string;
   /** Auto-tune / vocal preset commands handled by Stems Studio. */
   onAutoTuneCommand?: (command: StemChatAutoTuneCommand) => Promise<string> | string;
   onVocalCommand?: (command: StemChatVocalCommand) => Promise<string> | string;
@@ -77,6 +79,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
   onMixCommand,
   onFxCommand,
   onAutomationCommand,
+  onSidechainCommand,
   onAutoTuneCommand,
   onVocalCommand,
   onPosterCommand,
@@ -246,6 +249,18 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
     }
     if (command.kind === 'mixer') {
       applyMixer(command);
+      return;
+    }
+    if (command.kind === 'sidechain') {
+      try {
+        const message = onSidechainCommand ? await onSidechainCommand(command) : null;
+        append({
+          role: 'assistant',
+          text: (message || 'Sidechain needs a source and target lane with audio first.') + (message ? undoHint(style) : ''),
+        });
+      } catch (err) {
+        append({ role: 'assistant', text: err instanceof Error ? err.message : String(err), status: 'error' });
+      }
       return;
     }
     if (command.kind === 'automation') {

@@ -35,7 +35,8 @@ import type {
   SynthEffects,
 } from '../types/studio';
 import type { StemChatMessage } from './stemChat';
-import { sanitizeEnvelope, sanitizeStemAutomation } from './automation';
+import { sanitizeEnvelope, sanitizeFxAutomation, sanitizeStemAutomation } from './automation';
+import { sanitizeSidechain } from './sidechain';
 import { sanitizeChordProgression } from './chords';
 import { isLegacyBundledTrack } from './trackMigration';
 
@@ -176,6 +177,8 @@ function stateFromUnknown(raw: Record<string, unknown>): ProjectState | null {
       stems: (t.stems || []).map((stem) => ({
         ...stem,
         automation: sanitizeStemAutomation(stem.automation),
+        sidechain: sanitizeSidechain(stem.sidechain),
+        fxAutomation: sanitizeFxAutomation(stem.fxAutomation),
       })),
     }));
   return {

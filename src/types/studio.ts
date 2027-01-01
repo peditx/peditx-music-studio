@@ -1,6 +1,34 @@
 /** 'vocal'/'stems' are legacy routes kept for migration into the unified Studio. */
 export type ViewRoute = 'create' | 'studio' | 'vocal' | 'stems' | 'lyrics' | 'models' | 'library' | 'likes' | 'training' | 'setup';
-export type StudioDockTab = 'chat' | 'vocal' | 'mix' | 'poster' | 'rvc';
+export type StudioDockTab = 'chat' | 'vocal' | 'mix' | 'poster' | 'rvc' | 'midi';
+
+/** MIDI lane data: notes are the source of truth, audio is a render. */
+export type MidiInstrumentId = 'piano' | 'strings' | 'bass' | 'synth' | 'drums' | 'santur';
+export type AudioToMidiMode = 'vocal' | 'melodic' | 'bass' | 'drums' | 'polyphonic';
+export interface MidiNote {
+  id: string;
+  /** MIDI note number 0..127 (drums: GM percussion map). */
+  pitch: number;
+  startSec: number;
+  durationSec: number;
+  /** 1..127 */
+  velocity: number;
+  channel?: number;
+  /** Detection confidence 0..1 when transcribed from audio. */
+  confidence?: number;
+}
+export interface MidiLaneData {
+  notes: MidiNote[];
+  instrument: MidiInstrumentId;
+  /** How these notes got here. */
+  source: 'audio-to-midi' | 'imported' | 'controller' | 'manual';
+  sourceStemId?: string;
+  mode?: AudioToMidiMode;
+  /** Mean detection confidence 0..1 (transcription honesty). */
+  confidence?: number;
+  /** Guide summary fed to Lego/generation (key/chords/melody). */
+  guideText?: string;
+}
 
 export type AceTaskType =
   | 'text2music'
@@ -69,12 +97,31 @@ export interface StemClip {
  * pan -1..1 (absolute), reverbSend/delaySend 0..1 (absolute send amount,
  * replacing the static send while the envelope is active).
  */
-export type AutomationParam = 'gain' | 'pan' | 'reverbSend' | 'delaySend';
+export type AutomationParam = 'gain' | 'pan' | 'reverbSend' | 'delaySend' | 'sidechainAmount';
 
 export interface AutomationPoint {
   id: string;
   timeSec: number;
   value: number;
+  /** Segment curve from this point to the next. Default linear. */
+  curve?: 'linear' | 'smooth' | 'step' | 'exp';
+}
+
+/** Sidechain ducking/compression: source lane drives this lane's gain. */
+export interface SidechainSettings {
+  enabled: boolean;
+  sourceStemId: string;
+  thresholdDb: number;
+  ratio: number;
+  attackMs: number;
+  releaseMs: number;
+  /** 0..1 depth scale on computed gain reduction. */
+  amount: number;
+  /** Detector band: full, low (kick), vocal presence, high. */
+  detectorBand: 'full' | 'low' | 'vocal' | 'high';
+  /** Duck only below this Hz (0 = full-band). */
+  targetBelowHz: number;
+  presetName?: string;
 }
 
 export interface AutomationEnvelope {
@@ -166,6 +213,12 @@ export interface StemTrack {
   fxChain?: FxInsert[];
   /** Send amounts to the shared reverb/delay buses, 0..1. */
   sends?: StemSends;
+  /** Lane kind: audio (default) or MIDI (notes + rendered audio). */
+  kind?: 'audio' | 'midi';
+  midi?: MidiLaneData;
+  sidechain?: SidechainSettings;
+  /** FX parameter automation keyed `${insertId}:${paramKey}`. */
+  fxAutomation?: Record<string, AutomationEnvelope>;
 }
 
 export type FxType =

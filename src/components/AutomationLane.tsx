@@ -2,6 +2,10 @@ import React, { useMemo, useRef, useState } from 'react';
 import type { AutomationEnvelope, AutomationParam } from '../types/studio';
 import {
   addAutomationPoint,
+  copyAutomationRange,
+  curveShape,
+  pasteAutomationRange,
+  setPointCurve,
   AUTOMATION_RANGES,
   clampAutomationValue,
   deleteAutomationPoint,
@@ -23,6 +27,8 @@ interface AutomationLaneProps {
   timelineWidth: number;
   currentTime: number;
   color: string;
+  /** FX-param automation: custom range/label, values in param units. */
+  rangeOverride?: { min: number; max: number; label: string };
   /** Live drag preview: update state without pushing undo. */
   onPreview: (envelope: AutomationEnvelope) => void;
   /** Finished edit: push undo (original = envelope before the gesture). */
@@ -48,11 +54,15 @@ export const AutomationLane: React.FC<AutomationLaneProps> = ({
   color,
   onPreview,
   onCommit,
+  rangeOverride,
 }) => {
-  const range = AUTOMATION_RANGES[param];
+  const range = rangeOverride
+    ? { ...rangeOverride, defaultValue: staticValue }
+    : AUTOMATION_RANGES[param];
   const duration = Math.max(1, durationSec);
   const [selectedId, setSelectedId] = useState<string>('');
   const [hover, setHover] = useState<{ timeSec: number; value: number } | null>(null);
+  const [clipboard, setClipboard] = useState<import('../types/studio').AutomationPoint[]>([]);
   const dragRef = useRef<{
     pointId: string;
     original: AutomationEnvelope | undefined;
@@ -61,9 +71,47 @@ export const AutomationLane: React.FC<AutomationLaneProps> = ({
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const normalized = useMemo(
-    () => normalizeEnvelope(envelope, param),
-    [envelope, param]
+    () =>
+      rangeOverride
+        ? {
+            bypass: Boolean(envelope?.bypass),
+            points: [...(envelope?.points || [])].sort((a, b) => a.timeSec - b.timeSec),
+          }
+        : normalizeEnvelope(envelope, param),
+    [envelope, param, rangeOverride]
   );
+  // FX values live in their own units: add/move without gain clamping.
+  const addPoint = (timeSec: number, value: number) =>
+    rangeOverride
+      ? {
+          bypass: false,
+          points: [
+            ...normalized.points.filter((pt) => Math.abs(pt.timeSec - timeSec) > 0.01),
+            {
+              id: `fx-auto-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              timeSec: Math.max(0, timeSec),
+              value: Math.max(range.min, Math.min(range.max, value)),
+            },
+          ].sort((a, b) => a.timeSec - b.timeSec),
+        }
+      : addAutomationPoint(normalized, param, timeSec, value);
+  const movePoint = (pointId: string, timeSec: number, value: number) =>
+    rangeOverride
+      ? {
+          ...normalized,
+          points: normalized.points
+            .map((pt) =>
+              pt.id === pointId
+                ? {
+                    ...pt,
+                    timeSec: Math.max(0, timeSec),
+                    value: Math.max(range.min, Math.min(range.max, value)),
+                  }
+                : pt
+            )
+            .sort((a, b) => a.timeSec - b.timeSec),
+        }
+      : moveAutomationPoint(normalized, param, pointId, timeSec, value);
   const active = envelopeIsActive(normalized);
   const selected = normalized.points.find((p) => p.id === selectedId);
 
@@ -78,18 +126,31 @@ export const AutomationLane: React.FC<AutomationLaneProps> = ({
     const y = Math.max(PAD_Y, Math.min(HEIGHT - PAD_Y, e.clientY - rect.top));
     const timeSec = (x / timelineWidth) * duration;
     const ratio = 1 - (y - PAD_Y) / (HEIGHT - PAD_Y * 2);
-    const value = clampAutomationValue(param, range.min + ratio * (range.max - range.min));
+    const rawValue = range.min + ratio * (range.max - range.min);
+    const value = rangeOverride ? Math.max(range.min, Math.min(range.max, rawValue)) : clampAutomationValue(param, rawValue);
     return { timeSec, value };
   };
 
   const polyline = useMemo(() => {
     if (!normalized.points.length) {
-      const y = yFor(clampAutomationValue(param, staticValue));
+      const y = yFor(Math.max(range.min, Math.min(range.max, staticValue)));
       return `0,${y} ${timelineWidth},${y}`;
     }
     const pts = normalized.points;
     const parts = [`0,${yFor(pts[0].value)}`];
-    for (const p of pts) parts.push(`${xFor(p.timeSec)},${yFor(p.value)}`);
+    for (let i = 0; i < pts.length; i += 1) {
+      const p = pts[i];
+      parts.push(`${xFor(p.timeSec)},${yFor(p.value)}`);
+      const next = pts[i + 1];
+      if (next && p.curve && p.curve !== 'linear') {
+        for (let k = 1; k < 12; k += 1) {
+          const t = k / 12;
+          const time = p.timeSec + (next.timeSec - p.timeSec) * t;
+          const value = p.value + (next.value - p.value) * curveShape(p.curve, t);
+          parts.push(`${xFor(time)},${yFor(value)}`);
+        }
+      }
+    }
     parts.push(`${timelineWidth},${yFor(pts[pts.length - 1].value)}`);
     return parts.join(' ');
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -98,7 +159,7 @@ export const AutomationLane: React.FC<AutomationLaneProps> = ({
   const handleBackgroundPointerDown = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
     const { timeSec, value } = fromEvent(e);
-    const next = addAutomationPoint(normalized, param, timeSec, value);
+    const next = addPoint(timeSec, value);
     const added = next.points.reduce((best, p) =>
       Math.abs(p.timeSec - timeSec) < Math.abs(best.timeSec - timeSec) ? p : best
     );
@@ -120,7 +181,7 @@ export const AutomationLane: React.FC<AutomationLaneProps> = ({
       if (!drag) return;
       drag.moved = true;
       const { timeSec, value } = fromEvent(ev as unknown as React.PointerEvent);
-      onPreview(moveAutomationPoint(normalized, param, drag.pointId, timeSec, value));
+      onPreview(movePoint(drag.pointId, timeSec, value));
     };
     const onUp = (ev: PointerEvent) => {
       const drag = dragRef.current;
@@ -129,10 +190,7 @@ export const AutomationLane: React.FC<AutomationLaneProps> = ({
       window.removeEventListener('pointerup', onUp);
       if (drag?.moved) {
         const { timeSec, value } = fromEvent(ev as unknown as React.PointerEvent);
-        onCommit(
-          moveAutomationPoint(normalized, param, drag.pointId, timeSec, value),
-          drag.original
-        );
+        onCommit(movePoint(drag.pointId, timeSec, value), drag.original);
       }
     };
     window.addEventListener('pointermove', onMove);
@@ -142,13 +200,7 @@ export const AutomationLane: React.FC<AutomationLaneProps> = ({
   const patchSelected = (patch: { timeSec?: number; value?: number }) => {
     if (!selected) return;
     onCommit(
-      moveAutomationPoint(
-        normalized,
-        param,
-        selected.id,
-        patch.timeSec ?? selected.timeSec,
-        patch.value ?? selected.value
-      ),
+      movePoint(selected.id, patch.timeSec ?? selected.timeSec, patch.value ?? selected.value),
       envelope
     );
   };
@@ -167,7 +219,7 @@ export const AutomationLane: React.FC<AutomationLaneProps> = ({
             : 'no points — click the lane to add'}
         </span>
         <span className="font-mono tabular-nums text-[#A1A1AA]">
-          {readout.timeSec.toFixed(2)}s · {formatAutomationValue(param, readout.value)}
+          {readout.timeSec.toFixed(2)}s · {rangeOverride ? readout.value.toFixed(2) : formatAutomationValue(param, readout.value)}
           {param === 'gain' || param === 'masterGain'
             ? ` (x${readout.value.toFixed(2)})`
             : ''}
@@ -209,6 +261,25 @@ export const AutomationLane: React.FC<AutomationLaneProps> = ({
                 aria-label="Automation point value"
               />
             </label>
+            <label className="flex items-center gap-1 text-[#A1A1AA]">
+              curve
+              <select
+                value={selected.curve || 'linear'}
+                onChange={(e) =>
+                  onCommit(
+                    setPointCurve(normalized, selected.id, e.target.value as typeof selected.curve),
+                    envelope
+                  )
+                }
+                className="bg-[#09090A] border border-white/10 rounded px-1.5 py-0.5 text-white"
+                aria-label="Segment curve to next point"
+              >
+                <option value="linear">Linear</option>
+                <option value="smooth">Smooth</option>
+                <option value="exp">Exp</option>
+                <option value="step">Step</option>
+              </select>
+            </label>
             <button
               type="button"
               onClick={() => {
@@ -222,6 +293,24 @@ export const AutomationLane: React.FC<AutomationLaneProps> = ({
           </>
         )}
         <span className="flex-1" />
+        <button
+          type="button"
+          disabled={!normalized.points.length}
+          onClick={() => setClipboard(copyAutomationRange(normalized, 0, duration))}
+          className="px-2 py-0.5 rounded bg-white/[0.06] text-[#A1A1AA] disabled:opacity-35"
+          title="Copy this envelope"
+        >
+          Copy
+        </button>
+        <button
+          type="button"
+          disabled={!clipboard.length}
+          onClick={() => onCommit(pasteAutomationRange(normalized, param, clipboard, currentTime), envelope)}
+          className="px-2 py-0.5 rounded bg-white/[0.06] text-[#A1A1AA] disabled:opacity-35"
+          title="Paste copied envelope at the playhead"
+        >
+          Paste at playhead
+        </button>
         <button
           type="button"
           disabled={!normalized.points.length}

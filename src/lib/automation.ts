@@ -34,10 +34,11 @@ export const AUTOMATION_RANGES: Record<AutomationParam | 'masterGain', Automatio
   pan: { min: -1, max: 1, defaultValue: 0, label: 'Pan' },
   reverbSend: { min: 0, max: 1, defaultValue: 0, label: 'Reverb Send' },
   delaySend: { min: 0, max: 1, defaultValue: 0, label: 'Delay Send' },
+  sidechainAmount: { min: 0, max: 1, defaultValue: 0.8, label: 'Sidechain Amount' },
   masterGain: { min: 0, max: 1.5, defaultValue: 1, label: 'Master Gain' },
 };
 
-export const AUTOMATION_PARAMS: AutomationParam[] = ['gain', 'pan', 'reverbSend', 'delaySend'];
+export const AUTOMATION_PARAMS: AutomationParam[] = ['gain', 'pan', 'reverbSend', 'delaySend', 'sidechainAmount'];
 
 export function clampAutomationValue(
   param: AutomationParam | 'masterGain',
@@ -65,6 +66,7 @@ export function normalizeEnvelope(
       id: p.id || newAutomationPointId(),
       timeSec: Math.max(0, p.timeSec),
       value: clampAutomationValue(param, p.value),
+      curve: p.curve,
     }))
     .sort((a, b) => a.timeSec - b.timeSec);
   const deduped: AutomationPoint[] = [];
@@ -110,10 +112,25 @@ export function sampleEnvelope(
       const span = b.timeSec - a.timeSec;
       if (span <= 0) return b.value;
       const t = (timeSec - a.timeSec) / span;
-      return a.value + (b.value - a.value) * t;
+      return a.value + (b.value - a.value) * curveShape(a.curve, t);
     }
   }
   return last.value;
+}
+
+/** Segment curve shapes between automation points. */
+export function curveShape(curve: AutomationPoint['curve'], t: number): number {
+  const x = Math.max(0, Math.min(1, t));
+  switch (curve) {
+    case 'step':
+      return x >= 1 ? 1 : 0;
+    case 'smooth':
+      return x * x * (3 - 2 * x);
+    case 'exp':
+      return (Math.exp(3 * x) - 1) / (Math.exp(3) - 1);
+    default:
+      return x;
+  }
 }
 
 /** Add a point (replacing any point at ~the same time). Undoable upstream. */
@@ -193,6 +210,8 @@ export function staticParamValue(stem: StemTrack, param: AutomationParam): numbe
       return stem.sends?.reverb ?? 0;
     case 'delaySend':
       return stem.sends?.delay ?? 0;
+    case 'sidechainAmount':
+      return stem.sidechain?.amount ?? 0.8;
   }
 }
 
@@ -301,12 +320,38 @@ export function scheduleEnvelope(
   const points = [...envelope!.points].sort((a, b) => a.timeSec - b.timeSec);
   const startValue = sampleEnvelope(envelope, options.startOffsetSec, options.fallback);
   param.setValueAtTime(startValue * scale, options.ctxTimeAtOffset);
+  let prevTime = options.startOffsetSec;
+  let prevValue = startValue;
   for (const point of points) {
-    if (point.timeSec <= options.startOffsetSec + 1e-6) continue;
-    param.linearRampToValueAtTime(
-      point.value * scale,
-      options.ctxTimeAtOffset + (point.timeSec - options.startOffsetSec)
-    );
+    if (point.timeSec <= options.startOffsetSec + 1e-6) {
+      prevTime = point.timeSec;
+      prevValue = point.value;
+      continue;
+    }
+    const segStart = Math.max(prevTime, options.startOffsetSec);
+    const curve = points[points.indexOf(point) - 1]?.curve;
+    if (!curve || curve === 'linear') {
+      param.linearRampToValueAtTime(
+        point.value * scale,
+        options.ctxTimeAtOffset + (point.timeSec - options.startOffsetSec)
+      );
+    } else if (curve === 'step') {
+      param.setValueAtTime(prevValue * scale, options.ctxTimeAtOffset + (point.timeSec - options.startOffsetSec) - 0.001);
+      param.setValueAtTime(point.value * scale, options.ctxTimeAtOffset + (point.timeSec - options.startOffsetSec));
+    } else {
+      // Smooth/exp: sample the same curveShape math the UI draws.
+      const steps = 16;
+      for (let i = 1; i <= steps; i += 1) {
+        const t = segStart + ((point.timeSec - segStart) * i) / steps;
+        const value = sampleEnvelope(envelope, t, options.fallback);
+        param.linearRampToValueAtTime(
+          value * scale,
+          options.ctxTimeAtOffset + (t - options.startOffsetSec)
+        );
+      }
+    }
+    prevTime = point.timeSec;
+    prevValue = point.value;
   }
   return true;
 }
@@ -348,6 +393,9 @@ export function sanitizeEnvelope(
       id: typeof p.id === 'string' && p.id ? p.id : newAutomationPointId(),
       timeSec: p.timeSec,
       value: p.value,
+      curve: ['linear', 'smooth', 'step', 'exp'].includes(String(p.curve))
+        ? (p.curve as AutomationPoint['curve'])
+        : undefined,
     });
   }
   if (!points.length) return undefined;
@@ -361,6 +409,87 @@ export function sanitizeStemAutomation(raw: unknown): StemAutomation | undefined
   for (const param of AUTOMATION_PARAMS) {
     const envelope = sanitizeEnvelope(record[param], param);
     if (envelope) out[param] = envelope;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+
+/** Copy points inside [startSec, endSec], rebased to 0 for paste. */
+export function copyAutomationRange(
+  envelope: AutomationEnvelope | undefined,
+  startSec: number,
+  endSec: number
+): AutomationPoint[] {
+  if (!envelope) return [];
+  return envelope.points
+    .filter((p) => p.timeSec >= startSec && p.timeSec <= endSec)
+    .map((p) => ({ ...p, id: newAutomationPointId(), timeSec: p.timeSec - startSec }));
+}
+
+/** Paste copied points at `atSec`, replacing points in the pasted span. */
+export function pasteAutomationRange(
+  envelope: AutomationEnvelope | undefined,
+  param: AutomationParam | 'masterGain',
+  copied: AutomationPoint[],
+  atSec: number
+): AutomationEnvelope {
+  if (!copied.length) return normalizeEnvelope(envelope, param);
+  const span = Math.max(...copied.map((p) => p.timeSec));
+  const kept = normalizeEnvelope(envelope, param).points.filter(
+    (p) => p.timeSec < atSec - 0.01 || p.timeSec > atSec + span + 0.01
+  );
+  const pasted = copied.map((p) => ({
+    ...p,
+    id: newAutomationPointId(),
+    timeSec: atSec + p.timeSec,
+  }));
+  return normalizeEnvelope({ bypass: false, points: [...kept, ...pasted] }, param);
+}
+
+export function setPointCurve(
+  envelope: AutomationEnvelope,
+  pointId: string,
+  curve: AutomationPoint['curve']
+): AutomationEnvelope {
+  return {
+    ...envelope,
+    points: envelope.points.map((p) => (p.id === pointId ? { ...p, curve } : p)),
+  };
+}
+
+/** FX automation key: `${insertId}:${paramKey}`. */
+export const fxAutomationKey = (insertId: string, paramKey: string) => `${insertId}:${paramKey}`;
+
+export function sanitizeFxAutomation(
+  raw: unknown
+): Record<string, AutomationEnvelope> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: Record<string, AutomationEnvelope> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key.includes(':')) continue;
+    // FX values keep their own units (dB, Hz, ms): parse without the
+    // gain-range clamping sanitizeEnvelope applies.
+    if (!value || typeof value !== 'object') continue;
+    const record = value as Record<string, unknown>;
+    if (!Array.isArray(record.points)) continue;
+    const points: AutomationPoint[] = [];
+    for (const entry of record.points) {
+      if (!entry || typeof entry !== 'object') continue;
+      const pt = entry as Record<string, unknown>;
+      if (typeof pt.timeSec !== 'number' || typeof pt.value !== 'number') continue;
+      points.push({
+        id: typeof pt.id === 'string' && pt.id ? pt.id : newAutomationPointId(),
+        timeSec: Math.max(0, pt.timeSec),
+        value: pt.value,
+        curve: ['linear', 'smooth', 'step', 'exp'].includes(String(pt.curve))
+          ? (pt.curve as AutomationPoint['curve'])
+          : undefined,
+      });
+    }
+    if (points.length) {
+      points.sort((a, b) => a.timeSec - b.timeSec);
+      out[key] = { bypass: record.bypass === true, points };
+    }
   }
   return Object.keys(out).length ? out : undefined;
 }

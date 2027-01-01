@@ -49,9 +49,14 @@ import {
   AUTOMATION_RANGES,
 } from '../lib/automation';
 import { RecordPanel } from './RecordPanel';
+import { MidiPanel } from './MidiPanel';
+import { SidechainPanel } from './SidechainPanel';
+import { SIDECHAIN_PRESETS, clampSidechain } from '../lib/sidechain';
+import { fxAutomationKey } from '../lib/automation';
 import { ExportDialog } from './ExportDialog';
 import type {
   StemChatAutomationCommand,
+  StemChatSidechainCommand,
   StemChatAutoTuneCommand,
   StemChatCommand,
   StemChatEditCommand,
@@ -250,6 +255,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   const [redoStack, setRedoStack] = useState<UndoSnapshot[]>([]);
   const [automationOpen, setAutomationOpen] = useState(false);
   const [automationParam, setAutomationParam] = useState<AutomationParam | 'masterGain'>('gain');
+  const [fxAutoKey, setFxAutoKey] = useState<string>('');
   const [chordsOpen, setChordsOpen] = useState(false);
   const [autoTuneStemId, setAutoTuneStemId] = useState<string>('');
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
@@ -796,6 +802,52 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
     );
   };
 
+  // --- Chat: sidechain commands («سایدچین کیک روی بیس بزن») ---
+  const handleChatSidechain = async (
+    command: StemChatSidechainCommand
+  ): Promise<string> => {
+    const byClass = (cls?: AceTrackClass) =>
+      cls ? activeTrack.stems.filter((x) => x.trackClass === cls && x.customAudioUrl).pop() : undefined;
+    const source = byClass(command.instruments[0]?.trackClass) ||
+      activeTrack.stems.find((x) => x.trackClass === 'drums' && x.customAudioUrl);
+    if (!source) return 'No source lane with audio for sidechain yet; extract drums or vocal first.';
+    const namedTarget = byClass(command.instruments[1]?.trackClass);
+    const targets = namedTarget
+      ? [namedTarget]
+      : activeTrack.stems.filter(
+          (x) => x.id !== source.id && x.customAudioUrl && x.trackClass !== 'vocals'
+        );
+    if (!targets.length) return 'No target lane to duck yet.';
+    if (command.action === 'remove') {
+      commitStems(
+        activeTrack.stems.map((x) =>
+          targets.some((t) => t.id === x.id) ? { ...x, sidechain: undefined } : x
+        )
+      );
+      return `Sidechain removed from ${targets.map((t) => t.name).join(', ')}.`;
+    }
+    const preset =
+      SIDECHAIN_PRESETS.find((p) => p.id === command.presetId) ||
+      SIDECHAIN_PRESETS.find((p) => p.id === (source.trackClass === 'vocals' ? 'vocal-music' : 'kick-bass'))!;
+    commitStems(
+      activeTrack.stems.map((x) => {
+        if (!targets.some((t) => t.id === x.id)) return x;
+        const existing = x.sidechain;
+        const base = existing && command.action !== 'apply'
+          ? existing
+          : { ...preset.settings, sourceStemId: source.id, presetName: preset.label };
+        const amount =
+          command.action === 'stronger'
+            ? Math.min(1, base.amount + 0.2)
+            : command.action === 'softer'
+              ? Math.max(0.05, base.amount - 0.2)
+              : base.amount;
+        return { ...x, sidechain: clampSidechain({ ...base, sourceStemId: source.id, amount, enabled: true }) };
+      })
+    );
+    return `${preset.label}: ${source.name} ducks ${targets.map((t) => t.name).join(', ')}. Watch the GR meter in Mix / FX while it plays.`;
+  };
+
   // --- Chat: automation commands ---
   const handleChatAutomation = async (
     command: StemChatAutomationCommand
@@ -1276,7 +1328,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
             ● Record
           </button>
           <div className="flex items-center gap-1" role="tablist" aria-label="Studio dock">
-            {([['chat', 'Chat'], ['vocal', 'Vocal'], ['rvc', 'My Voice'], ['mix', 'Mix / FX'], ['poster', 'Poster']] as const).map(([tab, label]) => (
+            {([['chat', 'Chat'], ['vocal', 'Vocal'], ['rvc', 'My Voice'], ['midi', 'MIDI'], ['mix', 'Mix / FX'], ['poster', 'Poster']] as const).map(([tab, label]) => (
               <button
                 key={tab} type="button" role="tab" aria-selected={dockTab === tab}
                 onClick={() => onDockTabChange(tab)}
@@ -2468,7 +2520,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
       </div>
       <aside className="w-[380px] max-w-[46vw] shrink-0 border-l border-white/[0.08] min-h-0 flex flex-col bg-[#0F0F11]">
         <div className="flex items-center gap-1 px-2.5 py-2 border-b border-white/[0.08] shrink-0" role="tablist" aria-label="Studio panels">
-          {([['chat', 'Chat'], ['vocal', 'Vocal'], ['rvc', 'My Voice'], ['mix', 'Mix / FX'], ['poster', 'Poster']] as const).map(([tab, label]) => (
+          {([['chat', 'Chat'], ['vocal', 'Vocal'], ['rvc', 'My Voice'], ['midi', 'MIDI'], ['mix', 'Mix / FX'], ['poster', 'Poster']] as const).map(([tab, label]) => (
             <button key={tab} type="button" role="tab" aria-selected={dockTab === tab}
               onClick={() => onDockTabChange(tab)}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${dockTab === tab ? 'bg-white/[0.14] border-white/30 text-white' : 'bg-white/[0.04] border-white/[0.08] text-[#94949D] hover:text-white'}`}>
@@ -2492,6 +2544,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
               onMixCommand={handleChatMix}
               onFxCommand={handleChatFx}
               onAutomationCommand={handleChatAutomation}
+              onSidechainCommand={handleChatSidechain}
               onAutoTuneCommand={handleChatAutoTune}
               onVocalCommand={handleChatVocal}
               onPosterCommand={() => { onDockTabChange('poster'); return 'Poster panel is open — template poster is ready now, AI art is optional there.'; }}
@@ -2505,6 +2558,23 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
             />
           )}
           {dockTab === 'vocal' && vocalPanel}
+          {dockTab === 'midi' && (
+            <div className="flex-1 min-h-0 overflow-y-auto p-3">
+              <MidiPanel
+                track={activeTrack}
+                selectedStem={selectedStem}
+                currentTime={currentTime}
+                isPlaying={isPlaying}
+                onCommitStems={commitStems}
+                onSelectStem={setSelectedStemId}
+                onChordProgressionChange={onChordProgressionChange}
+                onTogglePlay={onTogglePlay}
+                onStop={onStop}
+                onToggleMetronome={onToggleMetronome}
+                onNotify={onNotify}
+              />
+            </div>
+          )}
           {dockTab === 'poster' && (<div className="flex-1 min-h-0 overflow-y-auto p-3">{posterPanel}</div>)}
           {dockTab === 'rvc' && (<div className="flex-1 min-h-0 overflow-y-auto p-3">{rvcPanel}</div>)}
           {dockTab === 'mix' && (
@@ -2539,6 +2609,71 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
                   disabled={exporting || !realStemCount} onClick={() => setExportOpen(true)}>
                   Export mix ({realStemCount} real stems)
                 </button>
+              </div>
+              <div className="rounded-lg border border-white/[0.08] bg-white/[0.03] p-3">
+                <SidechainPanel
+                  track={activeTrack}
+                  selectedStem={selectedStem}
+                  onCommitStems={commitStems}
+                  onNotify={onNotify}
+                />
+              </div>
+              <div className="rounded-lg border border-white/[0.08] bg-white/[0.03] p-3 space-y-2">
+                <div className="font-semibold text-white">FX automation — {selectedStem?.name || 'no lane'}</div>
+                {selectedStem?.fxChain?.length ? (
+                  <>
+                    <select
+                      className="bg-white/[0.06] border border-white/10 rounded-lg px-2 py-1.5 text-xs text-white w-full"
+                      value={fxAutoKey}
+                      onChange={(e) => setFxAutoKey(e.target.value)}
+                      aria-label="FX parameter to automate"
+                    >
+                      <option value="">Choose an FX parameter…</option>
+                      {selectedStem.fxChain.filter((i) => !i.bypass).flatMap((insert) =>
+                        FX_DEFS[insert.type].params.map((param) => (
+                          <option key={fxAutomationKey(insert.id, param.key)} value={fxAutomationKey(insert.id, param.key)}>
+                            {FX_DEFS[insert.type].label} · {param.label}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                    {fxAutoKey && (() => {
+                      const [insertId, paramKey] = fxAutoKey.split(':');
+                      const insert = selectedStem.fxChain!.find((i) => i.id === insertId);
+                      const def = insert ? FX_DEFS[insert.type].params.find((p) => p.key === paramKey) : undefined;
+                      if (!insert || !def) return null;
+                      return (
+                        <AutomationLane
+                          param="gain"
+                          rangeOverride={{ min: def.min, max: def.max, label: `${FX_DEFS[insert.type].label} ${def.label}` }}
+                          envelope={selectedStem.fxAutomation?.[fxAutoKey]}
+                          staticValue={insert.params[paramKey] ?? def.min}
+                          durationSec={activeTrack.duration || 0}
+                          timelineWidth={340}
+                          currentTime={currentTime}
+                          color={selectedStem.color}
+                          onPreview={(envelope) =>
+                            onUpdateStems(activeTrack.stems.map((x) =>
+                              x.id === selectedStem.id
+                                ? { ...x, fxAutomation: { ...(x.fxAutomation || {}), [fxAutoKey]: envelope } }
+                                : x
+                            ))
+                          }
+                          onCommit={(envelope) =>
+                            commitStems(activeTrack.stems.map((x) =>
+                              x.id === selectedStem.id
+                                ? { ...x, fxAutomation: { ...(x.fxAutomation || {}), [fxAutoKey]: envelope } }
+                                : x
+                            ))
+                          }
+                        />
+                      );
+                    })()}
+                    <p className="text-[#71717A]">Drawn FX curves render identically in playback and export.</p>
+                  </>
+                ) : (
+                  <p className="text-[#94949D]">Add an FX insert to this lane first (FX rack below), then automate its parameters here.</p>
+                )}
               </div>
             </div>
           )}

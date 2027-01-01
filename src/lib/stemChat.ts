@@ -185,6 +185,16 @@ export interface StemChatProfileCommand {
   lang: StemChatLang;
 }
 
+export interface StemChatSidechainCommand {
+  kind: 'sidechain';
+  action: 'apply' | 'remove' | 'stronger' | 'softer';
+  /** [source, target] in the order named; target may be absent (= music). */
+  instruments: StemChatInstrument[];
+  presetId?: string;
+  raw: string;
+  lang: StemChatLang;
+}
+
 export interface StemChatPosterCommand {
   kind: 'poster';
   raw: string;
@@ -208,6 +218,7 @@ export type StemChatCommand =
   | StemChatAutoTuneCommand
   | StemChatVocalCommand
   | StemChatPosterCommand
+  | StemChatSidechainCommand
   | StemChatProfileCommand
   | StemChatHelpCommand;
 
@@ -280,6 +291,7 @@ const INSTRUMENTS: InstrumentAlias[] = [
   { aliases: ['کیبورد', 'keyboard', 'keys'], trackClass: 'keyboard', promptName: 'keyboard' },
   { aliases: ['سینث', 'synth'], trackClass: 'synth', promptName: 'synthesizer' },
   { aliases: ['گیتار', 'guitar'], trackClass: 'guitar', promptName: 'guitar' },
+  { aliases: ['کیک درام', 'کیک', 'kick drum', 'kick'], trackClass: 'drums', promptName: 'kick drum' },
   { aliases: ['درامز', 'درام', 'drums', 'drum kit', 'drum'], trackClass: 'drums', promptName: 'drums' },
   { aliases: ['تنبک', 'tombak'], trackClass: 'percussion', promptName: 'tombak, Persian goblet drum', mapped: true },
   { aliases: ['کاخن', 'cajon'], trackClass: 'percussion', promptName: 'cajon', mapped: true },
@@ -503,6 +515,26 @@ export function parseStemChatCommand(input: string): StemChatCommand {
   if (has(text, ['وکال رو جلوتر', 'وکال را جلوتر', 'صدای وکال رو جلو', 'vocal forward', 'bring the vocal forward', 'vocals forward'])) return mixCmd('vocal_front');
   if (has(text, ['صدا رو گرم', 'صدا را گرم', 'گرم ترش کن', 'گرم‌ترش کن', 'warm it up', 'warmer'])) return mixCmd('warm');
   if (has(text, ['بلندترش کن', 'بلند ترش کن', 'خراب نشه', 'louder', 'make it louder'])) return mixCmd('louder');
+
+  // --- Sidechain commands («سایدچین کیک روی بیس بزن») ---
+  if (has(text, ['سایدچین', 'ساید چین', 'sidechain', 'side chain', 'داکینگ', 'ducking', 'پمپینگ', 'pumping'])) {
+    const action = has(text, ['حذف', 'بردار', 'خاموش', 'remove', 'clear', 'off'])
+      ? 'remove'
+      : has(text, ['قوی تر', 'قوی‌تر', 'بیشتر', 'stronger', 'more'])
+        ? 'stronger'
+        : has(text, ['کمتر', 'ملایم تر', 'softer', 'less', 'gentler'])
+          ? 'softer'
+          : 'apply';
+    const presetId =
+      instruments[0]?.trackClass === 'vocals'
+        ? 'vocal-music'
+        : instruments[1]?.trackClass === 'bass'
+          ? 'kick-bass'
+          : instruments[1]?.trackClass === 'synth'
+            ? 'kick-pad'
+            : undefined;
+    return { kind: 'sidechain', action, instruments, presetId, raw, lang };
+  }
 
   // --- Automation commands (breakpoint envelopes, app-side, undoable) ---
   // Checked before mixer/edit so «صدای گیتار رو آخرش کم کن» writes a

@@ -1942,3 +1942,190 @@ console.log('pure-logic tests: all passed');
   assert.equal(nim.nimDecision({ ...base, healthy: true, hasApiKey: true, config: { endpoint: 'https://integrate.api.nvidia.com', enabled: true } }).use, true);
   assert.ok(nim.NIM_EXPLANATION.includes('does not run natively on Windows'));
 }
+
+// --- MIDI system + sidechain + expanded automation (measured audio) ---
+{
+  const midi = await import('../src/lib/midi.ts');
+  const sc = await import('../src/lib/sidechain.ts');
+  const auto = await import('../src/lib/automation.ts');
+  const sr = 44100;
+  const tone = (freq: number, sec: number, amp = 0.5) => {
+    const out = new Float32Array(Math.floor(sec * sr));
+    for (let i = 0; i < out.length; i += 1) out[i] = Math.sin((2 * Math.PI * freq * i) / sr) * amp;
+    return out;
+  };
+  const rmsDb = (data: Float32Array, fromSec: number, toSec: number) => {
+    const a = Math.floor(fromSec * sr);
+    const b = Math.min(data.length, Math.floor(toSec * sr));
+    let sum = 0;
+    for (let i = a; i < b; i += 1) sum += data[i] * data[i];
+    return 10 * Math.log10(sum / Math.max(1, b - a) + 1e-12);
+  };
+
+  // Audio→MIDI: synthetic melody C4 E4 G4 must come back as those notes
+  const melody = new Float32Array(sr * 3);
+  [261.63, 329.63, 392].forEach((freq, idx) => {
+    melody.set(tone(freq, 0.9, 0.45), Math.floor(idx * sr));
+  });
+  const transcribed = midi.audioToMidi([melody], sr, 'melodic');
+  const pitches = transcribed.notes.map((n) => n.pitch);
+  assert.ok(pitches.includes(60) && pitches.includes(64) && pitches.includes(67),
+    `melody notes detected: ${pitches.join(',')}`);
+  assert.ok(transcribed.confidence > 0.5, `confidence ${transcribed.confidence}`);
+
+  // Drums: kick bursts at 0s/1s + hat bursts at 0.5s/1.5s
+  const drumAudio = new Float32Array(sr * 2);
+  const burst = (atSec: number, freq: number, amp: number, decay: number) => {
+    const start = Math.floor(atSec * sr);
+    for (let i = 0; i < sr * 0.25 && start + i < drumAudio.length; i += 1) {
+      const t = i / sr;
+      drumAudio[start + i] += Math.sin(2 * Math.PI * freq * t) * amp * Math.exp(-t * decay)
+        + (freq > 3000 ? (Math.random() * 2 - 1) * amp * 0.7 * Math.exp(-t * decay) : 0);
+    }
+  };
+  burst(0.05, 55, 0.95, 18); burst(1.05, 55, 0.95, 18);
+  burst(0.55, 8000, 0.5, 60); burst(1.55, 8000, 0.5, 60);
+  const drumNotes = midi.audioToMidi([drumAudio], sr, 'drums').notes;
+  assert.ok(drumNotes.some((n) => n.pitch === 36), `kick detected: ${drumNotes.map((n) => n.pitch)}`);
+  assert.ok(drumNotes.some((n) => n.pitch === 42 || n.pitch === 46), 'hat detected');
+
+  // Polyphonic: C major triad held 1.5s
+  const triad = new Float32Array(sr * 2);
+  for (const freq of [261.63, 329.63, 392]) {
+    const t = tone(freq, 1.5, 0.3);
+    for (let i = 0; i < t.length; i += 1) triad[i] += t[i];
+  }
+  const poly = midi.audioToMidi([triad], sr, 'polyphonic').notes.map((n) => n.pitch);
+  assert.ok(poly.includes(60) && poly.includes(67), `triad partials: ${poly.join(',')}`);
+
+  // SMF roundtrip preserves pitch/time/velocity/tempo
+  const original = [
+    { id: 'a', pitch: 60, startSec: 0, durationSec: 0.5, velocity: 100 },
+    { id: 'b', pitch: 64, startSec: 0.5, durationSec: 0.25, velocity: 80 },
+    { id: 'c', pitch: 36, startSec: 1, durationSec: 0.12, velocity: 120, channel: 9 },
+  ];
+  const parsed = midi.parseSmf(midi.writeSmf(original, { bpm: 120, instrument: 'piano', name: 'Test' }));
+  assert.equal(parsed.notes.length, 3);
+  assert.equal(parsed.bpm, 120);
+  assert.equal(parsed.name, 'Test');
+  assert.ok(Math.abs(parsed.notes[1].startSec - 0.5) < 0.01);
+  assert.equal(parsed.notes[2].channel, 9);
+  assert.equal(parsed.notes[0].velocity, 100);
+
+  // Quantize snaps to 1/16 at 120 BPM (grid 0.125s)
+  const q = midi.quantizeNotes([{ id: 'x', pitch: 60, startSec: 0.13, durationSec: 0.2, velocity: 90 }], 120, 4);
+  assert.ok(Math.abs(q[0].startSec - 0.125) < 1e-9, `quantized ${q[0].startSec}`);
+
+  // MIDI lane renders audible, non-silent audio with energy at note time
+  const rendered = midi.renderMidiToChannels(
+    [{ id: 'n', pitch: 69, startSec: 0.25, durationSec: 0.75, velocity: 110 }],
+    'piano',
+    { sampleRate: sr, durationSec: 1.5 }
+  );
+  const beforeDb = rmsDb(rendered.channels[0], 0, 0.2);
+  const duringDb = rmsDb(rendered.channels[0], 0.3, 0.9);
+  assert.ok(duringDb > beforeDb + 30, `midi render audible: before ${beforeDb.toFixed(1)}dB during ${duringDb.toFixed(1)}dB`);
+  assert.ok(duringDb > -30, `midi render level ${duringDb.toFixed(1)}dB`);
+  const drumRender = midi.renderMidiToChannels(
+    [{ id: 'k', pitch: 36, startSec: 0, durationSec: 0.2, velocity: 127, channel: 9 }],
+    'drums', { sampleRate: sr, durationSec: 0.5 }
+  );
+  assert.ok(rmsDb(drumRender.channels[0], 0, 0.2) > -25, 'kick render audible');
+
+  // Guide summary names chords/key
+  const guide = midi.midiGuideSummary(original.slice(0, 2), 120);
+  assert.ok(guide.text.includes('MIDI guide') && guide.chords.length >= 1);
+
+  // Controller mapping: learn CC7 -> lane volume, apply scaled; note -> play
+  const learned = midi.learnMapping([], 'laneVolume', midi.parseMidiMessage([0xb0, 7, 64]));
+  assert.ok(learned && learned[0].control === 7);
+  const action = midi.controllerAction(learned!, midi.parseMidiMessage([0xb0, 7, 127]));
+  assert.equal(action?.target, 'laneVolume');
+  assert.equal(action?.value, 1);
+  const panAction = midi.controllerAction(
+    midi.learnMapping([], 'lanePan', midi.parseMidiMessage([0xb2, 10, 0]))!,
+    midi.parseMidiMessage([0xb2, 10, 0])
+  );
+  assert.equal(panAction?.value, -1);
+  assert.equal(midi.parseMidiMessage([0xe0, 0, 64]).bend, 0);
+  assert.equal(midi.webMidiState(false).ok, false);
+
+  // Sidechain measured: kick hits duck a constant bass tone by real dB
+  const bass = tone(55, 2, 0.6);
+  const kick = new Float32Array(sr * 2);
+  for (const at of [0.1, 1.1]) {
+    const start = Math.floor(at * sr);
+    for (let i = 0; i < sr * 0.3; i += 1) {
+      const t = i / sr;
+      kick[start + i] = Math.sin(2 * Math.PI * (110 * Math.exp(-t * 25) + 45) * t) * 0.98 * Math.exp(-t * 14);
+    }
+  }
+  const preset = sc.SIDECHAIN_PRESETS.find((p) => p.id === 'kick-bass')!;
+  const curve = sc.sidechainCurve([kick], sr, { ...preset.settings, sourceStemId: 'drums' });
+  assert.ok(curve.maxReductionDb > 4, `max GR ${curve.maxReductionDb.toFixed(1)}dB`);
+  const ducked = new Float32Array(bass.length);
+  for (let i = 0; i < bass.length; i += 1) {
+    const idx = Math.min(curve.gains.length - 1, Math.floor(i / sr / curve.hopSec));
+    ducked[i] = bass[i] * curve.gains[idx];
+  }
+  const duckDbAtKick = rmsDb(bass, 0.12, 0.3) - rmsDb(ducked, 0.12, 0.3);
+  const duckDbBetween = rmsDb(bass, 0.75, 0.95) - rmsDb(ducked, 0.75, 0.95);
+  assert.ok(duckDbAtKick > 3.5, `bass ducked ${duckDbAtKick.toFixed(1)}dB on kick`);
+  assert.ok(duckDbBetween < duckDbAtKick - 2, `recovery between kicks: ${duckDbBetween.toFixed(1)}dB`);
+  // Amount automation scales depth: amount 0 = no ducking
+  const noDuck = sc.sidechainCurve([kick], sr, { ...preset.settings, sourceStemId: 'drums' },
+    { amountAt: () => 0 });
+  assert.equal(noDuck.maxReductionDb, 0);
+  // Vocal detector ignores pure low kick rumble more than low detector
+  const vocalCurve = sc.sidechainCurve([kick], sr,
+    { ...preset.settings, sourceStemId: 'x', detectorBand: 'vocal' });
+  assert.ok(vocalCurve.maxReductionDb < curve.maxReductionDb,
+    `vocal band GR ${vocalCurve.maxReductionDb.toFixed(1)} < low band ${curve.maxReductionDb.toFixed(1)}`);
+
+  // Automation curves change rendered output measurably
+  const env = {
+    bypass: false,
+    points: [
+      { id: 'p1', timeSec: 0, value: 1, curve: 'smooth' as const },
+      { id: 'p2', timeSec: 1, value: 0.1 },
+      { id: 'p3', timeSec: 2, value: 1, curve: 'step' as const },
+      { id: 'p4', timeSec: 3, value: 0.2 },
+    ],
+  };
+  assert.equal(auto.sampleEnvelope(env, 0, 1), 1);
+  assert.ok(Math.abs(auto.sampleEnvelope(env, 0.5, 1) - 0.55) < 0.02, 'smooth midpoint');
+  assert.equal(auto.sampleEnvelope(env, 2.5, 1), 1, 'step holds');
+  assert.equal(auto.sampleEnvelope(env, 3, 1), 0.2);
+  const autoSignal = tone(220, 2, 0.5);
+  const autoRendered = new Float32Array(autoSignal.length);
+  for (let i = 0; i < autoSignal.length; i += 1) {
+    autoRendered[i] = autoSignal[i] * auto.sampleEnvelope(env, i / sr, 1);
+  }
+  const autoDropDb = rmsDb(autoSignal, 0.85, 1.0) - rmsDb(autoRendered, 0.85, 1.0);
+  assert.ok(autoDropDb > 12, `automation rendered drop ${autoDropDb.toFixed(1)}dB`);
+  // Copy/paste range rebases and replaces
+  const copied = auto.copyAutomationRange(env, 0, 1);
+  const pasted = auto.pasteAutomationRange(env, 'gain', copied, 5);
+  assert.ok(pasted.points.some((p) => Math.abs(p.timeSec - 5) < 1e-9 && p.value === 1));
+  assert.ok(pasted.points.some((p) => Math.abs(p.timeSec - 6) < 1e-9 && p.value === 0.1));
+  // Sidechain amount is a first-class automation param
+  assert.ok(auto.AUTOMATION_PARAMS.includes('sidechainAmount'));
+
+  // Chat: «سایدچین کیک روی بیس بزن» parses source=drums target=bass
+  const chatCmd = parseStemChatCommand('سایدچین کیک روی بیس بزن');
+  assert.equal(chatCmd.kind, 'sidechain');
+  if (chatCmd.kind === 'sidechain') {
+    assert.equal(chatCmd.instruments[0]?.trackClass, 'drums');
+    assert.equal(chatCmd.instruments[1]?.trackClass, 'bass');
+    assert.equal(chatCmd.presetId, 'kick-bass');
+  }
+  const vocalCmd = parseStemChatCommand('sidechain the vocal over the music');
+  assert.equal(vocalCmd.kind, 'sidechain');
+
+  // Live playback and export share the same sidechain/FX scheduling path
+  const fs = await import('node:fs');
+  const engineSrc = fs.readFileSync(new URL('../src/lib/audioEngine.ts', import.meta.url), 'utf8');
+  const scheduleCalls = engineSrc.match(/scheduleSidechainAndFx\(stem, chain/g) || [];
+  assert.equal(scheduleCalls.length, 2, 'sidechain scheduled in BOTH live and export paths');
+  assert.ok(engineSrc.includes('scSourceIds'), 'export decodes sidechain sources pre-fader');
+}

@@ -30,9 +30,15 @@ import { buildInsertChain, buildMasterChain, buildSendBuses, type SendBuses } fr
 import { defaultFxBusSettings } from './fx';
 import {
   envelopeIsActive,
+  sampleEnvelope,
   scheduleEnvelope,
   stemHasActiveAutomation,
 } from './automation';
+import {
+  sidechainCurve,
+  sidechainReductionAt,
+  type SidechainCurve,
+} from './sidechain';
 
 function createImpulseResponse(ctx: BaseAudioContext, duration = 2.0, decay = 2.4): AudioBuffer {
   const rate = ctx.sampleRate;
@@ -79,6 +85,71 @@ class StudioAudioEngine {
   private stemEls = new Map<string, { el: HTMLAudioElement; gain: GainNode; pan: StereoPannerNode }>();
   private scheduledSources: AudioBufferSourceNode[] = [];
   private stemGainNodes = new Map<string, { gain: GainNode; pan: StereoPannerNode }>();
+  /** Live sidechain curves per target stem, for the GR meter. */
+  private sidechainCurves = new Map<string, SidechainCurve>();
+
+  /** Current sidechain gain reduction (dB) for a lane, 0 when inactive. */
+  public sidechainReductionDb(stemId: string): number {
+    const curve = this.sidechainCurves.get(stemId);
+    if (!curve || !this.playing) return 0;
+    return sidechainReductionAt(curve, this.currentTime);
+  }
+
+  /**
+   * Schedule sidechain ducking + FX-param automation on a lane chain.
+   * Identical curve math live and in offline export: the gain curve is
+   * computed once from the source lane audio (pre-fader tap).
+   */
+  private scheduleSidechainAndFx(
+    stem: StemTrack,
+    chain: { scGain: GainNode; fxParams: Map<string, AudioParam> },
+    sourceBuffers: Map<string, AudioBuffer>,
+    ctxTimeAtOffset: number,
+    startOffsetSec: number,
+    trackStems: StemTrack[]
+  ) {
+    // FX parameter automation (values in the param's own units).
+    if (stem.fxAutomation) {
+      for (const [key, envelope] of Object.entries(stem.fxAutomation)) {
+        const param = chain.fxParams.get(key);
+        if (!param || !envelopeIsActive(envelope)) continue;
+        scheduleEnvelope(param, envelope, {
+          ctxTimeAtOffset,
+          startOffsetSec,
+          fallback: param.value,
+        });
+      }
+    }
+    const sc = stem.sidechain;
+    if (!sc?.enabled || sc.sourceStemId === stem.id) return;
+    const sourceStem = trackStems.find((x) => x.id === sc.sourceStemId);
+    const sourceBuffer = sourceBuffers.get(sc.sourceStemId);
+    if (!sourceStem || !sourceBuffer) return;
+    const channels = Array.from(
+      { length: sourceBuffer.numberOfChannels },
+      (_, ch) => sourceBuffer.getChannelData(ch)
+    );
+    const amountEnvelope = stem.automation?.sidechainAmount;
+    const curve = sidechainCurve(channels, sourceBuffer.sampleRate, sc, {
+      amountAt: envelopeIsActive(amountEnvelope)
+        ? (t) => sampleEnvelope(amountEnvelope, t, sc.amount)
+        : undefined,
+    });
+    this.sidechainCurves.set(stem.id, curve);
+    // Apply from startOffset: slice the curve and setValueCurveAtTime.
+    const startIdx = Math.min(
+      curve.gains.length - 1,
+      Math.max(0, Math.floor(startOffsetSec / curve.hopSec))
+    );
+    const slice = curve.gains.subarray(startIdx);
+    if (slice.length > 1) {
+      chain.scGain.gain.setValueCurveAtTime(
+        new Float32Array(slice),
+        ctxTimeAtOffset,
+        slice.length * curve.hopSec
+      );
+    }
+  }
   private decodedCache = new Map<string, AudioBuffer>();
   private processedCache = new Map<string, AudioBuffer>();
   private playbackStartedAtCtx = 0;
@@ -413,7 +484,7 @@ class StudioAudioEngine {
     if (!this.activeTrack) return;
     const signature = JSON.stringify(
       stems.map((s) => [
-        s.id, s.customAudioUrl, s.clips, s.mix, s.fxChain, s.sends, s.automation,
+        s.id, s.customAudioUrl, s.clips, s.mix, s.fxChain, s.sends, s.automation, s.sidechain, s.fxAutomation, s.kind,
         // Static values feed the automation scale/fallback, so changing
         // them on an automated lane must reschedule the ramps.
         stemHasActiveAutomation(s) ? [s.volume, s.pan, s.muted, s.solo] : null,
@@ -543,9 +614,29 @@ class StudioAudioEngine {
       delaySend.connect(buses.delayInput);
       sendGains.delay = delaySend;
     }
-    head.connect(pan);
+    // Sidechain ducking stage (before pan). Frequency-selective option:
+    // only the low band ducks, highs pass untouched.
+    const scGain = ctx.createGain();
+    scGain.gain.value = 1;
+    const targetBelowHz = withFx ? stem.sidechain?.targetBelowHz || 0 : 0;
+    if (targetBelowHz > 0 && stem.sidechain?.enabled) {
+      const low = ctx.createBiquadFilter();
+      low.type = 'lowpass';
+      low.frequency.value = targetBelowHz;
+      const high = ctx.createBiquadFilter();
+      high.type = 'highpass';
+      high.frequency.value = targetBelowHz;
+      head.connect(low);
+      low.connect(scGain);
+      scGain.connect(pan);
+      head.connect(high);
+      high.connect(pan);
+    } else {
+      head.connect(scGain);
+      scGain.connect(pan);
+    }
     pan.connect(destination);
-    return { gain, pan, gateGains: inserts.gateGains, sendGains };
+    return { gain, pan, gateGains: inserts.gateGains, sendGains, scGain, fxParams: inserts.paramNodes };
   }
 
   /**
@@ -558,7 +649,12 @@ class StudioAudioEngine {
     const realStems = track.stems.filter((s) => s.customAudioUrl);
     if (!realStems.length) return false;
     const decoded = new Map<string, AudioBuffer>();
-    for (const stem of realStems) {
+    // Sidechain sources are tapped pre-fader: decode them even when the
+    // source lane itself is muted/not soloed.
+    const sourceIds = new Set(
+      track.stems.filter((s) => s.sidechain?.enabled).map((s) => s.sidechain!.sourceStemId)
+    );
+    for (const stem of track.stems.filter((s) => s.customAudioUrl && (realStems.includes(s) || sourceIds.has(s.id)))) {
       const buffer = await this.decodeStemBuffer(stem);
       if (buffer) decoded.set(stem.id, buffer);
     }
@@ -591,7 +687,8 @@ class StudioAudioEngine {
       if (!source) continue;
       const clips = normalizeClips(stem.clips, source.duration);
       end = Math.max(end, timelineDuration(clips));
-      const { gain, pan, gateGains, sendGains } = this.laneChain(ctx, stem, this.filter, buses);
+      const chain = this.laneChain(ctx, stem, this.filter, buses);
+      const { gain, pan, gateGains, sendGains } = chain;
       const laneGain = buildStemGain(stem, anySolo);
       gain.gain.value = laneGain;
       // Breakpoint automation, same scheduleEnvelope math as export.
@@ -608,6 +705,7 @@ class StudioAudioEngine {
           ...autoOpts, fallback: stem.sends?.delay ?? 0,
         });
       }
+      this.scheduleSidechainAndFx(stem, chain, decoded, startCtx, startOffset, track.stems);
       this.stemGainNodes.set(stem.id, { gain, pan });
       for (const clip of clips) {
         if (clip.muted) continue;
@@ -686,7 +784,7 @@ class StudioAudioEngine {
     this.timelineEndSec = end;
     this.stemSignature = JSON.stringify(
       track.stems.map((s) => [
-        s.id, s.customAudioUrl, s.clips, s.mix, s.fxChain, s.sends, s.automation,
+        s.id, s.customAudioUrl, s.clips, s.mix, s.fxChain, s.sends, s.automation, s.sidechain, s.fxAutomation, s.kind,
         stemHasActiveAutomation(s) ? [s.volume, s.pan, s.muted, s.solo] : null,
       ])
     );
@@ -938,6 +1036,19 @@ class StudioAudioEngine {
     const sampleRate = 44100;
     const decoded = new Map<string, AudioBuffer>();
     let duration = track.duration || 0;
+    // Sidechain sources decode even when not audible (pre-fader tap),
+    // so export ducking matches live playback exactly.
+    const scSourceIds = new Set(
+      audible.filter((s) => s.sidechain?.enabled).map((s) => s.sidechain!.sourceStemId)
+    );
+    for (const stem of track.stems.filter(
+      (s) => s.customAudioUrl && scSourceIds.has(s.id) && !audible.includes(s)
+    )) {
+      const bytes = await this.fetchAudioBytes(stem.customAudioUrl as string);
+      if (!bytes) continue;
+      const decodeCtx = new OfflineAudioContext(2, sampleRate, sampleRate);
+      decoded.set(stem.id, await decodeCtx.decodeAudioData(bytes.slice(0)));
+    }
     for (const stem of audible) {
       const bytes = await this.fetchAudioBytes(stem.customAudioUrl as string);
       if (!bytes) throw new Error(`Could not load stem audio: ${stem.name}`);
@@ -975,7 +1086,8 @@ class StudioAudioEngine {
     for (const stem of audible) {
       const source = decoded.get(stem.id)!;
       const clips = normalizeClips(stem.clips, source.duration);
-      const { gain, pan, gateGains, sendGains } = this.laneChain(off, stem, masterInput, buses, withFx);
+      const chain = this.laneChain(off, stem, masterInput, buses, withFx);
+      const { gain, pan, gateGains, sendGains } = chain;
       const laneGain = options?.forceGain && !withFx ? 1 : buildStemGain(stem, anySolo);
       gain.gain.value = laneGain;
       if (withFx) {
@@ -993,6 +1105,7 @@ class StudioAudioEngine {
           });
         }
       }
+      if (withFx) this.scheduleSidechainAndFx(stem, chain, decoded, 0, 0, track.stems);
       for (const clip of clips) {
         if (clip.muted) continue;
         const buffer = this.processedSegmentBuffer(off, stem, clip, source);
