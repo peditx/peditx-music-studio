@@ -27,6 +27,7 @@ import {
 } from '../lib/profiles';
 import type { ApiConnectionConfig } from '../types/studio';
 import { capsForHardware, capsSummaryLine, preflightJob } from '../lib/caps';
+import { deriveTrainingFlow } from '../lib/trainingFlow';
 import {
   aggregateStyleDna, analyzeSampleDna, checkpointEvalPlan, datasetBalance,
   dnaGuidancePrompt, dnaSummaryLine, languageGuidance, lyricsAlignmentScore,
@@ -467,7 +468,36 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
         <p className="text-xs text-[#94949D]">Teach the existing model your language, style, instrument or voice style. Name it, train it once, then call it by name when you make music. Profiles live inside the install folder.</p>
       </div>
 
-      <div className="flex flex-wrap gap-2 items-end">
+      {(() => {
+        const flow = deriveTrainingFlow({
+          hasProfile: Boolean(active), profileName: active?.name,
+          samples: active?.items.length ?? 0,
+          minutes: readiness?.minutes ?? 0,
+          readinessPercent: readiness?.percent ?? 0,
+          connected, isTraining: Boolean(trainStatus?.is_training),
+          trained: Boolean(active?.trained),
+          hasEval: Boolean(active?.evals?.length),
+          selectedForGeneration: Boolean(active && selected.some((x) => x.id === active.id)),
+        });
+        return (
+          <div className="border border-white/[0.1] rounded-lg p-3 space-y-2 bg-white/[0.02]">
+            <div className="flex flex-wrap gap-1.5">
+              {flow.steps.map((st) => (
+                <button key={st.id} type="button"
+                  onClick={() => document.getElementById(st.anchor)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                  className={`px-2.5 py-1.5 rounded-md text-[11px] ${st.state === 'done' ? 'bg-emerald-500/20 text-emerald-200' : st.state === 'current' ? 'bg-white text-black font-semibold' : st.state === 'blocked' ? 'bg-red-500/20 text-red-200' : 'bg-white/[0.06] text-[#94949D]'}`}>
+                  {st.state === 'done' ? '✓ ' : `${st.id}. `}{st.title}
+                </button>
+              ))}
+            </div>
+            <p className="text-xs text-white">You are here: <strong>{flow.current.title}</strong> — {flow.current.detail}</p>
+            <p className="text-[11px] text-amber-300">Next: {flow.current.nextAction}</p>
+            {!connected && <p className="text-[11px] text-[#94949D]">Engine service is offline. Open Setup and press Prepare / Start service — GPU, models and disk are detected automatically, no Re-detect press needed. You can still create a profile and add data now.</p>}
+          </div>
+        );
+      })()}
+
+      <div id="training-step-1" className="flex flex-wrap gap-2 items-end scroll-mt-4">
         <label className="flex-1 min-w-[180px] space-y-1">
           <span className="text-[11px] text-[#94949D]">Profile name (you will call it by this)</span>
           <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="My Santur / Persian Rock / My Voice" />
@@ -498,6 +528,7 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
             <h3 className="text-sm font-semibold text-white">{active.name}</h3>
             <span className="text-[11px] text-[#94949D]">trigger: “{active.trigger}”</span>
             <span className="flex-1" />
+            <span id="training-step-6" className="scroll-mt-4" />
             <button type="button" className={btnCls} onClick={() => toggleSelected(active)}>
               {selected.some((s) => s.id === active.id) ? 'Remove from generation' : 'Use in generation'}
             </button>
@@ -538,13 +569,15 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
             }}>Delete</button>
           </div>
 
-          <div>
+          <div id="training-step-3" className="scroll-mt-4">
+            <div className="text-xs font-semibold text-white mb-1">Step 3 · Review slices &amp; coverage</div>
             <div className="flex justify-between text-[11px] text-[#94949D]"><span>Dataset readiness</span><span>{readiness.percent}%</span></div>
             <div className="h-2 rounded bg-white/[0.08] overflow-hidden"><div className="h-full bg-emerald-400" style={{ width: `${readiness.percent}%` }} /></div>
             <p className="text-[11px] text-[#94949D] mt-1">{readiness.message}</p>
           </div>
 
-          <div className="flex flex-wrap gap-2">
+          <div id="training-step-2" className="flex flex-wrap gap-2 scroll-mt-4">
+            <span className="w-full text-xs font-semibold text-white">Step 2 · Add data — files, folder, YouTube links below, or record</span>
             <label className={`${btnCls} cursor-pointer`}>
               Add audio files
               <input type="file" accept="audio/*" multiple className="hidden" onChange={(e) => void addFiles(e.target.files)} />
@@ -786,7 +819,7 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
                     </>
                   );
                 })()}
-                <h4 className="text-xs font-semibold text-white pt-1">Evaluation gate (fixed seed {evalPlan2.seed})</h4>
+                <h4 id="training-step-5" className="text-xs font-semibold text-white pt-1 scroll-mt-4">Step 5 · Evaluation gate (fixed seed {evalPlan2.seed})</h4>
                 <p className="text-[11px] text-[#94949D]">Generate the fixed sample, tick what you hear. A new version is promoted only if it beats the previous score — or override.</p>
                 {checklist.map((c) => (
                   <label key={c.label} className="flex gap-2 items-center text-[11px] text-[#94949D]">
@@ -882,7 +915,8 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
               </div>
             );
           })()}
-          <div className="border-t border-white/[0.08] pt-3 space-y-2">
+          <div id="training-step-4" className="border-t border-white/[0.08] pt-3 space-y-2 scroll-mt-4">
+            <h4 className="text-xs font-semibold text-white">Step 4 · Train (preset from your GPU caps)</h4>
             {(() => { const sum = styleSummary(active.items); return (
               <p className="text-[11px] text-[#94949D]">
                 Style analysis: {sum.samples} samples · {sum.minutes.toFixed(1)} min
@@ -924,7 +958,8 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
               </div>
             ) : (
               <div className="flex gap-2">
-                <button type="button" className={btnCls} disabled={busy === 'train'} onClick={() => void train(false)}>
+                {!connected && <span className="text-[11px] text-amber-300 self-center">Engine offline — open Setup, press Prepare / Start service, then return. Detection is automatic.</span>}
+                <button type="button" className={btnCls} disabled={busy === 'train' || !connected || !active.items.length} onClick={() => void train(false)}>
                   {busy === 'train' ? 'Preparing…' : active.trained ? 'Retrain profile' : 'Train profile'}
                 </button>
                 {active.checkpoints.length > 0 && (

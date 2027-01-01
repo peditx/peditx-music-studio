@@ -45,6 +45,7 @@ import {
 import type { ApiConnectionConfig } from '../types/studio';
 import { gpuCapsForVram } from '../lib/gpuCaps';
 import { capsSummaryLine } from '../lib/caps';
+import { autoDetectDelayMs, detectPhase, detectStatusLine, shouldRetryDetect, AUTO_DETECT_PERIODIC_MS } from '../lib/autoDetect';
 import { checkpointDirName, displayPath, displayText, isMainComponent } from '../lib/modelRegistry';
 import {
   diskSpaceForPath,
@@ -273,25 +274,52 @@ export const SetupView: React.FC<SetupViewProps> = ({
     [aceDir, checkpointsRoot, logFilePath, modelDest, requirementsPath, sitePackagesDir, venvDir, venvPython]
   );
 
-  const refreshAll = useCallback(async () => {
-    const [p, s, l] = await Promise.all([probeEnvironment(), getServiceStatus(), readAceLogs()]);
-    setProbe(p);
-    setService(s);
-    setLogs(l);
-    if (p?.checkpoints_dir) setCheckpointsDir(p.checkpoints_dir);
+  const [detectAttempt, setDetectAttempt] = useState(0);
+  const refreshAll = useCallback(async (): Promise<boolean> => {
+    // Each source settles independently: one failed IPC call (common on
+    // first launch after install) must not discard the rest or leave the
+    // page blank until a manual Re-detect press.
+    const [pr, sr, lr] = await Promise.allSettled([
+      probeEnvironment(), getServiceStatus(), readAceLogs(),
+    ]);
+    const p = pr.status === 'fulfilled' ? pr.value : null;
+    if (p) {
+      setProbe(p);
+      if (p.checkpoints_dir) setCheckpointsDir(p.checkpoints_dir);
+    }
+    if (sr.status === 'fulfilled' && sr.value) setService(sr.value);
+    if (lr.status === 'fulfilled') setLogs(lr.value);
+    return Boolean(p);
   }, []);
 
   const [desktopRuntime, setDesktopRuntime] = useState<boolean | null>(null);
 
+  // Automatic detection: on launch, retry with backoff until a real probe
+  // lands, refresh on window focus, and keep a slow periodic refresh.
+  // The user never has to press Re-detect; it is only an instant refresh.
   useEffect(() => {
     let alive = true;
-    void (async () => {
-      await refreshAll();
-      const p = await probeEnvironment();
-      if (alive) setDesktopRuntime(Boolean(p));
-    })();
+    let attempt = 0;
+    let timer = 0;
+    const run = async () => {
+      const ok = await refreshAll().catch(() => false);
+      if (!alive) return;
+      setDesktopRuntime((prev) => (ok ? true : prev));
+      attempt += 1;
+      setDetectAttempt(attempt);
+      if (shouldRetryDetect(ok, attempt)) {
+        timer = window.setTimeout(() => void run(), autoDetectDelayMs(attempt));
+      }
+    };
+    void run();
+    const periodic = window.setInterval(() => void refreshAll().catch(() => false), AUTO_DETECT_PERIODIC_MS);
+    const onFocus = () => void refreshAll().catch(() => false);
+    window.addEventListener('focus', onFocus);
     return () => {
       alive = false;
+      window.clearTimeout(timer);
+      window.clearInterval(periodic);
+      window.removeEventListener('focus', onFocus);
     };
   }, [refreshAll]);
 
@@ -1012,7 +1040,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   : 'Checking your machine…'}
             </h2>
             <p className="text-xs text-[#94949D] mt-1 max-w-2xl">
-              Detected from your real machine (probe + checkpoints on disk + /health). Nothing
+              {detectStatusLine(detectPhase(Boolean(probe), desktopRuntime), detectAttempt)} Detected from your real machine (probe + checkpoints on disk + /health). Nothing
               runs until you press Prepare — then steps run in order, with logs, and stop on
               the first failure. Everything stays inside the install folder you chose.
             </p>

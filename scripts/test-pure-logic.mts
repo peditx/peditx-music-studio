@@ -2334,3 +2334,27 @@ console.log('pure-logic tests: all passed');
   assert.equal(ferd.cleanFerdowsiOutput('<think>x</think>\n```\nترانه\n```'), 'ترانه');
   console.log(`Ferdowsi epic: syllables=${c1.syllables}/${c2.syllables} rhyme=${pairs[0].keyA} singability=${sing.score}`);
 }
+
+// ─── Auto-detect + guided Training flow (build #22 feedback) ──────────────
+{
+  const ad = await import('../src/lib/autoDetect.ts');
+  const tf = await import('../src/lib/trainingFlow.ts');
+  // Regression: failed first probe must keep retrying automatically.
+  assert.equal(ad.shouldRetryDetect(false, 1), true);
+  assert.equal(ad.shouldRetryDetect(true, 1), false);
+  assert.ok(ad.autoDetectDelayMs(1) > 0 && ad.autoDetectDelayMs(99) <= 15000);
+  assert.equal(ad.detectPhase(false, null), 'detecting');
+  assert.equal(ad.detectPhase(true, true), 'ready');
+  assert.ok(ad.detectStatusLine('detecting', 3).includes('no action needed'));
+  const base = { hasProfile: false, samples: 0, minutes: 0, readinessPercent: 0, connected: false, isTraining: false, trained: false, hasEval: false, selectedForGeneration: false };
+  assert.equal(tf.deriveTrainingFlow(base).current.id, 1);
+  assert.equal(tf.deriveTrainingFlow({ ...base, hasProfile: true, profileName: 'Persian' }).current.id, 2);
+  assert.equal(tf.deriveTrainingFlow({ ...base, hasProfile: true, samples: 10, minutes: 5, readinessPercent: 20 }).current.id, 3);
+  const blocked = tf.deriveTrainingFlow({ ...base, hasProfile: true, samples: 10, minutes: 30, readinessPercent: 80 });
+  assert.equal(blocked.current.id, 4); assert.equal(blocked.current.state, 'blocked');
+  assert.ok(blocked.current.nextAction.includes('automatic'));
+  assert.equal(tf.deriveTrainingFlow({ ...base, hasProfile: true, samples: 10, minutes: 30, readinessPercent: 80, connected: true }).current.id, 4);
+  assert.equal(tf.deriveTrainingFlow({ ...base, hasProfile: true, samples: 10, minutes: 30, readinessPercent: 80, connected: true, trained: true }).current.id, 5);
+  assert.equal(tf.deriveTrainingFlow({ ...base, hasProfile: true, samples: 10, minutes: 30, readinessPercent: 80, connected: true, trained: true, hasEval: true }).current.id, 6);
+  console.log('Auto-detect retry + Training flow steps 1-6 OK');
+}

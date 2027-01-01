@@ -560,7 +560,15 @@ export default function App() {
   // and the LM choice — a 10 GiB card (tier4) cannot hold the 1.7B LM.
   useEffect(() => {
     let alive = true;
-    void probeEnvironment().then((probe) => {
+    // Auto-detect with retry: first launch after install can race the
+    // desktop runtime; never leave VRAM/caps unknown until a manual press.
+    const probeWithRetry = async (attempt = 0): Promise<Awaited<ReturnType<typeof probeEnvironment>>> => {
+      const probe = await probeEnvironment().catch(() => null);
+      if (probe?.hardware.vram_gb || attempt >= 8 || !alive) return probe;
+      await new Promise((r) => window.setTimeout(r, Math.min(15000, 800 * 2 ** attempt)));
+      return probeWithRetry(attempt + 1);
+    };
+    void probeWithRetry().then((probe) => {
       if (!alive || !probe?.hardware.vram_gb) return;
       const vram = probe.hardware.vram_gb;
       setVramGb(Math.round(vram * 10) / 10);
@@ -1298,7 +1306,7 @@ export default function App() {
   // launch and whenever Stems Studio opens, so gating never uses a stale
   // "disconnected" while the service is actually running.
   useEffect(() => {
-    if (route !== 'studio' && route !== 'create') return;
+    if (!['studio', 'create', 'training', 'setup'].includes(route)) return;
     let alive = true;
     void checkAceHealth(apiConfig).then((res) => {
       if (!alive) return;
