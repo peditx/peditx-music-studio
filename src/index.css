@@ -192,3 +192,14 @@ input[type="range"].studio-slider-mini::-webkit-slider-thumb {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.24);
 }
+
+/* Karya Training design (ported exactly; scoped to Training section) */
+.karya-training { background-color:#050506; background-image:linear-gradient(45deg,rgba(255,255,255,.014) 25%,transparent 25%),linear-gradient(-45deg,rgba(255,255,255,.014) 25%,transparent 25%),linear-gradient(45deg,transparent 75%,rgba(255,255,255,.014) 75%),linear-gradient(-45deg,transparent 75%,rgba(255,255,255,.014) 75%); background-size:8px 8px; background-position:0 0,0 4px,4px -4px,-4px 0; color:#f1f2f4; letter-spacing:.006em; }
+.karya-training .font-mono-num { font-family:var(--font-mono); font-variant-numeric:tabular-nums; }
+.karya-training ::-webkit-scrollbar { width:8px; height:8px; }
+.karya-training ::-webkit-scrollbar-track { background:transparent; }
+.karya-training ::-webkit-scrollbar-thumb { background:rgba(255,255,255,.12); border-radius:9999px; }
+.karya-training ::-webkit-scrollbar-thumb:hover { background:rgba(255,255,255,.22); }
+.karya-training input[type="range"].studio-range { -webkit-appearance:none; appearance:none; height:4px; border-radius:9999px; background:rgba(255,255,255,.14); outline:none; }
+.karya-training input[type="range"].studio-range::-webkit-slider-thumb { -webkit-appearance:none; appearance:none; width:14px; height:14px; border-radius:9999px; background:var(--range-accent,#F4F4F5); border:2px solid #0b0d10; cursor:pointer; }
+.karya-training input[type="range"].studio-range::-moz-range-thumb { width:14px; height:14px; border-radius:9999px; background:var(--range-accent,#F4F4F5); border:2px solid #0b0d10; cursor:pointer; }

@@ -39,8 +39,7 @@ import {
   pruneTrackRecords,
   sanitizeSavedTracks,
 } from './lib/trackMigration';
-import { decodePeaks, hasUsablePeaks } from './lib/waveform';
-import { rustWaveformPeaks } from './lib/tauriBridge';
+import { decodePeaks } from './lib/waveform';
 import type {
   StemChatGpuCommand,
   StemChatMessage,
@@ -81,7 +80,6 @@ import {
   cancelActiveOperation,
   generatePosterImage,
   profileFs,
-  runAceCommand,
   writeProjectFile,
   writeSessionMarker,
 } from './lib/tauriBridge';
@@ -144,10 +142,6 @@ import { TrainingView } from './components/TrainingView';
 import { ProfilesView, ProfilePicker } from './components/ProfilesView';
 import { injectTriggers, matchProfileInText, type SelectedProfile, type TrainingProfile } from './lib/profiles';
 import { dnaGuidancePrompt, makeupFromDna } from './lib/styleDna';
-import {
-  engineBusy, enginePhaseLabel, runEngineAutoStart, type EngineStatus,
-} from './lib/engineAutoStart';
-import { contextForRoute, planActivation } from './lib/activation';
 
 const STORAGE_KEY = 'acestep_studio_state_v1';
 
@@ -471,111 +465,6 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
-  // ---- Context-aware activation: the app starts/loads what each place
-  // needs by itself. Downloads/installs stay explicit (one Prepare step).
-  const [engineStatus, setEngineStatus] = useState<EngineStatus>({
-    phase: 'checking', message: 'Checking engine…',
-  });
-  const engineStatusRef = useRef(engineStatus);
-  engineStatusRef.current = engineStatus;
-  const engineFlightRef = useRef<Promise<boolean> | null>(null);
-  const engineFlightKeyRef = useRef<string>('');
-  const rvcSuspendedRef = useRef(false);
-  rvcSuspendedRef.current = rvcSuspended;
-
-  const ensureEngine = useCallback((modelOverride?: AceModelSpec): Promise<boolean> => {
-    const target = modelOverride || activeModel;
-    const key = `${target.id}|${activeLmId}`;
-    if (engineFlightRef.current && engineFlightKeyRef.current === key) {
-      return engineFlightRef.current;
-    }
-    const flight = (async (): Promise<boolean> => {
-      const status = await runEngineAutoStart({
-        probe: async () => {
-          const probe = await probeEnvironment().catch(() => null);
-          if (!probe) return null;
-          const vram = probe.hardware.vram_gb;
-          if (vram) setVramGb(Math.round(vram * 10) / 10);
-          const onDisk = probe.downloaded_models ?? [];
-          if (onDisk.length) {
-            const set = new Set(onDisk);
-            setModels((prev) => prev.map((m) => set.has(m.id) ? { ...m, downloaded: true } : m));
-          }
-          const caps = vram ? gpuCapsForVram(vram) : null;
-          const lmAllowed = caps ? caps.availableLmModels.includes(activeLmId) : true;
-          return {
-            desktop: isDesktopRuntime(),
-            venvHealth: probe.venv.state ?? (probe.venv.exists ? 'broken' : 'missing'),
-            venvError: probe.venv.error ?? null,
-            depsInstalled: probe.deps_installed ?? null,
-            downloadedModelIds: onDisk,
-            ditModelId: target.id,
-            lmModelId: caps && caps.availableLmModels.length === 0 ? null : activeLmId,
-            foreignPortOwner:
-              probe.engine_port?.owner && !probe.engine_port.owner.ours
-                ? { pid: probe.engine_port.owner.pid, processName: probe.engine_port.owner.process_name, port: probe.engine_port.port }
-                : null,
-            vramGb: vram ?? (probe.hardware.cuda_available || probe.hardware.mps_available || probe.hardware.rocm_available ? null : 0),
-            ditVramMinGb: target.vramMinGb,
-            lmAllowed,
-            suspended: rvcSuspendedRef.current,
-          };
-        },
-        serviceStatus: async () => {
-          const svc = await getServiceStatus().catch(() => null);
-          return svc ? { running: svc.running, state: svc.state, pid: svc.pid } : null;
-        },
-        health: async () => {
-          const res = await aceRequest('GET', '/health', undefined, apiConfig.baseUrl).catch(
-            () => ({ ok: false, status: 0, data: null as unknown })
-          );
-          if (!res.ok) return { reachable: false, modelsInitialized: null, llmInitialized: null };
-          const data = ((res.data as any)?.data ?? res.data ?? {}) as Record<string, unknown>;
-          return {
-            reachable: true,
-            modelsInitialized: Boolean(data.models_initialized),
-            llmInitialized: Boolean(data.llm_initialized),
-          };
-        },
-        runCommand: (action) => runAceCommand(action),
-        sleep: (ms) => new Promise((r) => window.setTimeout(r, ms)),
-        onStatus: (st) => {
-          setEngineStatus(st);
-          if (st.phase === 'ready') {
-            setApiConfig((prev) => ({ ...prev, enabled: true, status: 'connected', lastMessage: st.message }));
-            setModels((prev) => prev.map((m) =>
-              m.id === target.id || m.id === activeLmId ? { ...m, downloaded: true, loaded: true } : m));
-          } else if (engineBusy(st.phase)) {
-            setApiConfig((prev) => ({ ...prev, status: 'checking', lastMessage: st.message }));
-          } else if (st.phase === 'needs_prepare' || st.phase === 'error') {
-            setApiConfig((prev) => ({ ...prev, status: 'error', lastMessage: st.detail || st.message }));
-          }
-        },
-      });
-      return status.phase === 'ready';
-    })();
-    engineFlightRef.current = flight;
-    engineFlightKeyRef.current = key;
-    void flight.finally(() => {
-      if (engineFlightRef.current === flight) engineFlightRef.current = null;
-    });
-    return flight;
-  }, [activeModel, activeLmId, apiConfig.baseUrl]);
-
-  // Launch + selection change: a prepared install starts itself.
-  // Entering Create/Studio/Training re-activates their context too.
-  const autoStartKeyRef = useRef('');
-  useEffect(() => {
-    if (!stateHydrated || !isDesktopRuntime() || rvcSuspended) return;
-    const context = contextForRoute(route);
-    const key = `${activeModelId}|${activeLmId}|${context}`;
-    if (autoStartKeyRef.current === key && engineStatusRef.current.phase === 'ready') return;
-    if (context === 'idle' && autoStartKeyRef.current) return; // launch already done
-    autoStartKeyRef.current = key;
-    void ensureEngine();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stateHydrated, activeModelId, activeLmId, route, rvcSuspended]);
-
   // Desktop: load UI state from the install-folder file written by Rust.
   // One-time migration from the old WebView2 localStorage (on C:) if present.
   useEffect(() => {
@@ -838,29 +727,17 @@ export default function App() {
   const [waveformRetry, setWaveformRetry] = useState(0);
   useEffect(() => {
     const track = activeTrack;
-    if (!track.audioUrl || (track.waveformReal && hasUsablePeaks(track.waveform))) return;
+    if (!track.audioUrl || (track.waveformReal && track.waveform.length)) return;
     let alive = true;
     setWaveformStatus((prev) => ({ ...prev, [track.id]: { state: 'loading' } }));
     void (async () => {
       try {
-        // Rust first: peaks computed from the file/backend bytes in Rust
-        // (WAV), bypassing WebView decode entirely. Frontend decode is
-        // the fallback for MP3/FLAC/OGG and non-desktop.
-        const rust = await rustWaveformPeaks(track.audioUrl as string, 512, apiConfig.apiKey).catch(() => null);
-        if (!alive) return;
-        if (rust && hasUsablePeaks(rust.peaks)) {
-          setTracks((prev) => prev.map((t) => t.id === track.id
-            ? { ...t, waveform: rust.peaks, waveformReal: true, waveformDiag: rust.diag, duration: rust.duration ? Math.round(rust.duration) : t.duration }
-            : t));
-          setWaveformStatus((prev) => { const n = { ...prev }; delete n[track.id]; return n; });
-          return;
-        }
         const bytes = await audioEngine.fetchAudioBytes(track.audioUrl as string);
         if (!alive) return;
         if (!bytes) {
           throw new Error(`Could not fetch the audio bytes. Diagnostic: ${audioEngine.lastFetchDiagnostic || 'no fetch attempted'}. Playback may still work; press Retry waveform.`);
         }
-        const { peaks, duration, diag } = await decodePeaks(bytes, 512);
+        const { peaks, duration } = await decodePeaks(bytes, 512);
         if (!alive) return;
         if (!peaks.length || !peaks.some((x) => x > 0)) {
           throw new Error('Decoded audio produced no waveform peaks (silent or empty file).');
@@ -868,7 +745,7 @@ export default function App() {
         setTracks((prev) =>
           prev.map((t) =>
             t.id === track.id
-              ? { ...t, waveform: peaks, waveformReal: true, waveformDiag: diag, duration: Math.round(duration) }
+              ? { ...t, waveform: peaks, waveformReal: true, duration: Math.round(duration) }
               : t
           )
         );
@@ -1633,40 +1510,7 @@ export default function App() {
     if (!decision.ok) { notify(decision.message); return; }
     const jobId = `job-${Date.now()}`;
     const baseTitle = songTitle.trim() || 'Untitled Track';
-    // Context-aware activation: Create generation starts the engine and
-    // loads the right model by itself (Base for extract/lego/complete).
-    const baseModel = models.find((m) => m.id === 'acestep-v15-base');
-    const plan = planActivation({
-      context: ['extract', 'lego', 'complete'].includes(params.taskType) ? 'stems_task' : 'create',
-      stemTask: params.taskType as 'extract' | 'lego' | 'complete',
-      selectedModelId: activeModel.id,
-      selectedModelSupportsStems: activeModel.supportsTasks.includes('extract'),
-      baseModelId: 'acestep-v15-base',
-      baseDownloaded: true, // disk truth probed in ensureEngine; missing Base => one Prepare step
-      selectedDownloaded: Boolean(activeModel.downloaded),
-      engineReady: engineStatusRef.current.phase === 'ready',
-      musicJobRunning: false,
-      posterModelDownloaded: false,
-      ferdowsiDownloaded: false,
-      rvcReady: false,
-      currentOwner: 'none',
-    });
-    const genModel =
-      plan.actions.some((a) => a.kind === 'switch_model') && baseModel ? baseModel : activeModel;
-    if (genModel.id !== activeModel.id) {
-      setActiveModelId(genModel.id);
-      notify(`Switching to Base model for ${params.taskType}…`);
-    }
-    let liveMode = apiConfig.enabled && apiConfig.status === 'connected';
-    if (isDesktopRuntime()) {
-      const ready = await ensureEngine(genModel);
-      if (!ready) {
-        notify(engineStatusRef.current.detail || engineStatusRef.current.message);
-        if (engineStatusRef.current.phase === 'needs_prepare') setRoute('setup');
-        return;
-      }
-      liveMode = true;
-    }
+    const liveMode = apiConfig.enabled && apiConfig.status === 'connected';
 
     setActiveJob({
       id: jobId,
@@ -1676,7 +1520,7 @@ export default function App() {
       progress: 0,
       progressReal: null,
       stage: 'Preparing model, lyrics and melody',
-      modelId: genModel.id,
+      modelId: activeModel.id,
       promptSummary: (params.prompt || params.lyrics || '').slice(0, 160) || undefined,
       message: liveMode ? 'Submitting the job to the local engine…' : 'Checking the local engine…',
       startedAt: Date.now(),
@@ -1688,7 +1532,7 @@ export default function App() {
         if (!health.ok) {
           setActiveJob(null);
           setRoute('setup');
-          notify(engineStatusRef.current.detail || 'Engine did not answer. Press Retry in the engine banner.');
+          notify('Local ACE-Step service is unreachable. Start it from Setup & Control.');
           return;
         }
         const needsLm = params.thinking || params.creationMode === 'simple';
@@ -1696,23 +1540,23 @@ export default function App() {
         if (needsLm && lmAllowedForTask && !health.llmInitialized) {
           setActiveJob(null);
           setRoute('setup');
-          notify('Language planner did not load. Press Retry in the engine banner.');
+          notify('5Hz LM is not loaded. Enable "Initialize 5Hz LM" in Setup → Model Loading.');
           return;
         }
         // extract/lego/complete only exist on Base checkpoints; sending
         // them to Turbo/SFT fails late or returns unrelated audio.
-        if (!genModel.supportsTasks.includes(params.taskType)) {
+        if (!activeModel.supportsTasks.includes(params.taskType)) {
           setActiveJob(null);
           notify(
-            `${genModel.name} does not support ${params.taskType}. Select a Base model (acestep-v15-base) in Models first.`
+            `${activeModel.name} does not support ${params.taskType}. Select a Base model (acestep-v15-base) in Models first.`
           );
           setRoute('models');
           return;
         }
-        if (vramGb > 0 && vramGb < genModel.vramMinGb) {
+        if (vramGb > 0 && vramGb < activeModel.vramMinGb) {
           setActiveJob(null);
           notify(
-            `${genModel.name} needs at least ${genModel.vramMinGb} GB VRAM; this GPU has ${vramGb.toFixed(0)} GB. Pick a smaller model to avoid an out-of-memory crash.`
+            `${activeModel.name} needs at least ${activeModel.vramMinGb} GB VRAM; this GPU has ${vramGb.toFixed(0)} GB. Pick a smaller model to avoid an out-of-memory crash.`
           );
           setRoute('models');
           return;
@@ -1727,7 +1571,7 @@ export default function App() {
         }
         const pre = preflightJob('music', {
           durationSec: params.duration, batch: params.batchSize, steps: params.inferenceSteps,
-          modelVramMinGb: genModel.vramMinGb,
+          modelVramMinGb: activeModel.vramMinGb,
           profileCount: selectedProfilesRef.current.length,
           totalStrength: selectedProfilesRef.current.reduce((s, p) => s + p.strength, 0),
         }, { vramGb });
@@ -1758,7 +1602,7 @@ export default function App() {
           await applySelectedProfiles();
           effectiveParams = { ...effectiveParams, prompt: injectTriggers(effectiveParams.prompt || '', selectedProfilesRef.current) };
         }
-        const payload = buildReleaseTaskPayload(effectiveParams, genModel.id);
+        const payload = buildReleaseTaskPayload(effectiveParams, activeModel.id);
         const { taskId } = await submitAceReleaseTask(apiConfig, payload, {
           srcAudio: effectiveParams.sourceAudioFile,
           refAudio: effectiveParams.referenceAudioFile,
@@ -1894,7 +1738,7 @@ export default function App() {
                 stems: [],
                 liked: false,
                 createdAt: new Date().toISOString(),
-                modelId: genModel.id,
+                modelId: activeModel.id,
                 lmModelId: activeLmModel.id,
                 taskType: effectiveParams.taskType,
                 inferenceSteps: effectiveParams.inferenceSteps,
@@ -1940,8 +1784,8 @@ export default function App() {
     // No fake/preview synthesis: the local ACE-Step engine must be started explicitly.
     setActiveJob(null);
     setRoute('setup');
-    notify(engineStatusRef.current.detail || 'Engine is not ready. Press Retry in the engine banner.');
-  }, [songTitle, params, apiConfig, activeModel, models, ensureEngine, activeLmModel.id, activeTrack, vramGb, notify, chordProgression, sleepUnlessCancelled, throwIfCancelled, jobCancelled, runAutoPoster]);
+    notify('Local ACE-Step engine is not running. Start it from Setup & Control.');
+  }, [songTitle, params, apiConfig, activeModel, activeLmModel.id, activeTrack, vramGb, notify, chordProgression, sleepUnlessCancelled, throwIfCancelled, jobCancelled, runAutoPoster]);
 
   /**
    * Run a confirmed Stem Chat GPU command in place (no trip to Create).
@@ -1968,46 +1812,19 @@ export default function App() {
           'This track has no real audio yet; generate a track or import audio first.'
         );
       }
-      // Context-aware activation: stem tasks switch to Base and load it
-      // by themselves when it is on disk; missing Base = one Prepare step.
-      const baseModel = models.find((m) => m.id === 'acestep-v15-base');
-      const plan = planActivation({
-        context: 'stems_task',
-        stemTask: command.task as 'extract' | 'lego' | 'complete' | 'repaint',
-        selectedModelId: activeModel.id,
-        selectedModelSupportsStems: activeModel.supportsTasks.includes('extract'),
-        baseModelId: 'acestep-v15-base',
-        baseDownloaded: true, // disk truth probed in ensureEngine; missing Base => one Prepare step
-        selectedDownloaded: Boolean(activeModel.downloaded),
-        engineReady: engineStatusRef.current.phase === 'ready',
-        musicJobRunning: false,
-        posterModelDownloaded: false,
-        ferdowsiDownloaded: false,
-        rvcReady: false,
-        currentOwner: 'none',
-      });
-      if (plan.needsPrepare) return fail(plan.status);
-      const stemModel =
-        plan.actions.some((a) => a.kind === 'switch_model') && baseModel ? baseModel : activeModel;
-      if (stemModel.id !== activeModel.id) {
-        setActiveModelId(stemModel.id);
-        onProgress(`Switching to Base model for ${command.task}…`);
-      }
-      if (isDesktopRuntime()) {
-        onProgress(plan.status);
-        const ready = await ensureEngine(stemModel);
-        if (!ready) {
-          return fail(engineStatusRef.current.detail || engineStatusRef.current.message);
-        }
-      }
-      if (vramGb > 0 && vramGb < stemModel.vramMinGb) {
+      if (!activeModel.supportsTasks.includes(command.task)) {
         return fail(
-          `This model needs at least ${stemModel.vramMinGb} GB VRAM; this GPU has ${vramGb.toFixed(1)} GB.`
+          `The active model (${activeModel.id}) cannot do ${command.task}. Select acestep-v15-base in Models; Turbo/SFT do not support it.`
+        );
+      }
+      if (vramGb > 0 && vramGb < activeModel.vramMinGb) {
+        return fail(
+          `This model needs at least ${activeModel.vramMinGb} GB VRAM; this GPU has ${vramGb.toFixed(1)} GB.`
         );
       }
       const pre = preflightJob('stem', {
-        durationSec: track.duration, batch: 1, steps: stemModel.stepsDefault,
-        modelVramMinGb: stemModel.vramMinGb,
+        durationSec: track.duration, batch: 1, steps: activeModel.stepsDefault,
+        modelVramMinGb: activeModel.vramMinGb,
       }, { vramGb });
       if (!pre.ok) return fail(`${pre.blockedReason} ${pre.alternative ?? ''}`);
       const caps = gpuCapsForVram(vramGb);
@@ -2022,7 +1839,9 @@ export default function App() {
         onProgress('Checking the backend…');
         const health = await checkAceHealth(apiConfig);
         if (!health.ok) {
-          return fail(`Backend is not answering (${health.message}). Press Retry in the engine banner.`);
+          return fail(
+            `Backend is not answering (${health.message}). Start the service from Setup & Control.`
+          );
         }
         setApiConfig((prev) => ({
           ...prev,
@@ -2061,7 +1880,7 @@ export default function App() {
           duration: track.duration || params.duration,
           batchSize: 1,
           thinking: false,
-          inferenceSteps: stemModel.stepsDefault,
+          inferenceSteps: activeModel.stepsDefault,
           useRandomSeed: true,
           repaintStart: command.timingStartSec ?? Math.floor(currentTime),
           repaintEnd:
@@ -2073,7 +1892,7 @@ export default function App() {
           referenceAudioFile: undefined,
           referenceAudioUrl: undefined,
         };
-        const payload = buildReleaseTaskPayload(effectiveParams, stemModel.id);
+        const payload = buildReleaseTaskPayload(effectiveParams, activeModel.id);
         setActiveJob({
           id: jobId,
           title: track.title,
@@ -2082,7 +1901,7 @@ export default function App() {
           progress: 0,
           progressReal: null,
           stage: command.task === 'extract' ? 'Extracting the stem on the GPU' : 'Generating audio on the GPU',
-          modelId: stemModel.id,
+          modelId: activeModel.id,
           promptSummary: command.stylePrompt?.slice(0, 160),
           message: 'Sending the job to the local engine…',
           startedAt: Date.now(),
@@ -2215,7 +2034,7 @@ export default function App() {
         );
       }
     },
-    [activeJob, activeTrack, activeModel, models, ensureEngine, apiConfig, params, vramGb, currentTime, chordByTrack, chordProgression, sleepUnlessCancelled, throwIfCancelled, jobCancelled]
+    [activeJob, activeTrack, activeModel, apiConfig, params, vramGb, currentTime, chordByTrack, chordProgression, sleepUnlessCancelled, throwIfCancelled, jobCancelled]
   );
 
   const handleSongMapChange = useCallback((map: StudioTrack['songMap']) => {
@@ -2779,15 +2598,15 @@ export default function App() {
                 <span className="inline-flex items-center gap-1.5">
                   <span
                     className={`w-1.5 h-1.5 rounded-full ${
-                      engineStatus.phase === 'ready' ? 'bg-[#30A46C]' : engineBusy(engineStatus.phase) ? 'bg-[#E5A03B] animate-pulse' : 'bg-[#E5484D]'
+                      apiConfig.status === 'connected' ? 'bg-[#30A46C]' : 'bg-[#E5484D]'
                     }`}
                   />
                   <span
                     className={
-                      engineStatus.phase === 'ready' ? 'text-[#67CE9A]' : 'text-[#A1A1AA]'
+                      apiConfig.status === 'connected' ? 'text-[#67CE9A]' : 'text-[#A1A1AA]'
                     }
                   >
-                    {enginePhaseLabel(engineStatus.phase)}
+                    {apiConfig.status === 'connected' ? 'Running' : 'Stopped'}
                   </span>
                 </span>
               </div>
@@ -2795,7 +2614,9 @@ export default function App() {
                 {activeModel.id}
               </p>
               <p className="text-[10px] text-[#71717A] truncate">
-                {engineStatus.message}
+                {apiConfig.status === 'connected'
+                  ? apiConfig.baseUrl
+                  : 'Open Setup & Control to start'}
               </p>
             </button>
           </div>
@@ -2841,19 +2662,6 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              <span
-                title={engineStatus.detail || engineStatus.message}
-                className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium border ${
-                  engineStatus.phase === 'ready'
-                    ? 'bg-[#30A46C]/10 border-[#30A46C]/30 text-[#67CE9A]'
-                    : engineBusy(engineStatus.phase)
-                      ? 'bg-[#E5A03B]/10 border-[#E5A03B]/30 text-[#F0C07A]'
-                      : 'bg-[#E5484D]/10 border-[#E5484D]/30 text-[#FF9A9E]'
-                }`}
-              >
-                <span className={`w-1.5 h-1.5 rounded-full ${engineStatus.phase === 'ready' ? 'bg-[#30A46C]' : engineBusy(engineStatus.phase) ? 'bg-[#E5A03B] animate-pulse' : 'bg-[#E5484D]'}`} />
-                {engineStatus.message}
-              </span>
               <div className="hidden lg:flex items-center gap-1.5" title={projectPath || 'Not saved to a project file yet'}>
                 <input
                   value={projectName}
@@ -2977,29 +2785,6 @@ export default function App() {
 
           {/* Scrollable Active View */}
           <main className="flex-1 min-h-0 overflow-y-auto bg-[#0A0A0B]">
-            {engineStatus.phase !== 'ready' && engineStatus.phase !== 'unavailable' && (
-              <div className={`mx-3 mt-3 rounded-xl border px-4 py-3 text-sm flex flex-wrap items-center gap-3 ${
-                engineBusy(engineStatus.phase)
-                  ? 'border-[#E5A03B]/40 bg-[#E5A03B]/10 text-[#F5D9A8]'
-                  : 'border-[#E5484D]/40 bg-[#E5484D]/10 text-[#FFC9CB]'
-              }`}>
-                <span className={`w-2 h-2 rounded-full shrink-0 ${engineBusy(engineStatus.phase) ? 'bg-[#E5A03B] animate-pulse' : 'bg-[#E5484D]'}`} />
-                <span className="font-semibold">{engineStatus.message}</span>
-                {engineStatus.detail && <span className="text-[13px] opacity-90">{engineStatus.detail}</span>}
-                <span className="ml-auto flex gap-2">
-                  {engineStatus.phase === 'needs_prepare' && (
-                    <button type="button" onClick={() => setRoute('setup')} className="px-3 py-1.5 rounded-md bg-white text-black text-xs font-semibold">
-                      Prepare
-                    </button>
-                  )}
-                  {(engineStatus.phase === 'error' || engineStatus.phase === 'needs_prepare') && (
-                    <button type="button" onClick={() => { autoStartKeyRef.current = ''; void ensureEngine(); }} className="px-3 py-1.5 rounded-md bg-white/[0.12] hover:bg-white/[0.2] text-xs font-semibold">
-                      Retry
-                    </button>
-                  )}
-                </span>
-              </div>
-            )}
             {rvcSuspended && (
               <div className="mx-3 mt-3 rounded-xl border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
                 Music Studio is suspended — PeDitX RVC Studio owns the GPU in isolation.
@@ -3330,7 +3115,7 @@ export default function App() {
             )}
 
             {route === 'training' && (
-              <div className="overflow-y-auto">
+              <div className="h-full min-h-0 overflow-y-auto">
                 <ProfilesView
                   apiConfig={apiConfig}
                   vramGb={vramGb}

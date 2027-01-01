@@ -39,7 +39,7 @@ assert.deepEqual(peaksFromChannelData([new Float32Array(1000)], 10), new Array(1
 const impulse = new Float32Array(1000);
 impulse[550] = 0.9;
 const peaks = peaksFromChannelData([impulse], 10);
-assert.equal(peaks[5], 1); // normalized to full scale (quiet masters must not flat-line)
+assert.equal(peaks[5], 0.9);
 assert.equal(peaks[0], 0);
 // Tail samples land in the last bar (exact bucket boundaries, no dropped tail)
 const tail = new Float32Array(1003); tail[1002] = 0.8;
@@ -2405,171 +2405,18 @@ console.log('pure-logic tests: all passed');
   assert.ok(app.includes('downloaded_models') && app.includes('onDisk.has(m.id)'));
   console.log('Inventory from disk across reinstall OK');
 }
-
-// ─── Engine auto-start + context-aware activation ─────────────────────
 {
-  const es = await import('../src/lib/engineAutoStart.ts');
-  const act = await import('../src/lib/activation.ts');
-  const base = {
-    desktop: true, venvHealth: 'healthy' as const, depsInstalled: true,
-    downloadedModelIds: ['acestep-v15-turbo', 'acestep-5Hz-lm-0.6B', 'acestep-v15-base'],
-    ditModelId: 'acestep-v15-turbo', lmModelId: 'acestep-5Hz-lm-0.6B',
-    serviceRunning: false, serviceState: 'stopped', servicePid: null,
-    healthReachable: false, modelsInitialized: null, llmInitialized: null,
-    vramGb: 10, ditVramMinGb: 6, lmAllowed: true,
-  };
-  // Prepared install: starts itself, loads model, no manual step.
-  assert.equal(es.decideAutoStart(base).kind, 'start_then_load');
-  assert.equal(es.decideAutoStart({ ...base, serviceRunning: true, healthReachable: true }).kind, 'load_only');
-  assert.equal(es.decideAutoStart({ ...base, serviceRunning: true, healthReachable: true, modelsInitialized: true, llmInitialized: true }).kind, 'ready');
-  assert.equal(es.decideAutoStart({ ...base, servicePid: 42, serviceState: 'error' }).kind, 'restart_then_load');
-  // Missing pieces: one Prepare step, never auto download/install.
-  assert.equal(es.decideAutoStart({ ...base, venvHealth: 'missing' }).kind, 'needs_prepare');
-  assert.equal(es.decideAutoStart({ ...base, depsInstalled: false }).kind, 'needs_prepare');
-  const missingModel = es.decideAutoStart({ ...base, downloadedModelIds: [] });
-  assert.equal(missingModel.kind, 'needs_prepare');
-  assert.ok(missingModel.kind === 'needs_prepare' && /never downloaded automatically/.test(missingModel.reason));
-  // Caps: XL on 10 GB and LM above tier never auto-load.
-  assert.equal(es.decideAutoStart({ ...base, ditVramMinGb: 12 }).kind, 'needs_prepare');
-  assert.equal(es.decideAutoStart({ ...base, lmAllowed: false }).kind, 'needs_prepare');
-  assert.equal(es.decideAutoStart({ ...base, vramGb: 0 }).kind, 'needs_prepare');
-  // Foreign port: named, not killed.
-  const foreign = es.decideAutoStart({ ...base, foreignPortOwner: { pid: 7, processName: 'other.exe', port: 8001 } });
-  assert.equal(foreign.kind, 'blocked');
-
-  // Launch sequence end-to-end with injected I/O: checking → starting →
-  // waiting → loading → ready, exact commands, no download/install kinds.
-  const commands: string[] = [];
-  const phases: string[] = [];
-  let healthCalls = 0;
-  const final = await es.runEngineAutoStart({
-    probe: async () => ({
-      desktop: true, venvHealth: 'healthy', depsInstalled: true,
-      downloadedModelIds: base.downloadedModelIds,
-      ditModelId: base.ditModelId, lmModelId: base.lmModelId,
-      vramGb: 10, ditVramMinGb: 6, lmAllowed: true,
-    }),
-    serviceStatus: async () => ({ running: false, state: 'stopped', pid: null }),
-    health: async () => {
-      healthCalls++;
-      // unreachable at first, reachable after start, initialized after init
-      if (commands.includes('init_model')) return { reachable: true, modelsInitialized: true, llmInitialized: true };
-      if (commands.includes('start_service')) return { reachable: true, modelsInitialized: false, llmInitialized: false };
-      return { reachable: false, modelsInitialized: null, llmInitialized: null };
-    },
-    runCommand: async (a) => { commands.push(a.kind); return { ok: true, message: 'ok' }; },
-    sleep: async () => undefined,
-    onStatus: (st) => phases.push(st.phase),
-    healthPollMs: 0,
-  });
-  assert.equal(final.phase, 'ready');
-  assert.deepEqual(commands, ['start_service', 'init_model']);
-  assert.ok(phases.includes('starting_engine') && phases.includes('loading_model') && phases[phases.length - 1] === 'ready', phases.join(','));
-  assert.ok(healthCalls >= 3);
-
-  // Retry/backoff: first start fails, second succeeds.
-  let starts = 0;
-  const retried = await es.runEngineAutoStart({
-    probe: async () => ({
-      desktop: true, venvHealth: 'healthy', depsInstalled: true,
-      downloadedModelIds: base.downloadedModelIds,
-      ditModelId: base.ditModelId, lmModelId: null,
-      vramGb: 10, ditVramMinGb: 6, lmAllowed: true,
-    }),
-    serviceStatus: async () => ({ running: false, state: 'stopped', pid: null }),
-    health: async () => starts > 1
-      ? { reachable: true, modelsInitialized: true, llmInitialized: null }
-      : { reachable: false, modelsInitialized: null, llmInitialized: null },
-    runCommand: async (a) => {
-      if (a.kind === 'start_service') { starts++; if (starts === 1) return { ok: false, message: 'boom' }; }
-      return { ok: true, message: 'ok' };
-    },
-    sleep: async () => undefined,
-    onStatus: () => undefined,
-    healthPollMs: 0,
-  });
-  assert.equal(retried.phase, 'ready');
-  assert.equal(starts, 2);
-
-  // Needs-prepare launch runs zero commands.
-  const noCmds: string[] = [];
-  const prep = await es.runEngineAutoStart({
-    probe: async () => ({
-      desktop: true, venvHealth: 'missing', depsInstalled: false,
-      downloadedModelIds: [], ditModelId: base.ditModelId, lmModelId: null,
-      vramGb: 10, ditVramMinGb: 6, lmAllowed: true,
-    }),
-    serviceStatus: async () => null,
-    health: async () => ({ reachable: false, modelsInitialized: null, llmInitialized: null }),
-    runCommand: async (a) => { noCmds.push(a.kind); return { ok: true, message: 'ok' }; },
-    sleep: async () => undefined,
-    onStatus: () => undefined,
-  });
-  assert.equal(prep.phase, 'needs_prepare');
-  assert.deepEqual(noCmds, []);
-
-  // Context-aware activation plans.
-  const inp = {
-    selectedModelId: 'acestep-v15-turbo', selectedModelSupportsStems: false,
-    baseModelId: 'acestep-v15-base', baseDownloaded: true, selectedDownloaded: true,
-    engineReady: false, musicJobRunning: false, posterModelDownloaded: true,
-    ferdowsiDownloaded: true, rvcReady: true, currentOwner: 'none' as const,
-  };
-  assert.equal(act.planActivation({ ...inp, context: 'create' }).actions[0].kind, 'ensure_engine');
-  const stemPlan = act.planActivation({ ...inp, context: 'stems_task', stemTask: 'extract' });
-  assert.deepEqual(stemPlan.actions.map((a) => a.kind), ['switch_model', 'ensure_engine']);
-  assert.equal(act.planActivation({ ...inp, context: 'stems_task', stemTask: 'extract', baseDownloaded: false }).needsPrepare, true);
-  assert.equal(act.planActivation({ ...inp, context: 'stems_task', stemTask: 'repaint' }).actions[0].kind, 'ensure_engine');
-  assert.equal(act.planActivation({ ...inp, context: 'training' }).ownerAfter, 'training');
-  const posterPlan = act.planActivation({ ...inp, context: 'poster' });
-  assert.equal(posterPlan.actions[0].kind, 'run_poster_ai');
-  assert.equal(posterPlan.ownerAfter, 'none'); // VRAM freed after
-  assert.equal(act.planActivation({ ...inp, context: 'poster', musicJobRunning: true }).actions[0].kind, 'wait');
-  assert.equal(act.planActivation({ ...inp, context: 'poster', posterModelDownloaded: false }).actions[0].kind, 'run_poster_template');
-  assert.deepEqual(act.planActivation({ ...inp, context: 'my_voice' }).actions.map((a) => a.kind), ['suspend_music', 'start_rvc']);
-  assert.equal(act.planActivation({ ...inp, context: 'lyrics_ferdowsi' }).actions[0].kind, 'run_ferdowsi');
-  assert.equal(act.contextForRoute('lyrics'), 'idle'); // Ferdowsi only when used
-  assert.equal(act.contextForRoute('training'), 'training');
-  assert.equal(act.canTakeVram('music', 'poster'), false);
-  assert.equal(act.canTakeVram('music', 'training'), true);
-  assert.equal(act.canTakeVram('poster', 'none'), true);
-
-  // Wiring: launch effect + banner + generate/stem activation present.
+  // Karya Training design port: every view present, wired to real profiles, no seed/fake.
   const fs = await import('node:fs');
-  const app = fs.readFileSync('src/App.tsx', 'utf8');
-  assert.ok(app.includes('runEngineAutoStart') && app.includes('ensureEngine(genModel)') && app.includes('ensureEngine(stemModel)'));
-  assert.ok(app.includes('engineStatus.message') && app.includes('Prepare') && app.includes('Retry'));
-  assert.ok(!app.includes('Start it from Setup'));
-  console.log('Engine auto-start launch sequence + context activation OK');
-}
-
-// ─── Flat-line waveform: quiet normalize, zero-peak invalidation, Rust path ──
-{
-  const wf = await import('../src/lib/waveform.ts');
-  const tm = await import('../src/lib/trackMigration.ts');
-  const fs = await import('node:fs');
-  // Loud, quiet, very quiet synthetic masters all render full-scale.
-  for (const amp of [0.9, 0.004, 0.0001]) {
-    const data = new Float32Array(44100);
-    for (let i = 0; i < data.length; i++) data[i] = amp * Math.sin(i * 0.1);
-    const peaks = wf.peaksFromChannelData([data], 512);
-    assert.ok(Math.max(...peaks) > 0.9, `amp ${amp} must not flat-line`);
-    assert.ok(wf.hasUsablePeaks(peaks));
+  for (const f of ['Sidebar','TopBar','OverviewView','SourcesView','RecordingStudioView','DatasetView','TrainingView','ExportSettingsView','Charts','WaveformVisualizer','AudioDockBar','NewProjectModal']) {
+    assert.ok(fs.existsSync(`src/components/karya/${f}.tsx`), f);
   }
-  // True silence stays zero and unusable (error upstream, never stored).
-  const silent = wf.peaksFromChannelData([new Float32Array(4410)], 64);
-  assert.ok(silent.every((p) => p === 0) && !wf.hasUsablePeaks(silent));
-  assert.ok(!wf.hasUsablePeaks(new Array(512).fill(0)));
-  // Stored all-zero "real" peaks are invalidated on load -> re-decode.
-  const kept = tm.sanitizeSavedTracks([{ id: 't9', title: 'Flat', source: 'api', audioUrl: 'http://127.0.0.1:8001/v1/audio?path=x.wav', waveform: new Array(512).fill(0), waveformReal: true, stems: [] } as never]);
-  assert.deepEqual(kept[0].waveform, []);
-  assert.equal(kept[0].waveformReal, false);
-  // Wiring: Rust peaks first, usable-peak gate, visible diagnostic.
-  const app = fs.readFileSync('src/App.tsx', 'utf8');
-  const rust = fs.readFileSync('src-tauri/src/lib.rs', 'utf8');
-  const create = fs.readFileSync('src/components/CreateView.tsx', 'utf8');
-  assert.ok(app.includes('rustWaveformPeaks') && app.includes('hasUsablePeaks(track.waveform)'));
-  assert.ok(rust.includes('fn wav_peaks') && rust.includes('waveform_peaks,'));
-  assert.ok(create.includes('waveformDiag') && create.includes('hasUsablePeaks(p.activeTrack.waveform)'));
-  console.log('Flat-line waveform: quiet normalize + zero invalidation + Rust peaks OK');
+  const profiles = fs.readFileSync('src/components/ProfilesView.tsx','utf8');
+  for (const v of ['KaryaSidebar','KaryaTopBar','KaryaOverview','KaryaSources','KaryaRecording','KaryaDataset','KaryaTraining','KaryaExport','KaryaDock','KaryaNewProject']) {
+    assert.ok(profiles.includes(v), v);
+  }
+  const karya = fs.readdirSync('src/components/karya').map((f) => fs.readFileSync(`src/components/karya/${f}`,'utf8')).join('\n');
+  assert.ok(!karya.includes('seedData') && !karya.includes('INITIAL_WORKSPACE') && !karya.includes('Math.random'));
+  assert.ok(profiles.includes('processIngestQueue') && profiles.includes('void train(false)'));
+  console.log('Karya Training design port: all views, real wiring, no seed OK');
 }

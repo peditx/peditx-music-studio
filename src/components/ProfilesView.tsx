@@ -34,6 +34,17 @@ import {
   makeupFromDna, type StyleMakeupPreset,
 } from '../lib/styleDna';
 
+import { Sidebar as KaryaSidebar } from './karya/Sidebar';
+import { TopBar as KaryaTopBar } from './karya/TopBar';
+import { OverviewView as KaryaOverview } from './karya/OverviewView';
+import { SourcesView as KaryaSources } from './karya/SourcesView';
+import { RecordingStudioView as KaryaRecording } from './karya/RecordingStudioView';
+import { DatasetView as KaryaDataset } from './karya/DatasetView';
+import { TrainingView as KaryaTraining } from './karya/TrainingView';
+import { ExportSettingsView as KaryaExport } from './karya/ExportSettingsView';
+import { AudioDockBar as KaryaDock } from './karya/AudioDockBar';
+import { NewProjectModal as KaryaNewProject } from './karya/NewProjectModal';
+
 interface Props {
   apiConfig: ApiConnectionConfig;
   vramGb: number;
@@ -462,237 +473,173 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
   const elapsed = trainStartedAt ? Math.round((Date.now() - trainStartedAt) / 1000) : 0;
   const eta = trainStatus ? trainingEta(trainStatus.current_step || 0, (trainStatus.config?.epochs || plan?.epochs || 0) * Math.max(1, active?.items.length || 1), elapsed) : null;
 
-  const karyaNav = [
-    ['overview','Overview','training-step-1'],['sources','Sources','training-step-2'],['record','Recording Studio','training-step-2'],
-    ['dataset','Dataset','training-step-3'],['training','Training','training-step-4'],['export','Export & Settings','training-step-6'],
-  ] as const;
-  const goKarya = (v: typeof karyaView, anchor: string) => { setKaryaView(v); window.setTimeout(() => document.getElementById(anchor)?.scrollIntoView({behavior:'smooth',block:'start'}), 60); };
-  const voiceProfiles = profiles.filter((x) => x.type === 'voice');
-  const musicProfiles = profiles.filter((x) => x.type !== 'voice');
+
+  // ---- Karya design shell: real profiles mapped to Karya projects ----
+  const [searchQuery, setSearchQuery] = useState('');
+  const [playingSample, setPlayingSample] = useState<any>(null);
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [pendingSource, setPendingSource] = useState<any>(null);
+  const [lossHistory, setLossHistory] = useState<any[]>([]);
+  useEffect(() => {
+    if (trainStatus?.is_training && typeof trainStatus.current_loss === 'number') {
+      setLossHistory((h) => {
+        const epoch = trainStatus.current_epoch || h.length + 1;
+        if (h[h.length - 1]?.epoch === epoch) return h;
+        return [...h, { epoch, trainLoss: trainStatus.current_loss, valLoss: trainStatus.current_loss, accuracy: active?.evals?.[active.evals.length - 1]?.score ?? 0, learningRate: plan?.learningRate ?? 0 }].slice(-120);
+      });
+    }
+  }, [trainStatus]); // eslint-disable-line react-hooks/exhaustive-deps
+  const trackOf = (p: ProfileRow) => (p.type === 'voice' || p.type === 'language' ? 'spoken' as const : 'music' as const);
+  const toProject = (p: ProfileRow): any => {
+    const r = datasetReadiness(p.type, p.items);
+    const pl = trainingPlan(vramGb, p.type, r.minutes);
+    const isActiveProfile = active?.id === p.id;
+    const running = isActiveProfile && Boolean(trainStatus?.is_training);
+    const progressPct = running && trainStatus?.current_epoch
+      ? Math.min(99, Math.round((trainStatus.current_epoch / Math.max(1, trainStatus.config?.epochs || pl.epochs)) * 100))
+      : p.trained ? 100 : Math.round(r.percent / 2);
+    return {
+      id: p.id, track: trackOf(p), name: p.name,
+      description: p.description || `${PROFILE_TYPES.find((t) => t.id === p.type)?.hint ?? ''} Trigger: "${p.trigger}".`,
+      targetLabel: p.identityLabel || PROFILE_TYPES.find((t) => t.id === p.type)?.label || p.type,
+      createdAt: p.createdAt, updatedAt: p.lastTrainedAt || p.createdAt,
+      sources: (p.ingestJobs || []).map((j) => ({
+        id: j.id, url: j.url, title: j.title || j.url, platform: j.url.includes('youtu') ? 'youtube' : 'direct_audio',
+        status: j.status === 'done' ? 'verified' : j.status === 'failed' ? 'error' : j.status === 'downloading' ? 'processing' : 'queued',
+        clipStart: '0:00', clipEnd: '', durationSec: Math.round((j.minutesAdded || 0) * 60),
+        targetLabel: p.identityLabel || p.name, notes: j.error || `${j.slicesAdded} slice(s) added`, addedAt: j.startedAt || p.createdAt,
+      })),
+      samples: p.items.map((it, idx) => {
+        const q = itemQuality(it, p.items);
+        const labeled = Boolean(it.lyrics && it.lyrics !== '[Instrumental]') || Boolean(it.caption);
+        return {
+          id: it.file, title: it.caption || it.file,
+          origin: it.sourceUrl ? 'video_extracted' : 'uploaded',
+          durationSec: it.durationSec, sampleRate: 44100, channels: 2, fileSizeBytes: 0,
+          trimStartSec: 0, trimEndSec: it.durationSec,
+          split: idx % 10 === 8 ? 'val' : idx % 10 === 9 ? 'test' : 'train',
+          quality: q.ok ? 4 : 2, status: q.ok && labeled ? 'verified' : 'review',
+          tags: it.tags ? it.tags.split(/\s+/) : [], createdAt: p.createdAt,
+          audioBlobKey: p.datasetDir ? `${p.datasetDir}/${it.file}` : undefined,
+          sourceUrl: it.sourceUrl, waveformPeaks: [],
+          spokenMeta: { transcript: it.lyrics === '[Instrumental]' ? '' : it.lyrics, formalEquivalent: '', dialect: it.language, speaker: p.name, register: 'conversational', emotion: 'neutral', languageCode: it.language },
+          musicMeta: { genre: it.tags || p.type, subgenre: '', bpm: Math.round(it.bpm || it.dna?.bpm || 0), musicalKey: it.keyScale || '', mood: '', energy: 50, instruments: it.instrument ? [it.instrument] : [], arrangementNotes: it.caption, vocalPresence: 'mixed' },
+        };
+      }),
+      spokenParams: { baseModel: p.baseModel, learningRate: pl.learningRate, batchSize: pl.batch, epochs: pl.epochs, trainRatio: 80, valRatio: 10, testRatio: 10, noiseAugmentation: 0, prosodyWeight: 1, colloquialFocus: 50, languageTarget: p.identityLabel || 'fa' },
+      musicParams: { baseModel: p.baseModel, learningRate: pl.learningRate, batchSize: pl.batch, epochs: pl.epochs, trainRatio: 80, valRatio: 10, testRatio: 10, segmentWindowSec: 60, stemIsolationWeight: 1, spectralBalance: 50, tempoConditioning: true, keyConditioning: true },
+      training: {
+        status: running ? 'running' : p.trained ? 'completed' : 'idle',
+        progressPct, currentEpoch: running ? (trainStatus?.current_epoch || 0) : p.trained ? pl.epochs : 0,
+        totalEpochs: pl.epochs, elapsedSec: isActiveProfile ? elapsed : 0,
+        etaSec: isActiveProfile && eta ? eta : 0,
+        stage: running ? 'training' : p.trained ? 'export' : p.items.length ? 'preprocessing' : 'collection',
+        trainLoss: isActiveProfile && typeof trainStatus?.current_loss === 'number' ? trainStatus.current_loss : 0,
+        valLoss: isActiveProfile && typeof trainStatus?.current_loss === 'number' ? trainStatus.current_loss : 0,
+        accuracy: p.evals?.[p.evals.length - 1]?.score ?? 0,
+        bestAccuracy: Math.max(0, ...(p.evals || []).map((e) => e.score)),
+        speedMultiplier: 1, lastUpdatedAt: p.lastTrainedAt || p.createdAt,
+        history: isActiveProfile ? lossHistory : [],
+        checkpoints: p.checkpoints.map((cp, i) => ({ id: cp, label: `checkpoint ${i + 1}`, epoch: i + 1, progressPct: 100, trainLoss: 0, valLoss: 0, accuracy: p.evals?.[i]?.score ?? 0, createdAt: p.lastTrainedAt || p.createdAt, isActive: i === p.checkpoints.length - 1, note: cp })),
+        logMessages: [],
+      },
+    };
+  };
+  const karyaProjects = profiles.map(toProject);
+  const activeProject = karyaProjects.find((x) => x.id === active?.id) || karyaProjects[0];
+  const activeTrack = active ? trackOf(active) : karyaTrack === 'voice' ? 'spoken' as const : 'music' as const;
+  const avg = (t: string) => { const l = karyaProjects.filter((x) => x.track === t); return l.length ? Math.round(l.reduce((a, x) => a + x.training.progressPct, 0) / l.length) : 0; };
+  const createFromModal = async (payload: { track: string; name: string; description: string; targetLabel: string }) => {
+    const id = profileSlug(payload.name);
+    if (profiles.some((x) => x.id === id)) { onNotify('A profile with that name already exists.'); return; }
+    const t: ProfileType = payload.track === 'spoken' ? 'language' : 'style';
+    await profileFs('save', { id, meta: { id, name: payload.name, type: t, trigger: triggerPhrase(payload.name, t), description: payload.description, baseModel: 'acestep-v15-base', createdAt: new Date().toISOString(), items: [], trained: false, adapterPath: '', checkpoints: [], identityLabel: payload.targetLabel } });
+    await refresh(); setActiveId(id); setKaryaView('overview');
+    onNotify(`Profile "${payload.name}" created. Add sources or record, then train.`);
+  };
+  const saveSample = async (sample: any) => {
+    if (!active) { onNotify('Create a profile first.'); return; }
+    if (sample.blob) {
+      const ext = sample.blob.type.includes('webm') ? 'webm' : sample.blob.type.includes('wav') ? 'wav' : 'audio';
+      const file = new File([sample.blob], `${profileSlug(sample.title) || 'take'}-${Date.now()}.${ext}`, { type: sample.blob.type });
+      await addFiles([file] as unknown as FileList);
+      onNotify(`"${sample.title}" saved into the ${active.name} dataset. Label it in Dataset Library.`);
+    } else onNotify('No audio attached to that sample yet — record or upload first.');
+  };
+  const updateSample = async (sample: any) => {
+    if (!active) return;
+    const idx = active.items.findIndex((i) => i.file === sample.id);
+    if (idx < 0) { await saveSample(sample); return; }
+    const items2 = active.items.map((it, i) => i === idx ? { ...it,
+      caption: sample.title, tags: (sample.tags || []).join(' '),
+      lyrics: sample.spokenMeta?.transcript || it.lyrics,
+      language: sample.spokenMeta?.languageCode || it.language,
+      instrument: sample.musicMeta?.instruments?.[0] || it.instrument,
+      bpm: sample.musicMeta?.bpm || it.bpm, keyScale: sample.musicMeta?.musicalKey || it.keyScale } : it);
+    await saveMeta({ ...active, items: items2 });
+  };
+  const deleteSample = async (id: string) => {
+    if (!active) return;
+    await profileFs('remove_file', { id: active.id, filename: id }).catch(() => undefined);
+    await saveMeta({ ...active, items: active.items.filter((i) => i.file !== id) });
+  };
+  const addSources = async (links: any[]) => {
+    if (!active) return;
+    const { jobs: next, rejected } = enqueueUrls(active.ingestJobs || [], links.map((l) => l.url));
+    rejected.forEach((r) => onNotify(r));
+    if (next.length !== (active.ingestJobs || []).length) {
+      await saveMeta({ ...active, ingestJobs: next });
+      onNotify(`${next.length - (active.ingestJobs || []).length} source(s) queued. Process them below — hours can keep being added.`);
+    }
+  };
+  const toggleTraining = () => {
+    if (!active) { setNewProjectOpen(true); return; }
+    if (trainStatus?.is_training) void cancelTraining();
+    else void train(active.checkpoints.length > 0 && active.trained);
+  };
+
   return (
-    <div className="flex items-stretch bg-[#080809] text-[#F1F2F4]">
-      <aside className="w-[232px] shrink-0 border-r border-white/[0.08] bg-[#080809] p-4 space-y-5 sticky top-0 self-start max-h-screen overflow-y-auto">
-        <div className="font-display text-[17px] font-semibold tracking-tight">Training Studio</div>
-        <div>
-          <div className="text-[11px] font-medium text-[#707785] mb-2">Training category</div>
-          {([['voice','Voice — singing & spoken',voiceProfiles],['music','Music — language, style, instrument',musicProfiles]] as const).map(([id,label,list]) => (
-            <button key={id} type="button" onClick={() => { setKaryaTrack(id); if (list[0]) setActiveId(list[0].id); }}
-              className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-left mb-1.5 ${karyaTrack===id?'bg-white/[0.12] ring-1 ring-white/35 text-white':'text-[#8E96A4] hover:bg-white/[0.04]'}`}>
-              <span className="text-[13px] font-medium">{label}</span><span className="text-[11px]">{list.length}</span>
-            </button>))}
-        </div>
-        <nav className="space-y-1">
-          {karyaNav.map(([id,label,anchor]) => (
-            <button key={id} type="button" onClick={() => goKarya(id, anchor)}
-              className={`w-full text-left px-3 py-2.5 rounded-lg text-[13px] ${karyaView===id?'bg-white/[0.10] text-white':'text-[#8E96A4] hover:bg-white/[0.04] hover:text-white'}`}>{label}</button>))}
-        </nav>
-        <div className="text-[11px] text-[#707785] leading-relaxed">{capsSummaryLine({ vramGb })}<br/>{connected ? 'Engine connected' : 'Engine activating by itself…'}</div>
-      </aside>
-      <div className="flex-1 min-w-0">
-      {karyaView === 'overview' && (
-        <div className="p-6 lg:p-8 space-y-8 max-w-[1180px] mx-auto">
-          <section className="relative rounded-xl border border-white/[0.08] overflow-hidden min-h-[236px] bg-[#0D0D0F]">
-            <div className="absolute inset-0 bg-gradient-to-r from-[#08080A] via-[#08080A]/90 to-white/[0.08]" />
-            <div className="relative z-10 p-7 lg:p-8 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-              <div className="max-w-2xl space-y-3">
-                <div className="text-[12.5px] text-[#A1A8B6]">{active ? `${active.type} profile · ${active.trained ? 'Trained' : 'Not trained yet'}` : 'No profile yet'}</div>
-                <h1 className="font-display text-[clamp(1.65rem,2.6vw,2.35rem)] font-semibold tracking-tight leading-[1.15]">{active ? active.name : 'Teach the model your language, style or voice'}</h1>
-                <p className="text-[14.5px] text-[#A9B0BE] leading-relaxed">Name it, add hours of data, train once on your own card, then call it by name in Create, Studio or chat. Voice training is handed to PeDitX RVC; style makeup comes from this training.</p>
-                <div className="flex flex-wrap gap-3 pt-2">
-                  <button type="button" className="px-4 py-2 rounded-lg text-[13px] font-medium bg-[#F4F4F5] text-[#050506]" onClick={() => goKarya('sources','training-step-2')}>Add sources</button>
-                  <button type="button" className="px-4 py-2 rounded-lg text-[13px] font-medium border border-white/[0.14]" onClick={() => goKarya('training','training-step-4')}>Go to training</button>
-                </div>
+    <div className="karya-training flex items-stretch h-full min-h-0 text-[#F1F2F4]">
+      <KaryaSidebar activeTrack={activeTrack} activeView={karyaView} language="en"
+        projects={karyaProjects} activeProjectId={active?.id || ''}
+        spokenAvgProgress={avg('spoken')} musicAvgProgress={avg('music')}
+        onSelectTrack={(t) => { setKaryaTrack(t === 'spoken' ? 'voice' : 'music'); const first = profiles.find((x) => trackOf(x) === t); if (first) setActiveId(first.id); }}
+        onSelectView={setKaryaView}
+        onSelectProject={(id) => setActiveId(id)}
+        onOpenNewProject={() => setNewProjectOpen(true)}
+        onToggleLanguage={() => onNotify(`${capsSummaryLine({ vramGb })} · ${connected ? 'Engine connected' : 'Engine activating by itself…'}`)} />
+      <div className="flex-1 min-w-0 flex flex-col min-h-0 overflow-y-auto">
+        {activeProject && (
+          <KaryaTopBar activeTrack={activeTrack} activeView={karyaView} project={activeProject} language="en"
+            searchQuery={searchQuery} onSearchChange={setSearchQuery} onToggleTraining={toggleTraining} />
+        )}
+        <main className={`flex-1 w-full max-w-[1440px] mx-auto px-6 lg:px-8 py-7 ${playingSample ? 'pb-24' : 'pb-12'}`}>
+          {!activeProject && (
+            <section className="relative rounded-xl border border-white/[0.08] overflow-hidden min-h-[236px] flex items-stretch bg-[#0D0D0F]">
+              <div aria-hidden="true" className="absolute inset-0 opacity-60" style={{ background: 'radial-gradient(ellipse 70% 90% at 85% 20%, rgba(244,244,245,0.20), transparent 60%), repeating-linear-gradient(90deg, rgba(255,255,255,0.05) 0 2px, transparent 2px 26px), linear-gradient(135deg,#141417,#08080A)' }} />
+              <div className="absolute inset-0 bg-gradient-to-r from-[#08080A] via-[#08080A]/90 to-[#08080A]/35" />
+              <div className="relative z-10 w-full p-7 lg:p-8 space-y-3">
+                <div className="text-[12.5px] text-[#A1A8B6]">Training Studio · {capsSummaryLine({ vramGb })}</div>
+                <h1 className="font-display text-[clamp(1.65rem,2.6vw,2.35rem)] font-semibold tracking-tight leading-[1.15]">Teach the model your language, style or voice</h1>
+                <p className="text-[14.5px] text-[#A9B0BE] leading-relaxed max-w-[60ch]">Create a named profile, add hours of sources or recordings, train once on your own card, then call it by name in Create, Studio or chat.</p>
+                <button type="button" onClick={() => setNewProjectOpen(true)} className="px-4 py-2 rounded-lg text-[13px] font-medium bg-[#F4F4F5] text-[#050506]">New Project</button>
               </div>
-              <div className="bg-[#050506]/70 border border-white/[0.08] rounded-xl px-6 py-5 min-w-[180px]">
-                <div className="text-[12px] text-[#8E96A4]">Dataset readiness</div>
-                <div className="text-3xl font-semibold">{readiness?.percent ?? 0}%</div>
-                <div className="text-[12px] text-[#8E96A4] mt-1">{readiness?.message ?? 'Create a profile to begin.'}</div>
-              </div>
-            </div>
-          </section>
-          <section className="grid grid-cols-2 lg:grid-cols-4 border-y border-white/[0.08] divide-x divide-white/[0.08]">
-            {[
-              ['Profiles', String(profiles.length), `${musicProfiles.length} music · ${voiceProfiles.length} voice`],
-              ['Samples', String(active?.items.length ?? 0), active ? active.name : 'no active profile'],
-              ['Dataset minutes', String(Math.round(readiness?.minutes ?? 0)), 'real samples on disk'],
-              ['Current loss', typeof trainStatus?.current_loss === 'number' ? trainStatus.current_loss.toFixed(4) : '—', trainStatus?.is_training ? 'training now' : 'idle'],
-            ].map(([label,value,sub]) => (
-              <div key={label} className="py-5 px-4"><div className="text-[12px] text-[#8E96A4] mb-1.5">{label}</div><div className="text-2xl font-semibold">{value}</div><div className="text-[12px] text-[#707785] mt-1">{sub}</div></div>
-            ))}
-          </section>
-          <section className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            {([['voice','Voice',voiceProfiles],['music','Music',musicProfiles]] as const).map(([id,label,list]) => (
-              <button key={id} type="button" onClick={() => { setKaryaTrack(id); goKarya('dataset','training-step-1'); }} className="text-left p-5 rounded-xl border border-white/[0.08] bg-[#0D0D0F]">
-                <div className="flex justify-between mb-3"><span className="text-[14px] font-medium">{label}</span><span className="text-[14px] font-semibold">{list.filter(x=>x.trained).length}/{list.length} trained</span></div>
-                <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden mb-3"><div className="h-full bg-[#F4F4F5]" style={{width:`${list.length?Math.round(100*list.filter(x=>x.trained).length/list.length):0}%`}}/></div>
-                <div className="text-[12px] text-[#8E96A4]">{list.map(x=>x.name).join(' · ') || 'No profiles in this category yet.'}</div>
-              </button>))}
-          </section>
-        </div>
-      )}
-      {karyaView !== 'overview' && (
-    <div className="space-y-4 p-4 overflow-y-auto">
-      <div>
-        <h2 className="text-base font-semibold text-white">Training Profiles</h2>
-        <p className="text-xs text-amber-300">{capsSummaryLine({ vramGb })}</p>
-        <p className="text-xs text-[#94949D]">Teach the existing model your language, style, instrument or voice style. Name it, train it once, then call it by name when you make music. Profiles live inside the install folder.</p>
-      </div>
-
-      {(() => {
-        const flow = deriveTrainingFlow({
-          hasProfile: Boolean(active), profileName: active?.name,
-          samples: active?.items.length ?? 0,
-          minutes: readiness?.minutes ?? 0,
-          readinessPercent: readiness?.percent ?? 0,
-          connected, isTraining: Boolean(trainStatus?.is_training),
-          trained: Boolean(active?.trained),
-          hasEval: Boolean(active?.evals?.length),
-          selectedForGeneration: Boolean(active && selected.some((x) => x.id === active.id)),
-        });
-        return (
-          <div className="border border-white/[0.1] rounded-lg p-3 space-y-2 bg-white/[0.02]">
-            <div className="flex flex-wrap gap-1.5">
-              {flow.steps.map((st) => (
-                <button key={st.id} type="button"
-                  onClick={() => document.getElementById(st.anchor)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
-                  className={`px-2.5 py-1.5 rounded-md text-[11px] ${st.state === 'done' ? 'bg-emerald-500/20 text-emerald-200' : st.state === 'current' ? 'bg-white text-black font-semibold' : st.state === 'blocked' ? 'bg-red-500/20 text-red-200' : 'bg-white/[0.06] text-[#94949D]'}`}>
-                  {st.state === 'done' ? '✓ ' : `${st.id}. `}{st.title}
-                </button>
-              ))}
-            </div>
-            <p className="text-xs text-white">You are here: <strong>{flow.current.title}</strong> — {flow.current.detail}</p>
-            <p className="text-[11px] text-amber-300">Next: {flow.current.nextAction}</p>
-            {!connected && <p className="text-[11px] text-[#94949D]">Engine activates by itself here — watch the status banner. If it asks for one Prepare step, that is the only manual step. You can still create a profile and add data now.</p>}
-          </div>
-        );
-      })()}
-
-      <div id="training-step-1" className="flex flex-wrap gap-2 items-end scroll-mt-4">
-        <label className="flex-1 min-w-[180px] space-y-1">
-          <span className="text-[11px] text-[#94949D]">Profile name (you will call it by this)</span>
-          <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="My Santur / Persian Rock / My Voice" />
-        </label>
-        <label className="space-y-1">
-          <span className="text-[11px] text-[#94949D]">Type</span>
-          <select className={inputCls} value={type} onChange={(e) => setType(e.target.value as ProfileType)}>
-            {PROFILE_TYPES.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
-          </select>
-        </label>
-        <button type="button" className={btnCls} onClick={() => void create()}>Create profile</button>
-      </div>
-      <p className="text-[11px] text-[#71717A]">{PROFILE_TYPES.find((t) => t.id === type)?.hint}</p>
-
-      <div className="flex flex-wrap gap-2">
-        {profiles.map((p) => (
-          <button key={p.id} type="button" onClick={() => setActiveId(p.id)}
-            className={`px-3 py-2 rounded-md text-xs ${active?.id === p.id ? 'bg-white text-black' : 'bg-white/[0.07] text-white'}`}>
-            {p.name} · {p.type}{p.trained ? ' · trained' : ''}
-          </button>
-        ))}
-        {!profiles.length && <p className="text-xs text-[#94949D]">No profiles yet. Create your first one above.</p>}
-      </div>
-
-      {active && readiness && plan && (
-        <div className="space-y-4 border border-white/[0.08] rounded-lg p-4">
-          <div className="flex flex-wrap gap-2 items-center">
-            <h3 className="text-sm font-semibold text-white">{active.name}</h3>
-            <span className="text-[11px] text-[#94949D]">trigger: “{active.trigger}”</span>
-            <span className="flex-1" />
-            <span id="training-step-6" className="scroll-mt-4" />
-            <button type="button" className={btnCls} onClick={() => toggleSelected(active)}>
-              {selected.some((s) => s.id === active.id) ? 'Remove from generation' : 'Use in generation'}
-            </button>
-            <button type="button" className={btnCls} onClick={async () => {
-              const newName = window.prompt('New profile name', active.name);
-              if (!newName) return;
-              const newId = profileSlug(newName);
-              try {
-                await profileFs('rename', { id: active.id, newId });
-                const res = await profileFs('list', {});
-                const row = (res.profiles || []).find((p: ProfileRow) => p.id === newId);
-                if (row) await saveMeta({ ...row, id: newId, name: newName, trigger: triggerPhrase(newName, active.type) });
-                setActiveId(newId);
-              } catch (err) { onNotify(err instanceof Error ? err.message : 'Rename failed.'); }
-            }}>Rename</button>
-            <button type="button" className={btnCls} onClick={async () => {
-              try { await profileFs('duplicate', { id: active.id, newId: `${active.id}-copy-${Date.now() % 10000}` }); await refresh(); }
-              catch (err) { onNotify(err instanceof Error ? err.message : 'Duplicate failed.'); }
-            }}>Duplicate</button>
-            <button type="button" className={btnCls} onClick={async () => {
-              const folder = await pickFolder();
-              if (!folder) return;
-              try { const r = await profileFs('export', { id: active.id, path: folder }); onNotify(`Profile package exported to ${r.path}`); }
-              catch (err) { onNotify(err instanceof Error ? err.message : 'Export failed.'); }
-            }}>Export package</button>
-            <button type="button" className={btnCls} onClick={async () => {
-              const folder = await pickFolder();
-              if (!folder) return;
-              const id = profileSlug(folder.split(/[\\/]/).pop()?.replace(/-profile$/, '') || 'imported');
-              try { await profileFs('import', { id, path: folder }); await refresh(); onNotify('Profile imported.'); }
-              catch (err) { onNotify(err instanceof Error ? err.message : 'Import failed.'); }
-            }}>Import package</button>
-            <button type="button" className={btnCls} onClick={async () => {
-              if (!window.confirm(`Delete profile "${active.name}" with its dataset and checkpoints?`)) return;
-              await profileFs('delete', { id: active.id });
-              onSelectedChange(selected.filter((s) => s.id !== active.id));
-              await refresh();
-            }}>Delete</button>
-          </div>
-
-          <div id="training-step-3" className="scroll-mt-4">
-            <div className="text-xs font-semibold text-white mb-1">Step 3 · Review slices &amp; coverage</div>
-            <div className="flex justify-between text-[11px] text-[#94949D]"><span>Dataset readiness</span><span>{readiness.percent}%</span></div>
-            <div className="h-2 rounded bg-white/[0.08] overflow-hidden"><div className="h-full bg-emerald-400" style={{ width: `${readiness.percent}%` }} /></div>
-            <p className="text-[11px] text-[#94949D] mt-1">{readiness.message}</p>
-          </div>
-
-          <div id="training-step-2" className="flex flex-wrap gap-2 scroll-mt-4">
-            <span className="w-full text-xs font-semibold text-white">Step 2 · Add data — files, folder, YouTube links below, or record</span>
-            <label className={`${btnCls} cursor-pointer`}>
-              Add audio files
-              <input type="file" accept="audio/*" multiple className="hidden" onChange={(e) => void addFiles(e.target.files)} />
-            </label>
-            <button type="button" className={btnCls} disabled={busy === 'import'} onClick={() => void addFolder()}>Add folder</button>
-            <button type="button" className={btnCls} onClick={() => void toggleRecord()}>{recording ? 'Stop recording' : 'Record a take'}</button>
-            <span className="text-[11px] text-[#71717A] self-center">Long files: slice into 30s–2min pieces before adding for best results; the engine preprocesses each file as one sample.</span>
-          </div>
-
-          <datalist id="profile-languages">{LANGUAGE_CODES.map((c) => <option key={c} value={c} />)}</datalist>
-          <div className="space-y-2 max-h-[320px] overflow-y-auto">
-            {active.items.map((item, idx) => {
-              const q = itemQuality(item, active.items);
-              return (
-                <div key={`${item.file}-${idx}`} className="border border-white/[0.06] rounded-md p-2 space-y-1">
-                  <div className="flex gap-2 items-center text-[11px]">
-                    <span className="text-white">{item.file}</span>
-                    <span className="text-[#94949D]">{item.durationSec ? `${item.durationSec.toFixed(0)}s` : 'duration checked at scan'}</span>
-                    {q.warnings.map((w) => <span key={w} className="text-amber-300">{w}</span>)}
-                    <span className="flex-1" />
-                    <button type="button" className="text-[#94949D] hover:text-white" onClick={async () => {
-                      await profileFs('remove_file', { id: active.id, filename: item.file });
-                      await saveMeta({ ...active, items: active.items.filter((_, i) => i !== idx) });
-                    }}>Remove</button>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input className={inputCls} placeholder="Caption (what this sounds like)" value={item.caption} onChange={(e) => updateItem(idx, { caption: e.target.value })} onBlur={() => void saveMeta(active)} />
-                    <input className={inputCls} placeholder="Tags / genre" value={item.tags} onChange={(e) => updateItem(idx, { tags: e.target.value })} onBlur={() => void saveMeta(active)} />
-                    <input className={inputCls} list="profile-languages" placeholder="Language code (fa, uz, en… or custom)" value={item.language} onChange={(e) => updateItem(idx, { language: e.target.value })} onBlur={() => void saveMeta(active)} />
-                    <input className={inputCls} placeholder="Instrument" value={item.instrument} onChange={(e) => updateItem(idx, { instrument: e.target.value })} onBlur={() => void saveMeta(active)} />
-                    <input className={inputCls} placeholder="BPM (optional)" type="number" value={item.bpm || ''} onChange={(e) => updateItem(idx, { bpm: Number(e.target.value) || undefined })} onBlur={() => void saveMeta(active)} />
-                    <input className={inputCls} placeholder="Key (optional, e.g. D minor)" value={item.keyScale || ''} onChange={(e) => updateItem(idx, { keyScale: e.target.value })} onBlur={() => void saveMeta(active)} />
-                  </div>
-                  {(active.type === 'language' || active.type === 'voice') && (
-                    <textarea className={inputCls} placeholder="Exact lyrics sung in this sample (line-matched)" value={item.lyrics} onChange={(e) => updateItem(idx, { lyrics: e.target.value })} onBlur={() => void saveMeta(active)} />
-                  )}
-                </div>
-              );
-            })}
-            {!active.items.length && <p className="text-xs text-[#94949D]">No samples yet.</p>}
-          </div>
-
-
-
-          {(() => {
+            </section>
+          )}
+          {activeProject && karyaView === 'overview' && (
+            <KaryaOverview project={activeProject} allProjects={karyaProjects} language="en"
+              onNavigate={setKaryaView}
+              onSwitchTrack={(t) => { const first = profiles.find((x) => trackOf(x) === t); if (first) setActiveId(first.id); }}
+              onPlaySample={setPlayingSample} />
+          )}
+          {activeProject && karyaView === 'sources' && (<>
+            <KaryaSources project={activeProject} language="en" searchQuery={searchQuery}
+              onAddSources={(links) => void addSources(links)}
+              onUpdateSourceStatus={() => onNotify('Source status comes from the real ingestion queue below.')}
+              onDeleteSource={(id) => { if (active) void saveMeta({ ...active, ingestJobs: (active.ingestJobs || []).filter((j) => j.id !== id) }); }}
+              onConvertToSample={() => { void processIngestQueue(); }}
+              onSendToStudio={(src) => { setPendingSource(src); setKaryaView('record'); }} />
+            {active && readiness && plan && (() => {
             const lang = active.items.find((i) => i.language && i.language !== 'unknown')?.language
               || (active.type === 'language' ? 'fa' : 'en');
             const coverage = coverageReport(active.items, active.type, lang);
@@ -713,7 +660,7 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
             const previousEval = active.evals?.[active.evals.length - 1] || null;
             const gate = evaluationGate(previousEval, candidate);
             return (
-              <div className="border-t border-white/[0.08] pt-3 space-y-2">
+              <div className="rounded-xl border border-white/[0.08] bg-[#0D0D0F] p-6 space-y-2 mt-6">{karyaView==='sources' && (<>
                 <h4 className="text-xs font-semibold text-white">Add hours from YouTube / video URLs</h4>
                 <p className="text-[11px] text-[#94949D]">
                   Paste links to your own or rights-cleared content — one per line, playlists included.
@@ -889,6 +836,187 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
                     </>
                   );
                 })()}
+                </>)}</div>
+            );
+          })()}
+          </>)}
+          {activeProject && karyaView === 'record' && (
+            <KaryaRecording project={activeProject} language="en" pendingSource={pendingSource}
+              onClearPendingSource={() => setPendingSource(null)}
+              onSaveSample={(s) => void saveSample(s)} />
+          )}
+          {activeProject && karyaView === 'dataset' && (<>
+            <KaryaDataset project={activeProject} language="en" searchQuery={searchQuery}
+              onUpdateSample={(s) => void updateSample(s)}
+              onDeleteSample={(id) => void deleteSample(id)}
+              onAddSample={(s) => void saveSample(s)}
+              onPlaySample={setPlayingSample} />
+            {active && readiness && plan && (
+              <div className="rounded-xl border border-white/[0.08] bg-[#0D0D0F] p-6 space-y-4 mt-6">
+                <div className="flex flex-wrap gap-2">
+                  <label className="px-3 py-2 rounded-md bg-white/[0.07] hover:bg-white/[0.12] text-xs text-white cursor-pointer">
+                    Add audio files
+                    <input type="file" accept="audio/*" multiple className="hidden" onChange={(e) => void addFiles(e.target.files)} />
+                  </label>
+                  <button type="button" className={btnCls} disabled={busy === 'import'} onClick={() => void addFolder()}>Add folder</button>
+                  <span className="text-[11px] text-[#71717A] self-center">Files are copied into the profile dataset inside the install folder and analyzed for Style DNA.</span>
+                </div>
+                          <div id="training-step-3" className="scroll-mt-4">
+            <div className="text-xs font-semibold text-white mb-1">Step 3 · Review slices &amp; coverage</div>
+            <div className="flex justify-between text-[11px] text-[#94949D]"><span>Dataset readiness</span><span>{readiness.percent}%</span></div>
+            <div className="h-2 rounded bg-white/[0.08] overflow-hidden"><div className="h-full bg-emerald-400" style={{ width: `${readiness.percent}%` }} /></div>
+            <p className="text-[11px] text-[#94949D] mt-1">{readiness.message}</p>
+          </div>
+
+          <div id="training-step-2" className="flex flex-wrap gap-2 scroll-mt-4">
+            <span className="w-full text-xs font-semibold text-white">Step 2 · Add data — files, folder, YouTube links below, or record</span>
+            <label className={`${btnCls} cursor-pointer`}>
+              Add audio files
+              <input type="file" accept="audio/*" multiple className="hidden" onChange={(e) => void addFiles(e.target.files)} />
+            </label>
+            <button type="button" className={btnCls} disabled={busy === 'import'} onClick={() => void addFolder()}>Add folder</button>
+            <button type="button" className={btnCls} onClick={() => void toggleRecord()}>{recording ? 'Stop recording' : 'Record a take'}</button>
+            <span className="text-[11px] text-[#71717A] self-center">Long files: slice into 30s–2min pieces before adding for best results; the engine preprocesses each file as one sample.</span>
+          </div>
+
+          <datalist id="profile-languages">{LANGUAGE_CODES.map((c) => <option key={c} value={c} />)}</datalist>
+          <div className="space-y-2 max-h-[320px] overflow-y-auto">
+            {active.items.map((item, idx) => {
+              const q = itemQuality(item, active.items);
+              return (
+                <div key={`${item.file}-${idx}`} className="border border-white/[0.06] rounded-md p-2 space-y-1">
+                  <div className="flex gap-2 items-center text-[11px]">
+                    <span className="text-white">{item.file}</span>
+                    <span className="text-[#94949D]">{item.durationSec ? `${item.durationSec.toFixed(0)}s` : 'duration checked at scan'}</span>
+                    {q.warnings.map((w) => <span key={w} className="text-amber-300">{w}</span>)}
+                    <span className="flex-1" />
+                    <button type="button" className="text-[#94949D] hover:text-white" onClick={async () => {
+                      await profileFs('remove_file', { id: active.id, filename: item.file });
+                      await saveMeta({ ...active, items: active.items.filter((_, i) => i !== idx) });
+                    }}>Remove</button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input className={inputCls} placeholder="Caption (what this sounds like)" value={item.caption} onChange={(e) => updateItem(idx, { caption: e.target.value })} onBlur={() => void saveMeta(active)} />
+                    <input className={inputCls} placeholder="Tags / genre" value={item.tags} onChange={(e) => updateItem(idx, { tags: e.target.value })} onBlur={() => void saveMeta(active)} />
+                    <input className={inputCls} list="profile-languages" placeholder="Language code (fa, uz, en… or custom)" value={item.language} onChange={(e) => updateItem(idx, { language: e.target.value })} onBlur={() => void saveMeta(active)} />
+                    <input className={inputCls} placeholder="Instrument" value={item.instrument} onChange={(e) => updateItem(idx, { instrument: e.target.value })} onBlur={() => void saveMeta(active)} />
+                    <input className={inputCls} placeholder="BPM (optional)" type="number" value={item.bpm || ''} onChange={(e) => updateItem(idx, { bpm: Number(e.target.value) || undefined })} onBlur={() => void saveMeta(active)} />
+                    <input className={inputCls} placeholder="Key (optional, e.g. D minor)" value={item.keyScale || ''} onChange={(e) => updateItem(idx, { keyScale: e.target.value })} onBlur={() => void saveMeta(active)} />
+                  </div>
+                  {(active.type === 'language' || active.type === 'voice') && (
+                    <textarea className={inputCls} placeholder="Exact lyrics sung in this sample (line-matched)" value={item.lyrics} onChange={(e) => updateItem(idx, { lyrics: e.target.value })} onBlur={() => void saveMeta(active)} />
+                  )}
+                </div>
+              );
+            })}
+            {!active.items.length && <p className="text-xs text-[#94949D]">No samples yet.</p>}
+          </div>
+
+
+              </div>
+            )}
+          </>)}
+          {activeProject && karyaView === 'training' && (<>
+            <KaryaTraining project={activeProject} language="en"
+              onStart={() => void train(false)} onPause={() => void cancelTraining()}
+              onReset={() => onNotify('Checkpoints are kept. Retrain or resume from a checkpoint below.')}
+              onSetSpeed={() => onNotify('Training speed is set by your GPU caps, not a multiplier.')}
+              onUpdateSpokenParams={(p) => onNotify(`Epochs follow the training preset below (plan: ${plan?.epochs} epochs, rank ${plan?.rank}, batch ${plan?.batch}).`)}
+              onUpdateMusicParams={(p) => onNotify(`Epochs follow the training preset below (plan: ${plan?.epochs} epochs, rank ${plan?.rank}, batch ${plan?.batch}).`)}
+              onSelectCheckpoint={(id) => { if (active) { onSelectedChange([{ id: active.id, name: active.name, trigger: active.trigger, adapterPath: id, strength: 0.8 }]); onNotify('Checkpoint loaded for generation. Compare with the same seed.'); } }}
+              onUpdateSampleEval={(s) => void updateSample(s)} />
+            {active && readiness && plan && (
+              <div className="rounded-xl border border-white/[0.08] bg-[#0D0D0F] p-6 space-y-2 mt-6">          <div id="training-step-4" className="border-t border-white/[0.08] pt-3 space-y-2 scroll-mt-4">
+            <h4 className="text-xs font-semibold text-white">Step 4 · Train (preset from your GPU caps)</h4>
+            {(() => { const sum = styleSummary(active.items); return (
+              <p className="text-[11px] text-[#94949D]">
+                Style analysis: {sum.samples} samples · {sum.minutes.toFixed(1)} min
+                {sum.bpmMedian ? ` · median ${sum.bpmMedian} BPM` : ''}
+                {sum.keys.length ? ` · keys ${sum.keys.join(', ')}` : ''}
+                {sum.instruments.length ? ` · instruments ${sum.instruments.join(', ')}` : ''}
+                {sum.languages.length ? ` · languages ${sum.languages.join(', ')}` : ''}
+                {sum.vocalRangeHz ? ` · vocal range ${sum.vocalRangeHz[0]}–${sum.vocalRangeHz[1]} Hz` : ''}
+                {` · ${sum.labeledLyrics} with aligned lyrics`}
+              </p> ); })()}
+            <div className="flex flex-wrap gap-2 items-center">
+              <label className="text-[11px] text-[#94949D]">Training preset
+                <select className={`${inputCls} ml-2 w-auto inline-block`} value={presetId || presetForMinutes(readiness.minutes).id}
+                  onChange={(e) => setPresetId(e.target.value)}>
+                  {TRAINING_PRESETS.map((x) => <option key={x.id} value={x.id}>{x.label}</option>)}
+                </select>
+              </label>
+              <span className="text-[11px] text-[#71717A]">
+                {(TRAINING_PRESETS.find((x) => x.id === presetId) || presetForMinutes(readiness.minutes)).note}{' '}
+                Time: {(TRAINING_PRESETS.find((x) => x.id === presetId) || presetForMinutes(readiness.minutes)).estimate10Gb}.
+              </span>
+              <button type="button" className={btnCls} disabled={!connected} onClick={async () => {
+                try {
+                  await datasetApi.scan(apiConfig, active.datasetDir || '');
+                  await datasetApi.autoLabelAsync(apiConfig, {
+                    dataset_json_path: `${active.dir}/dataset.json`, save_path: `${active.dir}/dataset.json`,
+                    format_lyrics: true, transcribe_lyrics: active.type === 'language' || active.type === 'voice',
+                    only_unlabeled: true,
+                  });
+                  onNotify('Auto-labeling started in the engine (caption + lyrics alignment). Check labels afterwards — aligned lyrics matter most for language profiles.');
+                } catch (err) { onNotify(err instanceof Error ? err.message : 'Auto-label failed.'); }
+              }}>Auto-label captions/lyrics (engine)</button>
+            </div>
+            <p className="text-[11px] text-[#94949D]">Training plan for your GPU: rank {plan.rank}, batch {plan.batch}, {plan.epochs} epochs, checkpoint every {plan.saveEvery} epochs. {plan.note} Base model must be loaded in the engine; training offloads the other parts and locks music/poster jobs.</p>
+            {trainStatus?.is_training ? (
+              <div className="space-y-1">
+                <p className="text-xs text-white">{trainStatus.status || 'Training…'} · step {trainStatus.current_step} · epoch {trainStatus.current_epoch} · loss {trainStatus.current_loss ?? '—'} · elapsed {elapsed}s{eta ? ` · ~${Math.ceil(eta / 60)} min left (estimate)` : ''}</p>
+                <button type="button" className={btnCls} onClick={() => void cancelTraining()}>Cancel training — I changed my mind</button>
+              </div>
+            ) : (
+              <div className="flex gap-2">
+                {!connected && <span className="text-[11px] text-amber-300 self-center">Engine activating by itself — see the status banner above.</span>}
+                <button type="button" className={btnCls} disabled={busy === 'train' || !connected || !active.items.length} onClick={() => void train(false)}>
+                  {busy === 'train' ? 'Preparing…' : active.trained ? 'Retrain profile' : 'Train profile'}
+                </button>
+                {active.checkpoints.length > 0 && (
+                  <button type="button" className={btnCls} disabled={busy === 'train'} onClick={() => void train(true)}>
+                    Resume from checkpoint ({active.checkpoints.length})
+                  </button>
+                )}
+              </div>
+            )}
+            {active.checkpoints.length > 0 && (
+              <div className="flex flex-wrap gap-2 items-center">
+                <span className="text-[11px] text-[#94949D]">Judge vocal-line learning per checkpoint:</span>
+                {active.checkpoints.map((cp, i) => (
+                  <button key={cp} type="button" className={btnCls} onClick={() => {
+                    onSelectedChange([{ id: active.id, name: `${active.name} (checkpoint ${i + 1})`, trigger: active.trigger, adapterPath: cp, strength: 0.8 }]);
+                    onNotify(`Checkpoint ${i + 1} loaded for generation. Make the same song/seed per checkpoint and compare vocal phrasing.`);
+                  }}>Use checkpoint {i + 1}</button>
+                ))}
+              </div>
+            )}
+            {active.trained && <p className="text-[11px] text-emerald-300">Trained{active.lastTrainedAt ? ` · ${new Date(active.lastTrainedAt).toLocaleString()}` : ''}. A/B it: generate once with the profile at strength 0, once at 0.8, same seed.</p>}
+          </div>
+</div>
+            )}
+            {active && readiness && plan && (() => {
+            const lang = active.items.find((i) => i.language && i.language !== 'unknown')?.language
+              || (active.type === 'language' ? 'fa' : 'en');
+            const coverage = coverageReport(active.items, active.type, lang);
+            const decision = decideTrainingMode({
+              requested: (modeChoice || undefined) as TrainingMode | undefined,
+              profileType: active.type, previousLabel: active.identityLabel,
+              newLabel: identity.trim() || active.identityLabel,
+              hasPreviousTraining: active.trained || active.items.length > 0,
+            });
+            const jobs = active.ingestJobs || [];
+            const evalPlan2 = checkpointEvalPlan(active.name, lang, active.styleDna || null);
+            const checklist = evalPlan2.checklist.map((label) => ({ label, pass: !!evalChecks[label] }));
+            const candidate = {
+              checkpoint: active.checkpoints[active.checkpoints.length - 1] || 'adapter',
+              seed: evalPlan2.seed, score: checklistScore(checklist), checklist,
+              evaluatedAt: new Date().toISOString(),
+            };
+            const previousEval = active.evals?.[active.evals.length - 1] || null;
+            const gate = evaluationGate(previousEval, candidate);
+            return (
+              <div className="rounded-xl border border-white/[0.08] bg-[#0D0D0F] p-6 space-y-2 mt-6">{karyaView==='training' && (<>
                 <h4 id="training-step-5" className="text-xs font-semibold text-white pt-1 scroll-mt-4">Step 5 · Evaluation gate (fixed seed {evalPlan2.seed})</h4>
                 <p className="text-[11px] text-[#94949D]">Generate the fixed sample, tick what you hear. A new version is promoted only if it beats the previous score — or override.</p>
                 {checklist.map((c) => (
@@ -909,10 +1037,6 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
                     onNotify('Evaluation recorded with your override.');
                   }}>Override + promote anyway</button>
                 </div>
-              </div>
-            );
-          })()}
-
           {(() => {
             const dna = aggregateStyleDna(active.items) || active.styleDna || null;
             const makeup: StyleMakeupPreset | null = active.makeup || (dna ? makeupFromDna(dna, active.name) : null);
@@ -985,78 +1109,72 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
               </div>
             );
           })()}
-          <div id="training-step-4" className="border-t border-white/[0.08] pt-3 space-y-2 scroll-mt-4">
-            <h4 className="text-xs font-semibold text-white">Step 4 · Train (preset from your GPU caps)</h4>
-            {(() => { const sum = styleSummary(active.items); return (
-              <p className="text-[11px] text-[#94949D]">
-                Style analysis: {sum.samples} samples · {sum.minutes.toFixed(1)} min
-                {sum.bpmMedian ? ` · median ${sum.bpmMedian} BPM` : ''}
-                {sum.keys.length ? ` · keys ${sum.keys.join(', ')}` : ''}
-                {sum.instruments.length ? ` · instruments ${sum.instruments.join(', ')}` : ''}
-                {sum.languages.length ? ` · languages ${sum.languages.join(', ')}` : ''}
-                {sum.vocalRangeHz ? ` · vocal range ${sum.vocalRangeHz[0]}–${sum.vocalRangeHz[1]} Hz` : ''}
-                {` · ${sum.labeledLyrics} with aligned lyrics`}
-              </p> ); })()}
-            <div className="flex flex-wrap gap-2 items-center">
-              <label className="text-[11px] text-[#94949D]">Training preset
-                <select className={`${inputCls} ml-2 w-auto inline-block`} value={presetId || presetForMinutes(readiness.minutes).id}
-                  onChange={(e) => setPresetId(e.target.value)}>
-                  {TRAINING_PRESETS.map((x) => <option key={x.id} value={x.id}>{x.label}</option>)}
-                </select>
-              </label>
-              <span className="text-[11px] text-[#71717A]">
-                {(TRAINING_PRESETS.find((x) => x.id === presetId) || presetForMinutes(readiness.minutes)).note}{' '}
-                Time: {(TRAINING_PRESETS.find((x) => x.id === presetId) || presetForMinutes(readiness.minutes)).estimate10Gb}.
-              </span>
-              <button type="button" className={btnCls} disabled={!connected} onClick={async () => {
-                try {
-                  await datasetApi.scan(apiConfig, active.datasetDir || '');
-                  await datasetApi.autoLabelAsync(apiConfig, {
-                    dataset_json_path: `${active.dir}/dataset.json`, save_path: `${active.dir}/dataset.json`,
-                    format_lyrics: true, transcribe_lyrics: active.type === 'language' || active.type === 'voice',
-                    only_unlabeled: true,
-                  });
-                  onNotify('Auto-labeling started in the engine (caption + lyrics alignment). Check labels afterwards — aligned lyrics matter most for language profiles.');
-                } catch (err) { onNotify(err instanceof Error ? err.message : 'Auto-label failed.'); }
-              }}>Auto-label captions/lyrics (engine)</button>
-            </div>
-            <p className="text-[11px] text-[#94949D]">Training plan for your GPU: rank {plan.rank}, batch {plan.batch}, {plan.epochs} epochs, checkpoint every {plan.saveEvery} epochs. {plan.note} Base model must be loaded in the engine; training offloads the other parts and locks music/poster jobs.</p>
-            {trainStatus?.is_training ? (
-              <div className="space-y-1">
-                <p className="text-xs text-white">{trainStatus.status || 'Training…'} · step {trainStatus.current_step} · epoch {trainStatus.current_epoch} · loss {trainStatus.current_loss ?? '—'} · elapsed {elapsed}s{eta ? ` · ~${Math.ceil(eta / 60)} min left (estimate)` : ''}</p>
-                <button type="button" className={btnCls} onClick={() => void cancelTraining()}>Cancel training — I changed my mind</button>
-              </div>
-            ) : (
-              <div className="flex gap-2">
-                {!connected && <span className="text-[11px] text-amber-300 self-center">Engine activating by itself — see the status banner above.</span>}
-                <button type="button" className={btnCls} disabled={busy === 'train' || !connected || !active.items.length} onClick={() => void train(false)}>
-                  {busy === 'train' ? 'Preparing…' : active.trained ? 'Retrain profile' : 'Train profile'}
-                </button>
-                {active.checkpoints.length > 0 && (
-                  <button type="button" className={btnCls} disabled={busy === 'train'} onClick={() => void train(true)}>
-                    Resume from checkpoint ({active.checkpoints.length})
-                  </button>
-                )}
-              </div>
-            )}
-            {active.checkpoints.length > 0 && (
-              <div className="flex flex-wrap gap-2 items-center">
-                <span className="text-[11px] text-[#94949D]">Judge vocal-line learning per checkpoint:</span>
-                {active.checkpoints.map((cp, i) => (
-                  <button key={cp} type="button" className={btnCls} onClick={() => {
-                    onSelectedChange([{ id: active.id, name: `${active.name} (checkpoint ${i + 1})`, trigger: active.trigger, adapterPath: cp, strength: 0.8 }]);
-                    onNotify(`Checkpoint ${i + 1} loaded for generation. Make the same song/seed per checkpoint and compare vocal phrasing.`);
-                  }}>Use checkpoint {i + 1}</button>
-                ))}
-              </div>
-            )}
-            {active.trained && <p className="text-[11px] text-emerald-300">Trained{active.lastTrainedAt ? ` · ${new Date(active.lastTrainedAt).toLocaleString()}` : ''}. A/B it: generate once with the profile at strength 0, once at 0.8, same seed.</p>}
+                </>)}</div>
+            );
+          })()}
+          </>)}
+          {activeProject && karyaView === 'export' && (<>
+            <KaryaExport workspace={{ activeTrack, activeView: karyaView, activeProjectIdByTrack: { spoken: active?.id || '', music: active?.id || '' }, language: 'en', projects: karyaProjects } as any}
+              activeProject={activeProject} language="en"
+              onToggleLanguage={() => onNotify('Interface language is English.')}
+              onImportWorkspace={() => onNotify('Import a profile package below — workspace import is not used, profiles live in the install folder.')}
+              onResetWorkspace={() => onNotify('Profiles are never wiped from here. Delete a single profile below if you mean it.')} />
+            {active && readiness && plan && (
+              <div className="rounded-xl border border-white/[0.08] bg-[#0D0D0F] p-6 space-y-4 mt-6">
+                          <div className="flex flex-wrap gap-2 items-center">
+            <h3 className="text-sm font-semibold text-white">{active.name}</h3>
+            <span className="text-[11px] text-[#94949D]">trigger: “{active.trigger}”</span>
+            <span className="flex-1" />
+            <span id="training-step-6" className="scroll-mt-4" />
+            <button type="button" className={btnCls} onClick={() => toggleSelected(active)}>
+              {selected.some((s) => s.id === active.id) ? 'Remove from generation' : 'Use in generation'}
+            </button>
+            <button type="button" className={btnCls} onClick={async () => {
+              const newName = window.prompt('New profile name', active.name);
+              if (!newName) return;
+              const newId = profileSlug(newName);
+              try {
+                await profileFs('rename', { id: active.id, newId });
+                const res = await profileFs('list', {});
+                const row = (res.profiles || []).find((p: ProfileRow) => p.id === newId);
+                if (row) await saveMeta({ ...row, id: newId, name: newName, trigger: triggerPhrase(newName, active.type) });
+                setActiveId(newId);
+              } catch (err) { onNotify(err instanceof Error ? err.message : 'Rename failed.'); }
+            }}>Rename</button>
+            <button type="button" className={btnCls} onClick={async () => {
+              try { await profileFs('duplicate', { id: active.id, newId: `${active.id}-copy-${Date.now() % 10000}` }); await refresh(); }
+              catch (err) { onNotify(err instanceof Error ? err.message : 'Duplicate failed.'); }
+            }}>Duplicate</button>
+            <button type="button" className={btnCls} onClick={async () => {
+              const folder = await pickFolder();
+              if (!folder) return;
+              try { const r = await profileFs('export', { id: active.id, path: folder }); onNotify(`Profile package exported to ${r.path}`); }
+              catch (err) { onNotify(err instanceof Error ? err.message : 'Export failed.'); }
+            }}>Export package</button>
+            <button type="button" className={btnCls} onClick={async () => {
+              const folder = await pickFolder();
+              if (!folder) return;
+              const id = profileSlug(folder.split(/[\\/]/).pop()?.replace(/-profile$/, '') || 'imported');
+              try { await profileFs('import', { id, path: folder }); await refresh(); onNotify('Profile imported.'); }
+              catch (err) { onNotify(err instanceof Error ? err.message : 'Import failed.'); }
+            }}>Import package</button>
+            <button type="button" className={btnCls} onClick={async () => {
+              if (!window.confirm(`Delete profile "${active.name}" with its dataset and checkpoints?`)) return;
+              await profileFs('delete', { id: active.id });
+              onSelectedChange(selected.filter((s) => s.id !== active.id));
+              await refresh();
+            }}>Delete</button>
           </div>
-        </div>
-      )}
-    </div>
-      )}
+
+                <p className="text-[11px] text-[#94949D]">{capsSummaryLine({ vramGb })} · {connected ? 'Engine connected' : 'Engine activating by itself…'} · Profiles live inside the install folder.</p>
+              </div>
+            )}
+          </>)}
+        </main>
       </div>
+      <KaryaDock sample={playingSample} accentColor={activeTrack === 'spoken' ? '#F4F4F5' : '#B4B8C0'} onClose={() => setPlayingSample(null)} />
+      <KaryaNewProject open={newProjectOpen} defaultTrack={activeTrack} language="en"
+        onClose={() => setNewProjectOpen(false)} onCreate={(p) => { setNewProjectOpen(false); void createFromModal(p); }} />
     </div>
   );
 };
