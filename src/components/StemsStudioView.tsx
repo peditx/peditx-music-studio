@@ -160,6 +160,7 @@ interface StemsStudioViewProps {
   onDockTabChange: (tab: StudioDockTab) => void;
   vocalPanel: React.ReactNode;
   posterPanel: React.ReactNode;
+  onProfileCommand?: (query: string) => Promise<string> | string;
   loop: boolean;
   onToggleLoop: () => void;
   onNavigate: (route: 'create' | 'models' | 'setup') => void;
@@ -218,6 +219,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   onDockTabChange,
   vocalPanel,
   posterPanel,
+  onProfileCommand,
   loop,
   onToggleLoop,
   onNavigate,
@@ -2491,6 +2493,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
               onAutoTuneCommand={handleChatAutoTune}
               onVocalCommand={handleChatVocal}
               onPosterCommand={() => { onDockTabChange('poster'); return 'Poster panel is open — template poster is ready now, AI art is optional there.'; }}
+              onProfileCommand={onProfileCommand}
               chordGuidance={chordGuidance}
               activeModel={activeModel}
               apiStatus={apiStatus}

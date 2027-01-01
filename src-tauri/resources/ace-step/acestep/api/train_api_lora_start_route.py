@@ -111,7 +111,7 @@ def register_lora_training_start_route(
         def _runner() -> None:
             local_run_id = run_id
             try:
-                for step, loss, status in trainer.train_from_preprocessed(request.tensor_dir, training_state):
+                for step, loss, status in trainer.train_from_preprocessed(request.tensor_dir, training_state, resume_from=request.resume_from):
                     if training_state.get("run_id") != local_run_id:
                         break
                     training_state["current_step"] = step

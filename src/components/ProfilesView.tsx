@@ -1,0 +1,528 @@
+/**
+ * Training Profiles: teach the existing ACE-Step base model your language,
+ * style, instrument or voice style as a named LoRA profile.
+ * Real path: dataset scan/save -> preprocess tensors -> engine LoRA trainer
+ * (/v1/training/start, resume_from checkpoint) -> export adapter ->
+ * recall by name via multi-adapter /v1/lora/load + trigger phrase.
+ * Everything lives in install/profiles/<slug>. No fake training.
+ */
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { pickFolder, profileFs } from '../lib/tauriBridge';
+import { datasetApi, trainingApi } from '../lib/trainingApi';
+import {
+  LANGUAGE_CODES, PROFILE_TYPES, TRAINING_PRESETS, datasetReadiness, itemQuality, presetForMinutes,
+  profileSlug, styleSummary, trainingEta, trainingPlan,
+  triggerPhrase, type ProfileDatasetItem, type ProfileType, type SelectedProfile,
+  type TrainingProfile,
+} from '../lib/profiles';
+import type { ApiConnectionConfig } from '../types/studio';
+
+interface Props {
+  apiConfig: ApiConnectionConfig;
+  vramGb: number;
+  gpuBusy: boolean; // music or poster running
+  onTrainingRunningChange: (running: boolean) => void;
+  selected: SelectedProfile[];
+  onSelectedChange: (s: SelectedProfile[]) => void;
+  onNotify: (msg: string) => void;
+}
+
+type ProfileRow = TrainingProfile & { dir?: string; datasetDir?: string; tensorsDir?: string; checkpointsDir?: string };
+
+const inputCls = 'w-full bg-[#0F0F11] border border-white/[0.1] rounded-md px-3 py-2 text-xs text-[#ECECEF] focus:border-white/30 focus:outline-none';
+const btnCls = 'px-3 py-2 rounded-md bg-white/[0.07] hover:bg-white/[0.12] text-xs text-white disabled:opacity-40';
+
+async function analyzeFile(file: File): Promise<Omit<ProfileDatasetItem, 'caption' | 'lyrics' | 'tags' | 'language' | 'instrument'>> {
+  const bytes = await file.arrayBuffer();
+  let hash = 0;
+  const view = new Uint8Array(bytes);
+  for (let i = 0; i < view.length; i += 4096) hash = (hash * 31 + view[i]) >>> 0;
+  let durationSec = 0; let peak = 0; let silenceRatio = 0;
+  try {
+    const ctx = new OfflineAudioContext(1, 44100, 44100);
+    const buf = await ctx.decodeAudioData(bytes.slice(0));
+    durationSec = buf.duration;
+    const ch = buf.getChannelData(0);
+    let silent = 0;
+    for (let i = 0; i < ch.length; i += 16) {
+      const a = Math.abs(ch[i]);
+      if (a > peak) peak = a;
+      if (a < 0.001) silent++;
+    }
+    silenceRatio = silent / Math.max(1, Math.ceil(ch.length / 16));
+  } catch { /* quality stays unknown; engine scan is the real gate */ }
+  return { file: file.name, durationSec, peak, silenceRatio, hash: `${file.size}-${hash}` };
+}
+
+function toBase64(bytes: ArrayBuffer): string {
+  const arr = new Uint8Array(bytes);
+  let out = '';
+  for (let i = 0; i < arr.length; i += 32768) out += String.fromCharCode(...arr.subarray(i, i + 32768));
+  return btoa(out);
+}
+
+export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTrainingRunningChange, selected, onSelectedChange, onNotify }) => {
+  const [profiles, setProfiles] = useState<ProfileRow[]>([]);
+  const [activeId, setActiveId] = useState<string>('');
+  const [name, setName] = useState('');
+  const [type, setType] = useState<ProfileType>('instrument');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [trainStatus, setTrainStatus] = useState<Record<string, any> | null>(null);
+  const [trainStartedAt, setTrainStartedAt] = useState<number>(0);
+  const [recording, setRecording] = useState(false);
+  const [presetId, setPresetId] = useState<string>('');
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const pollRef = useRef<number | null>(null);
+
+  const active = profiles.find((p) => p.id === activeId) || profiles[0];
+  const connected = apiConfig.status === 'connected';
+
+  const refresh = useCallback(async () => {
+    try {
+      const res = await profileFs('list', {});
+      const list: ProfileRow[] = res.profiles || [];
+      setProfiles(list);
+      if (list.length && !list.some((p) => p.id === activeId)) setActiveId(list[0].id);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not list profiles.');
+    }
+  }, [activeId, onNotify]);
+
+  useEffect(() => { void refresh(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const saveMeta = useCallback(async (p: ProfileRow) => {
+    const { dir, datasetDir, tensorsDir, checkpointsDir, ...meta } = p;
+    void dir; void datasetDir; void tensorsDir; void checkpointsDir;
+    await profileFs('save', { id: p.id, meta });
+    await refresh();
+  }, [refresh]);
+
+  const create = async () => {
+    if (!name.trim()) { onNotify('Give the profile a name first — you will call it by this name.'); return; }
+    const id = profileSlug(name);
+    if (profiles.some((p) => p.id === id)) { onNotify('A profile with that name already exists.'); return; }
+    const meta: TrainingProfile = {
+      id, name: name.trim(), type, trigger: triggerPhrase(name, type), description: '',
+      baseModel: 'acestep-v15-base', createdAt: new Date().toISOString(), items: [],
+      trained: false, adapterPath: '', checkpoints: [],
+    };
+    await profileFs('save', { id, meta });
+    setName('');
+    await refresh();
+    setActiveId(id);
+    onNotify(`Profile "${meta.name}" created. Add samples, label them, then train.`);
+  };
+
+  const addFiles = async (files: FileList | null) => {
+    if (!active || !files?.length) return;
+    setBusy('import');
+    try {
+      const payload = [];
+      const items: ProfileDatasetItem[] = [];
+      for (const file of Array.from(files)) {
+        const stats = await analyzeFile(file);
+        payload.push({ filename: file.name, data_base64: toBase64(await file.arrayBuffer()) });
+        items.push({
+          ...stats, caption: '', lyrics: active.type === 'instrument' || active.type === 'style' ? '[Instrumental]' : '',
+          tags: '', language: active.type === 'language' ? 'fa' : 'unknown',
+          instrument: active.type === 'instrument' ? active.name : '',
+        });
+      }
+      const res = await profileFs('add_files', { id: active.id, files: payload });
+      const saved: string[] = res.saved || [];
+      const merged = [...active.items, ...items.map((it, i) => ({ ...it, file: saved[i] || it.file }))];
+      await saveMeta({ ...active, items: merged });
+      onNotify(`${saved.length} sample(s) copied into the profile dataset. Label each one below.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Import failed.');
+    } finally { setBusy(null); }
+  };
+
+  const addFolder = async () => {
+    if (!active) return;
+    const folder = await pickFolder();
+    if (!folder) return;
+    setBusy('import');
+    try {
+      const res = await profileFs('add_folder', { id: active.id, path: folder });
+      const saved: string[] = res.saved || [];
+      const items = saved.map((file) => ({
+        file, caption: '', lyrics: '[Instrumental]', tags: '', language: 'unknown',
+        instrument: active.type === 'instrument' ? active.name : '',
+        durationSec: 0, peak: 0, silenceRatio: 0, hash: '',
+      }));
+      await saveMeta({ ...active, items: [...active.items, ...items] });
+      onNotify(`${saved.length} audio file(s) copied from the folder. Duration/quality is checked by the engine scan at training time.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Folder import failed.');
+    } finally { setBusy(null); }
+  };
+
+  const toggleRecord = async () => {
+    if (recording) { recorderRef.current?.stop(); return; }
+    if (!active) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const rec = new MediaRecorder(stream);
+      const chunks: Blob[] = [];
+      rec.ondataavailable = (e) => chunks.push(e.data);
+      rec.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        setRecording(false);
+        const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
+        const file = new File([blob], `take-${Date.now()}.webm`, { type: blob.type });
+        await addFiles([file] as unknown as FileList);
+      };
+      recorderRef.current = rec;
+      rec.start();
+      setRecording(true);
+    } catch {
+      onNotify('Microphone unavailable. Check Windows mic permission for the app.');
+    }
+  };
+
+  const updateItem = (idx: number, patch: Partial<ProfileDatasetItem>) => {
+    if (!active) return;
+    const items = active.items.map((it, i) => (i === idx ? { ...it, ...patch } : it));
+    setProfiles((prev) => prev.map((p) => (p.id === active.id ? { ...p, items } : p)));
+  };
+
+  const pollTraining = useCallback((profile: ProfileRow) => {
+    if (pollRef.current) window.clearInterval(pollRef.current);
+    pollRef.current = window.setInterval(async () => {
+      try {
+        const s = await trainingApi.status(apiConfig);
+        setTrainStatus(s);
+        if (!s.is_training) {
+          if (pollRef.current) window.clearInterval(pollRef.current);
+          onTrainingRunningChange(false);
+          setBusy(null);
+          if (s.error) { onNotify(`Training failed: ${s.error}`); return; }
+          // Export the finished adapter into the profile folder.
+          try {
+            await trainingApi.exportLora(apiConfig, `${profile.dir}/adapter`, profile.checkpointsDir || '');
+            await saveMeta({ ...profile, lastTrainedAt: new Date().toISOString() });
+            onNotify(`Profile "${profile.name}" trained and exported. Call it by name in Create, Studio or chat.`);
+          } catch (err) {
+            onNotify(`Training finished but adapter export failed: ${err instanceof Error ? err.message : err}. Checkpoints are kept in the profile folder.`);
+          }
+          await refresh();
+        }
+      } catch { /* engine busy */ }
+    }, 3000);
+  }, [apiConfig, onNotify, onTrainingRunningChange, refresh, saveMeta]);
+
+  const train = async (resume: boolean) => {
+    if (!active) return;
+    if (!connected) { onNotify('Start the local ACE-Step service first (Setup), with the Base model loaded.'); return; }
+    if (gpuBusy) { onNotify('Music/poster is using the GPU. Training starts only when the GPU is free.'); return; }
+    const readiness = datasetReadiness(active.type, active.items);
+    if (readiness.level === 'empty') { onNotify(readiness.message); return; }
+    const basePlan = trainingPlan(vramGb, active.type, readiness.minutes);
+    const preset = TRAINING_PRESETS.find((x) => x.id === presetId) || presetForMinutes(readiness.minutes);
+    const plan = { ...basePlan, epochs: preset.epochs, rank: basePlan.rank + preset.rankBoost, alpha: (basePlan.rank + preset.rankBoost) * 2 };
+    setBusy('train');
+    onTrainingRunningChange(true);
+    setTrainStartedAt(Date.now());
+    try {
+      await saveMeta(active);
+      onNotify('Scanning dataset in the engine…');
+      await datasetApi.scan(apiConfig, active.datasetDir || '');
+      const samplesRes = await datasetApi.samples(apiConfig, 0, 500);
+      const samples: any[] = Array.isArray(samplesRes) ? samplesRes : samplesRes?.samples || [];
+      for (let i = 0; i < samples.length; i++) {
+        const item = active.items.find((it) => samples[i]?.audio_path?.endsWith(it.file) || samples[i]?.filename === it.file);
+        if (!item) continue;
+        await datasetApi.updateSample(apiConfig, i, {
+          caption: item.caption || `${active.name} ${active.type}`,
+          genre: item.tags, lyrics: item.lyrics || '[Instrumental]',
+          language: item.language || 'unknown',
+          is_instrumental: active.type === 'instrument' || active.type === 'style',
+        });
+      }
+      await datasetApi.save(apiConfig, {
+        save_path: `${active.dir}/dataset.json`, dataset_name: active.id,
+        custom_tag: active.trigger, tag_position: 'prepend',
+        all_instrumental: active.type === 'instrument' || active.type === 'style', genre_ratio: 30,
+      });
+      onNotify('Preprocessing samples into training tensors…');
+      const pre = await datasetApi.preprocessAsync(apiConfig, { output_dir: active.tensorsDir || '', skip_existing: true });
+      const taskId = pre?.task_id || pre?.id;
+      for (let i = 0; i < 600; i++) {
+        const s = await datasetApi.preprocessStatus(apiConfig, taskId);
+        if (s?.status === 'completed' || s?.done || s?.progress >= 100) break;
+        if (s?.status === 'failed' || s?.error) throw new Error(`Preprocess failed: ${s.error || s.status}`);
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+      const latestCheckpoint = resume && active.checkpoints.length ? active.checkpoints[active.checkpoints.length - 1] : undefined;
+      await trainingApi.startLora(apiConfig, {
+        tensor_dir: active.tensorsDir || '', lora_rank: plan.rank, lora_alpha: plan.alpha,
+        lora_dropout: 0.1, learning_rate: plan.learningRate, train_epochs: plan.epochs,
+        train_batch_size: plan.batch, gradient_accumulation: plan.gradAccum,
+        save_every_n_epochs: plan.saveEvery, training_shift: 3.0, training_seed: 42,
+        lora_output_dir: active.checkpointsDir || '', use_fp8: plan.useFp8,
+        gradient_checkpointing: plan.gradientCheckpointing,
+        ...(latestCheckpoint ? { resume_from: latestCheckpoint } : {}),
+      } as any);
+      onNotify(`Training "${active.name}" started (${plan.note}) Music/poster jobs are locked until it finishes or you cancel.`);
+      pollTraining(active);
+    } catch (err) {
+      onTrainingRunningChange(false);
+      setBusy(null);
+      onNotify(err instanceof Error ? err.message : 'Training failed to start.');
+    }
+  };
+
+  const cancelTraining = async () => {
+    try { await trainingApi.stop(apiConfig); } catch { /* already stopped */ }
+    onNotify('Stopping training — checkpoints so far are kept, GPU is freed when the trainer exits.');
+  };
+
+  const toggleSelected = (p: ProfileRow) => {
+    if (selected.some((s) => s.id === p.id)) {
+      onSelectedChange(selected.filter((s) => s.id !== p.id));
+    } else if (p.trained && p.adapterPath) {
+      onSelectedChange([...selected, { id: p.id, name: p.name, trigger: p.trigger, adapterPath: p.adapterPath, strength: 0.8 }]);
+    } else {
+      onNotify(`"${p.name}" is not trained yet — train it first, then it can be called by name.`);
+    }
+  };
+
+  const readiness = active ? datasetReadiness(active.type, active.items) : null;
+  const plan = active && readiness ? trainingPlan(vramGb, active.type, readiness.minutes) : null;
+  const elapsed = trainStartedAt ? Math.round((Date.now() - trainStartedAt) / 1000) : 0;
+  const eta = trainStatus ? trainingEta(trainStatus.current_step || 0, (trainStatus.config?.epochs || plan?.epochs || 0) * Math.max(1, active?.items.length || 1), elapsed) : null;
+
+  return (
+    <div className="space-y-4 p-4 overflow-y-auto">
+      <div>
+        <h2 className="text-base font-semibold text-white">Training Profiles</h2>
+        <p className="text-xs text-[#94949D]">Teach the existing model your language, style, instrument or voice style. Name it, train it once, then call it by name when you make music. Profiles live inside the install folder.</p>
+      </div>
+
+      <div className="flex flex-wrap gap-2 items-end">
+        <label className="flex-1 min-w-[180px] space-y-1">
+          <span className="text-[11px] text-[#94949D]">Profile name (you will call it by this)</span>
+          <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="My Santur / Persian Rock / My Voice" />
+        </label>
+        <label className="space-y-1">
+          <span className="text-[11px] text-[#94949D]">Type</span>
+          <select className={inputCls} value={type} onChange={(e) => setType(e.target.value as ProfileType)}>
+            {PROFILE_TYPES.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+          </select>
+        </label>
+        <button type="button" className={btnCls} onClick={() => void create()}>Create profile</button>
+      </div>
+      <p className="text-[11px] text-[#71717A]">{PROFILE_TYPES.find((t) => t.id === type)?.hint}</p>
+
+      <div className="flex flex-wrap gap-2">
+        {profiles.map((p) => (
+          <button key={p.id} type="button" onClick={() => setActiveId(p.id)}
+            className={`px-3 py-2 rounded-md text-xs ${active?.id === p.id ? 'bg-white text-black' : 'bg-white/[0.07] text-white'}`}>
+            {p.name} · {p.type}{p.trained ? ' · trained' : ''}
+          </button>
+        ))}
+        {!profiles.length && <p className="text-xs text-[#94949D]">No profiles yet. Create your first one above.</p>}
+      </div>
+
+      {active && readiness && plan && (
+        <div className="space-y-4 border border-white/[0.08] rounded-lg p-4">
+          <div className="flex flex-wrap gap-2 items-center">
+            <h3 className="text-sm font-semibold text-white">{active.name}</h3>
+            <span className="text-[11px] text-[#94949D]">trigger: “{active.trigger}”</span>
+            <span className="flex-1" />
+            <button type="button" className={btnCls} onClick={() => toggleSelected(active)}>
+              {selected.some((s) => s.id === active.id) ? 'Remove from generation' : 'Use in generation'}
+            </button>
+            <button type="button" className={btnCls} onClick={async () => {
+              const newName = window.prompt('New profile name', active.name);
+              if (!newName) return;
+              const newId = profileSlug(newName);
+              try {
+                await profileFs('rename', { id: active.id, newId });
+                const res = await profileFs('list', {});
+                const row = (res.profiles || []).find((p: ProfileRow) => p.id === newId);
+                if (row) await saveMeta({ ...row, id: newId, name: newName, trigger: triggerPhrase(newName, active.type) });
+                setActiveId(newId);
+              } catch (err) { onNotify(err instanceof Error ? err.message : 'Rename failed.'); }
+            }}>Rename</button>
+            <button type="button" className={btnCls} onClick={async () => {
+              try { await profileFs('duplicate', { id: active.id, newId: `${active.id}-copy-${Date.now() % 10000}` }); await refresh(); }
+              catch (err) { onNotify(err instanceof Error ? err.message : 'Duplicate failed.'); }
+            }}>Duplicate</button>
+            <button type="button" className={btnCls} onClick={async () => {
+              const folder = await pickFolder();
+              if (!folder) return;
+              try { const r = await profileFs('export', { id: active.id, path: folder }); onNotify(`Profile package exported to ${r.path}`); }
+              catch (err) { onNotify(err instanceof Error ? err.message : 'Export failed.'); }
+            }}>Export package</button>
+            <button type="button" className={btnCls} onClick={async () => {
+              const folder = await pickFolder();
+              if (!folder) return;
+              const id = profileSlug(folder.split(/[\\/]/).pop()?.replace(/-profile$/, '') || 'imported');
+              try { await profileFs('import', { id, path: folder }); await refresh(); onNotify('Profile imported.'); }
+              catch (err) { onNotify(err instanceof Error ? err.message : 'Import failed.'); }
+            }}>Import package</button>
+            <button type="button" className={btnCls} onClick={async () => {
+              if (!window.confirm(`Delete profile "${active.name}" with its dataset and checkpoints?`)) return;
+              await profileFs('delete', { id: active.id });
+              onSelectedChange(selected.filter((s) => s.id !== active.id));
+              await refresh();
+            }}>Delete</button>
+          </div>
+
+          <div>
+            <div className="flex justify-between text-[11px] text-[#94949D]"><span>Dataset readiness</span><span>{readiness.percent}%</span></div>
+            <div className="h-2 rounded bg-white/[0.08] overflow-hidden"><div className="h-full bg-emerald-400" style={{ width: `${readiness.percent}%` }} /></div>
+            <p className="text-[11px] text-[#94949D] mt-1">{readiness.message}</p>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <label className={`${btnCls} cursor-pointer`}>
+              Add audio files
+              <input type="file" accept="audio/*" multiple className="hidden" onChange={(e) => void addFiles(e.target.files)} />
+            </label>
+            <button type="button" className={btnCls} disabled={busy === 'import'} onClick={() => void addFolder()}>Add folder</button>
+            <button type="button" className={btnCls} onClick={() => void toggleRecord()}>{recording ? 'Stop recording' : 'Record a take'}</button>
+            <span className="text-[11px] text-[#71717A] self-center">Long files: slice into 30s–2min pieces before adding for best results; the engine preprocesses each file as one sample.</span>
+          </div>
+
+          <datalist id="profile-languages">{LANGUAGE_CODES.map((c) => <option key={c} value={c} />)}</datalist>
+          <div className="space-y-2 max-h-[320px] overflow-y-auto">
+            {active.items.map((item, idx) => {
+              const q = itemQuality(item, active.items);
+              return (
+                <div key={`${item.file}-${idx}`} className="border border-white/[0.06] rounded-md p-2 space-y-1">
+                  <div className="flex gap-2 items-center text-[11px]">
+                    <span className="text-white">{item.file}</span>
+                    <span className="text-[#94949D]">{item.durationSec ? `${item.durationSec.toFixed(0)}s` : 'duration checked at scan'}</span>
+                    {q.warnings.map((w) => <span key={w} className="text-amber-300">{w}</span>)}
+                    <span className="flex-1" />
+                    <button type="button" className="text-[#94949D] hover:text-white" onClick={async () => {
+                      await profileFs('remove_file', { id: active.id, filename: item.file });
+                      await saveMeta({ ...active, items: active.items.filter((_, i) => i !== idx) });
+                    }}>Remove</button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input className={inputCls} placeholder="Caption (what this sounds like)" value={item.caption} onChange={(e) => updateItem(idx, { caption: e.target.value })} onBlur={() => void saveMeta(active)} />
+                    <input className={inputCls} placeholder="Tags / genre" value={item.tags} onChange={(e) => updateItem(idx, { tags: e.target.value })} onBlur={() => void saveMeta(active)} />
+                    <input className={inputCls} list="profile-languages" placeholder="Language code (fa, uz, en… or custom)" value={item.language} onChange={(e) => updateItem(idx, { language: e.target.value })} onBlur={() => void saveMeta(active)} />
+                    <input className={inputCls} placeholder="Instrument" value={item.instrument} onChange={(e) => updateItem(idx, { instrument: e.target.value })} onBlur={() => void saveMeta(active)} />
+                    <input className={inputCls} placeholder="BPM (optional)" type="number" value={item.bpm || ''} onChange={(e) => updateItem(idx, { bpm: Number(e.target.value) || undefined })} onBlur={() => void saveMeta(active)} />
+                    <input className={inputCls} placeholder="Key (optional, e.g. D minor)" value={item.keyScale || ''} onChange={(e) => updateItem(idx, { keyScale: e.target.value })} onBlur={() => void saveMeta(active)} />
+                  </div>
+                  {(active.type === 'language' || active.type === 'voice') && (
+                    <textarea className={inputCls} placeholder="Exact lyrics sung in this sample (line-matched)" value={item.lyrics} onChange={(e) => updateItem(idx, { lyrics: e.target.value })} onBlur={() => void saveMeta(active)} />
+                  )}
+                </div>
+              );
+            })}
+            {!active.items.length && <p className="text-xs text-[#94949D]">No samples yet.</p>}
+          </div>
+
+          <div className="border-t border-white/[0.08] pt-3 space-y-2">
+            {(() => { const sum = styleSummary(active.items); return (
+              <p className="text-[11px] text-[#94949D]">
+                Style analysis: {sum.samples} samples · {sum.minutes.toFixed(1)} min
+                {sum.bpmMedian ? ` · median ${sum.bpmMedian} BPM` : ''}
+                {sum.keys.length ? ` · keys ${sum.keys.join(', ')}` : ''}
+                {sum.instruments.length ? ` · instruments ${sum.instruments.join(', ')}` : ''}
+                {sum.languages.length ? ` · languages ${sum.languages.join(', ')}` : ''}
+                {sum.vocalRangeHz ? ` · vocal range ${sum.vocalRangeHz[0]}–${sum.vocalRangeHz[1]} Hz` : ''}
+                {` · ${sum.labeledLyrics} with aligned lyrics`}
+              </p> ); })()}
+            <div className="flex flex-wrap gap-2 items-center">
+              <label className="text-[11px] text-[#94949D]">Training preset
+                <select className={`${inputCls} ml-2 w-auto inline-block`} value={presetId || presetForMinutes(readiness.minutes).id}
+                  onChange={(e) => setPresetId(e.target.value)}>
+                  {TRAINING_PRESETS.map((x) => <option key={x.id} value={x.id}>{x.label}</option>)}
+                </select>
+              </label>
+              <span className="text-[11px] text-[#71717A]">
+                {(TRAINING_PRESETS.find((x) => x.id === presetId) || presetForMinutes(readiness.minutes)).note}{' '}
+                Time: {(TRAINING_PRESETS.find((x) => x.id === presetId) || presetForMinutes(readiness.minutes)).estimate10Gb}.
+              </span>
+              <button type="button" className={btnCls} disabled={!connected} onClick={async () => {
+                try {
+                  await datasetApi.scan(apiConfig, active.datasetDir || '');
+                  await datasetApi.autoLabelAsync(apiConfig, {
+                    dataset_json_path: `${active.dir}/dataset.json`, save_path: `${active.dir}/dataset.json`,
+                    format_lyrics: true, transcribe_lyrics: active.type === 'language' || active.type === 'voice',
+                    only_unlabeled: true,
+                  });
+                  onNotify('Auto-labeling started in the engine (caption + lyrics alignment). Check labels afterwards — aligned lyrics matter most for language profiles.');
+                } catch (err) { onNotify(err instanceof Error ? err.message : 'Auto-label failed.'); }
+              }}>Auto-label captions/lyrics (engine)</button>
+            </div>
+            <p className="text-[11px] text-[#94949D]">Training plan for your GPU: rank {plan.rank}, batch {plan.batch}, {plan.epochs} epochs, checkpoint every {plan.saveEvery} epochs. {plan.note} Base model must be loaded in the engine; training offloads the other parts and locks music/poster jobs.</p>
+            {trainStatus?.is_training ? (
+              <div className="space-y-1">
+                <p className="text-xs text-white">{trainStatus.status || 'Training…'} · step {trainStatus.current_step} · epoch {trainStatus.current_epoch} · loss {trainStatus.current_loss ?? '—'} · elapsed {elapsed}s{eta ? ` · ~${Math.ceil(eta / 60)} min left (estimate)` : ''}</p>
+                <button type="button" className={btnCls} onClick={() => void cancelTraining()}>Cancel training — I changed my mind</button>
+              </div>
+            ) : (
+              <div className="flex gap-2">
+                <button type="button" className={btnCls} disabled={busy === 'train'} onClick={() => void train(false)}>
+                  {busy === 'train' ? 'Preparing…' : active.trained ? 'Retrain profile' : 'Train profile'}
+                </button>
+                {active.checkpoints.length > 0 && (
+                  <button type="button" className={btnCls} disabled={busy === 'train'} onClick={() => void train(true)}>
+                    Resume from checkpoint ({active.checkpoints.length})
+                  </button>
+                )}
+              </div>
+            )}
+            {active.checkpoints.length > 0 && (
+              <div className="flex flex-wrap gap-2 items-center">
+                <span className="text-[11px] text-[#94949D]">Judge vocal-line learning per checkpoint:</span>
+                {active.checkpoints.map((cp, i) => (
+                  <button key={cp} type="button" className={btnCls} onClick={() => {
+                    onSelectedChange([{ id: active.id, name: `${active.name} (checkpoint ${i + 1})`, trigger: active.trigger, adapterPath: cp, strength: 0.8 }]);
+                    onNotify(`Checkpoint ${i + 1} loaded for generation. Make the same song/seed per checkpoint and compare vocal phrasing.`);
+                  }}>Use checkpoint {i + 1}</button>
+                ))}
+              </div>
+            )}
+            {active.trained && <p className="text-[11px] text-emerald-300">Trained{active.lastTrainedAt ? ` · ${new Date(active.lastTrainedAt).toLocaleString()}` : ''}. A/B it: generate once with the profile at strength 0, once at 0.8, same seed.</p>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+/** Compact profile picker shown in Create and Studio. */
+export const ProfilePicker: React.FC<{
+  profiles: { id: string; name: string; trigger: string; adapterPath: string; trained: boolean }[];
+  selected: SelectedProfile[];
+  onSelectedChange: (s: SelectedProfile[]) => void;
+  onOpenProfiles: () => void;
+}> = ({ profiles, selected, onSelectedChange, onOpenProfiles }) => {
+  const trained = profiles.filter((p) => p.trained && p.adapterPath);
+  if (!profiles.length) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-white/[0.06]">
+      <span className="text-[11px] text-[#94949D]">My profiles:</span>
+      {trained.map((p) => {
+        const sel = selected.find((s) => s.id === p.id);
+        return (
+          <span key={p.id} className="flex items-center gap-1">
+            <button type="button"
+              className={`px-2 py-1 rounded text-[11px] ${sel ? 'bg-white text-black' : 'bg-white/[0.07] text-white'}`}
+              onClick={() => onSelectedChange(sel ? selected.filter((s) => s.id !== p.id)
+                : [...selected, { id: p.id, name: p.name, trigger: p.trigger, adapterPath: p.adapterPath, strength: 0.8 }])}>
+              {p.name}
+            </button>
+            {sel && (
+              <input type="range" min={0} max={1} step={0.05} value={sel.strength} className="w-16"
+                aria-label={`${p.name} strength`}
+                onChange={(e) => onSelectedChange(selected.map((s) => s.id === p.id ? { ...s, strength: Number(e.target.value) } : s))} />
+            )}
+          </span>
+        );
+      })}
+      {!trained.length && <span className="text-[11px] text-[#71717A]">none trained yet</span>}
+      <button type="button" className="text-[11px] text-[#94949D] underline" onClick={onOpenProfiles}>Train / manage</button>
+    </div>
+  );
+};

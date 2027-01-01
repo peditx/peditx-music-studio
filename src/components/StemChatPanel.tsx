@@ -42,6 +42,7 @@ interface StemChatPanelProps {
   onAutoTuneCommand?: (command: StemChatAutoTuneCommand) => Promise<string> | string;
   onVocalCommand?: (command: StemChatVocalCommand) => Promise<string> | string;
   onPosterCommand?: (command: StemChatPosterCommand) => Promise<string> | string;
+  onProfileCommand?: (query: string) => Promise<string> | string;
   /** Chord guidance text that will ride along in the Lego prompt/caption. */
   chordGuidance?: string;
   activeModel: AceModelSpec;
@@ -79,6 +80,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
   onAutoTuneCommand,
   onVocalCommand,
   onPosterCommand,
+  onProfileCommand,
   chordGuidance,
   activeModel,
   apiStatus,
@@ -210,6 +212,11 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
       } catch (err) {
         append({ role: 'assistant', text: err instanceof Error ? err.message : String(err), status: 'error' });
       }
+      return;
+    }
+    if (command.kind === 'profile') {
+      const message = onProfileCommand ? await onProfileCommand(command.query) : null;
+      append({ role: 'assistant', text: message || 'Training profiles live in Training → Profiles. Name one, train it, then call it here by name.' });
       return;
     }
     if (command.kind === 'poster') {

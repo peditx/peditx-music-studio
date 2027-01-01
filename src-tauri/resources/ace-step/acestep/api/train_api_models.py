@@ -27,6 +27,7 @@ class StartTrainingRequest(BaseModel):
     lora_output_dir: str = Field(default="./lora_output", description="Output directory")
     use_fp8: bool = Field(default=False, description="Use FP8 training when runtime supports it")
     gradient_checkpointing: bool = Field(default=False, description="Trade compute speed for lower VRAM usage")
+    resume_from: Optional[str] = Field(default=None, description="Checkpoint directory to resume LoRA training from")
 
 
 class StartLoKRTrainingRequest(BaseModel):

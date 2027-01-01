@@ -203,11 +203,11 @@ export function posterVramGate(vramGb: number): { ok: boolean; message: string }
  * while a poster renders is refused with a clear message (poster is a
  * 4-step job, seconds, so the wait is short).
  */
-export type GpuJobKind = 'music' | 'poster';
+export type GpuJobKind = 'music' | 'poster' | 'training';
 
 export function gpuJobDecision(
   kind: GpuJobKind,
-  state: { musicRunning: boolean; posterRunning: boolean }
+  state: { musicRunning: boolean; posterRunning: boolean; trainingRunning?: boolean }
 ): { ok: boolean; message: string } {
   if (kind === 'poster' && state.musicRunning) {
     return {
@@ -225,6 +225,12 @@ export function gpuJobDecision(
       message:
         'Poster art is generating on the GPU (a few seconds). Music generation is blocked until it finishes or you cancel it, so the poster never interferes with your song.',
     };
+  }
+  if (state.trainingRunning && kind !== 'training') {
+    return { ok: false, message: 'Profile training is using the GPU. Music/poster jobs are locked until training finishes or you cancel it, so training never fights your song for VRAM.' };
+  }
+  if (kind === 'training' && (state.musicRunning || state.posterRunning)) {
+    return { ok: false, message: 'A music/poster job is using the GPU. Training starts only when the GPU is free.' };
   }
   if (kind === 'music' && state.musicRunning) {
     return { ok: false, message: 'Another GPU job is already running; wait for it to finish.' };

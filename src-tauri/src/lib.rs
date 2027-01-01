@@ -3804,6 +3804,174 @@ mod tests {
     }
 }
 
+// ─── User training profiles (install/profiles/<slug>) ────────────────────
+// Confined filesystem for named LoRA profiles: dataset audio, checkpoints
+// and profile.json metadata all live inside the user-chosen install folder.
+
+fn profiles_root() -> PathBuf { install_dir().join("profiles") }
+
+fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty() && slug.len() <= 80
+        && slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !slug.starts_with('-') && !slug.ends_with('-')
+}
+
+fn profile_dir(slug: &str) -> Result<PathBuf, String> {
+    if !valid_slug(slug) { return Err(format!("Invalid profile id: {}", slug)); }
+    Ok(profiles_root().join(slug))
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let (from, to) = (entry.path(), dst.join(entry.file_name()));
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) { copy_tree(&from, &to)?; }
+        else { fs::copy(&from, &to).map_err(|e| e.to_string())?; }
+    }
+    Ok(())
+}
+
+fn profile_summary(dir: &Path) -> Option<Value> {
+    let meta_raw = fs::read_to_string(dir.join("profile.json")).ok()?;
+    let mut meta: Value = serde_json::from_str(&meta_raw).ok()?;
+    let adapter = dir.join("adapter");
+    let has_adapter = adapter.is_dir()
+        && fs::read_dir(&adapter).map(|mut d| d.next().is_some()).unwrap_or(false);
+    let mut checkpoints: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir.join("checkpoints")) {
+        for e in entries.flatten() {
+            if e.path().is_dir() { checkpoints.push(e.path().to_string_lossy().to_string()); }
+        }
+    }
+    checkpoints.sort();
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("trained".into(), json!(has_adapter));
+        obj.insert("adapterPath".into(), json!(if has_adapter { adapter.to_string_lossy().to_string() } else { String::new() }));
+        obj.insert("checkpoints".into(), json!(checkpoints));
+        obj.insert("dir".into(), json!(dir.to_string_lossy().to_string()));
+        obj.insert("datasetDir".into(), json!(dir.join("dataset").to_string_lossy().to_string()));
+        obj.insert("tensorsDir".into(), json!(dir.join("tensors").to_string_lossy().to_string()));
+        obj.insert("checkpointsDir".into(), json!(dir.join("checkpoints").to_string_lossy().to_string()));
+    }
+    Some(meta)
+}
+
+#[tauri::command]
+fn profile_fs(action: String, payload: Value) -> Result<Value, String> {
+    let slug = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    match action.as_str() {
+        "list" => {
+            let root = profiles_root();
+            let _ = fs::create_dir_all(&root);
+            let mut out = Vec::new();
+            if let Ok(entries) = fs::read_dir(&root) {
+                for e in entries.flatten() {
+                    if e.path().is_dir() {
+                        if let Some(m) = profile_summary(&e.path()) { out.push(m); }
+                    }
+                }
+            }
+            Ok(json!({ "profiles": out, "root": root.to_string_lossy() }))
+        }
+        "save" => {
+            let dir = profile_dir(slug)?;
+            for sub in ["dataset", "tensors", "checkpoints", "adapter"] {
+                fs::create_dir_all(dir.join(sub)).map_err(|e| e.to_string())?;
+            }
+            let meta = payload.get("meta").cloned().ok_or("meta missing")?;
+            fs::write(dir.join("profile.json"), serde_json::to_string_pretty(&meta).unwrap_or_default())
+                .map_err(|e| e.to_string())?;
+            Ok(profile_summary(&dir).unwrap_or(meta))
+        }
+        "delete" => {
+            let dir = profile_dir(slug)?;
+            if dir.is_dir() { fs::remove_dir_all(&dir).map_err(|e| e.to_string())?; }
+            Ok(json!({ "ok": true }))
+        }
+        "duplicate" => {
+            let new_id = payload.get("newId").and_then(|v| v.as_str()).unwrap_or("");
+            let (src, dst) = (profile_dir(slug)?, profile_dir(new_id)?);
+            if dst.exists() { return Err("A profile with that name already exists.".into()); }
+            copy_tree(&src, &dst)?;
+            Ok(profile_summary(&dst).unwrap_or(json!({})))
+        }
+        "rename" => {
+            let new_id = payload.get("newId").and_then(|v| v.as_str()).unwrap_or("");
+            let (src, dst) = (profile_dir(slug)?, profile_dir(new_id)?);
+            if dst.exists() { return Err("A profile with that name already exists.".into()); }
+            fs::rename(&src, &dst).map_err(|e| e.to_string())?;
+            Ok(profile_summary(&dst).unwrap_or(json!({})))
+        }
+        "add_files" => {
+            // Copy user-picked audio (base64 from the webview file input)
+            // into the profile dataset folder.
+            let dir = profile_dir(slug)?.join("dataset");
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let mut saved = Vec::new();
+            for f in payload.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                let name = sanitize_file_name(f.get("filename").and_then(|v| v.as_str()).unwrap_or("audio.wav"));
+                let data = f.get("data_base64").and_then(|v| v.as_str()).unwrap_or("");
+                if data.len() > 700_000_000 { return Err("A dataset file is too large (over ~512 MB).".into()); }
+                let mut candidate = name.clone(); let mut n = 1;
+                while dir.join(&candidate).exists() {
+                    let (stem, ext) = candidate.rsplit_once('.').unwrap_or((&candidate, "wav"));
+                    candidate = format!("{}-{}.{}", stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-'), n, ext);
+                    n += 1;
+                }
+                fs::write(dir.join(&candidate), base64_decode(data)?).map_err(|e| e.to_string())?;
+                saved.push(candidate);
+            }
+            Ok(json!({ "saved": saved }))
+        }
+        "add_folder" => {
+            // Copy audio files from a user-picked folder (non-recursive).
+            let src = payload.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let dir = profile_dir(slug)?.join("dataset");
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let mut saved = Vec::new();
+            for e in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+                let p = e.path();
+                let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+                if p.is_file() && matches!(ext.as_str(), "wav" | "mp3" | "flac" | "ogg" | "m4a") {
+                    let name = sanitize_file_name(&e.file_name().to_string_lossy());
+                    if !dir.join(&name).exists() {
+                        fs::copy(&p, dir.join(&name)).map_err(|e| e.to_string())?;
+                        saved.push(name);
+                    }
+                }
+            }
+            Ok(json!({ "saved": saved }))
+        }
+        "remove_file" => {
+            let name = sanitize_file_name(payload.get("filename").and_then(|v| v.as_str()).unwrap_or(""));
+            let target = profile_dir(slug)?.join("dataset").join(&name);
+            if target.is_file() { fs::remove_file(&target).map_err(|e| e.to_string())?; }
+            Ok(json!({ "ok": true }))
+        }
+        "export" => {
+            let dest = payload.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if dest.is_empty() { return Err("Export folder missing.".into()); }
+            let dst = Path::new(dest).join(format!("{}-profile", slug));
+            if dst.exists() { return Err("That export folder already exists.".into()); }
+            copy_tree(&profile_dir(slug)?, &dst)?;
+            Ok(json!({ "path": dst.to_string_lossy() }))
+        }
+        "import" => {
+            let src = Path::new(payload.get("path").and_then(|v| v.as_str()).unwrap_or(""));
+            if !src.join("profile.json").is_file() {
+                return Err("That folder is not a profile package (profile.json missing).".into());
+            }
+            let dst = profile_dir(slug)?;
+            if dst.exists() { return Err("A profile with that name already exists.".into()); }
+            copy_tree(src, &dst)?;
+            Ok(profile_summary(&dst).unwrap_or(json!({})))
+        }
+        other => Err(format!("Unknown profile action: {}", other)),
+    }
+}
+
+
 pub fn run() {
     use tauri::RunEvent;
     tauri::Builder::default()
@@ -3866,7 +4034,8 @@ pub fn run() {
             read_local_audio,
             save_recording_file,
             save_files_to_folder,
-            generate_poster_image
+            generate_poster_image,
+            profile_fs
         ])
         .build(tauri::generate_context!())
         .expect("error while building PeDitX Music Studio")

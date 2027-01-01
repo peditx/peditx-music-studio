@@ -78,6 +78,7 @@ import {
   saveUiState,
   cancelActiveOperation,
   generatePosterImage,
+  profileFs,
   writeProjectFile,
   writeSessionMarker,
 } from './lib/tauriBridge';
@@ -136,6 +137,8 @@ import { defaultMasterSettings } from './lib/autoMix';
 import { defaultFxBusSettings } from './lib/fx';
 import { SetupView } from './components/SetupView';
 import { TrainingView } from './components/TrainingView';
+import { ProfilesView, ProfilePicker } from './components/ProfilesView';
+import { injectTriggers, matchProfileInText, type SelectedProfile, type TrainingProfile } from './lib/profiles';
 
 const STORAGE_KEY = 'acestep_studio_state_v1';
 
@@ -393,6 +396,28 @@ export default function App() {
   const posterRunningRef = useRef(false);
   posterRunningRef.current = posterRunning;
   const [autoPoster, setAutoPoster] = useState(true);
+  // User training profiles: named LoRA adapters recalled by name.
+  const [trainingProfiles, setTrainingProfiles] = useState<TrainingProfile[]>([]);
+  const [selectedProfiles, setSelectedProfiles] = useState<SelectedProfile[]>([]);
+  const selectedProfilesRef = useRef<SelectedProfile[]>([]);
+  selectedProfilesRef.current = selectedProfiles;
+  const [trainingRunning, setTrainingRunning] = useState(false);
+  const trainingRunningRef = useRef(false);
+  trainingRunningRef.current = trainingRunning;
+  const refreshProfiles = useCallback(async () => {
+    try {
+      const res = await profileFs('list', {});
+      setTrainingProfiles(res.profiles || []);
+    } catch { /* browser preview: no desktop runtime */ }
+  }, []);
+  useEffect(() => { void refreshProfiles(); }, [refreshProfiles]);
+  const applySelectedProfiles = useCallback(async () => {
+    // Load each selected profile adapter (multi-adapter) + set strength.
+    for (const sel of selectedProfilesRef.current) {
+      await loraControl(apiConfig, 'load', { lora_path: sel.adapterPath, adapter_name: sel.id });
+      await loraControl(apiConfig, 'scale', { adapter_name: sel.id, scale: sel.strength });
+    }
+  }, [apiConfig]);
   const autoPosterRef = useRef(true);
   autoPosterRef.current = autoPoster;
   const posterJobIdRef = useRef<string | null>(null);
@@ -1437,6 +1462,7 @@ export default function App() {
     const decision = gpuJobDecision('music', {
       musicRunning: Boolean(activeJobRef.current),
       posterRunning: posterRunningRef.current,
+      trainingRunning: trainingRunningRef.current,
     });
     if (!decision.ok) { notify(decision.message); return; }
     const jobId = `job-${Date.now()}`;
@@ -1517,6 +1543,10 @@ export default function App() {
           }
         }
         effectiveParams = { ...effectiveParams, chordProgression };
+        if (selectedProfilesRef.current.length) {
+          await applySelectedProfiles();
+          effectiveParams = { ...effectiveParams, prompt: injectTriggers(effectiveParams.prompt || '', selectedProfilesRef.current) };
+        }
         const payload = buildReleaseTaskPayload(effectiveParams, activeModel.id);
         const { taskId } = await submitAceReleaseTask(apiConfig, payload, {
           srcAudio: effectiveParams.sourceAudioFile,
@@ -1717,6 +1747,7 @@ export default function App() {
       const decision = gpuJobDecision('music', {
         musicRunning: Boolean(activeJob),
         posterRunning: posterRunningRef.current,
+        trainingRunning: trainingRunningRef.current,
       });
       if (!decision.ok) {
         return fail(decision.message);
@@ -2710,6 +2741,10 @@ export default function App() {
                 }}
               />
             )}
+            {(route === 'create' || route === 'studio') && (
+              <ProfilePicker profiles={trainingProfiles} selected={selectedProfiles}
+                onSelectedChange={setSelectedProfiles} onOpenProfiles={() => setRoute('training')} />
+            )}
             {route === 'create' && (
               <CreateView
                 songTitle={songTitle}
@@ -2851,7 +2886,7 @@ export default function App() {
                   <PosterPanel
                     track={activeTrack}
                     vramGb={vramGb}
-                    musicJobRunning={Boolean(activeJob)}
+                    musicJobRunning={Boolean(activeJob) || trainingRunning}
                     onPosterRunningChange={setPosterRunning}
                     autoPoster={autoPoster}
                     onAutoPosterChange={setAutoPoster}
@@ -2863,6 +2898,18 @@ export default function App() {
                     onNotify={notify}
                   />
                 )}
+                onProfileCommand={(query) => {
+                  const match = matchProfileInText(query, trainingProfiles);
+                  if (!match) {
+                    const names = trainingProfiles.map((p) => p.name).join(', ') || 'none yet';
+                    return `Which profile? Yours: ${names}. Train/manage them in Training → Profiles.`;
+                  }
+                  const profile = trainingProfiles.find((p) => p.id === match.id);
+                  if (!profile?.trained || !profile.adapterPath) return `"${match.name}" exists but is not trained yet. Open Training → Profiles and train it first.`;
+                  setSelectedProfiles((prev) => prev.some((x) => x.id === profile.id) ? prev
+                    : [...prev, { id: profile.id, name: profile.name, trigger: profile.trigger, adapterPath: profile.adapterPath, strength: 0.8 }]);
+                  return `Profile "${profile.name}" is on (strength 0.8, trigger "${profile.trigger}"). Generate now and it will shape the result; adjust strength in the profile bar above.`;
+                }}
                 onNavigate={(route) => setRoute(route)}
                 onSwitchToBase={() => {
                   const base = models.find((m) => m.id === 'acestep-v15-base');
@@ -2969,11 +3016,25 @@ export default function App() {
             )}
 
             {route === 'training' && (
-              <TrainingView
-                apiConfig={apiConfig}
-                onTestApiConnection={handleTestApiConnection}
-                onNotify={notify}
-              />
+              <div className="overflow-y-auto">
+                <ProfilesView
+                  apiConfig={apiConfig}
+                  vramGb={vramGb}
+                  gpuBusy={Boolean(activeJob) || posterRunning}
+                  onTrainingRunningChange={(running) => { setTrainingRunning(running); if (!running) void refreshProfiles(); }}
+                  selected={selectedProfiles}
+                  onSelectedChange={setSelectedProfiles}
+                  onNotify={notify}
+                />
+                <details className="px-4 pb-6">
+                  <summary className="text-xs text-[#94949D] cursor-pointer">Advanced raw dataset / LoRA / LoKr console</summary>
+                  <TrainingView
+                    apiConfig={apiConfig}
+                    onTestApiConnection={handleTestApiConnection}
+                    onNotify={notify}
+                  />
+                </details>
+              </div>
             )}
 
             {route === 'setup' && (

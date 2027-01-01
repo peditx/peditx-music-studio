@@ -1768,4 +1768,61 @@ assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
   assert.match(autoPrompt, /rain on the window/);
 }
 
+
+// ─── Training profiles ────────────────────────────────────────────────────
+{
+  const profiles = await import('../src/lib/profiles.ts');
+  const poster = await import('../src/lib/poster.ts');
+  assert.equal(profiles.profileSlug('My Santur!'), 'my-santur');
+  assert.match(profiles.triggerPhrase('My Santur', 'instrument'), /my santur instrument/);
+  const item = (min: number, extra: object = {}) => ({
+    file: 'a.wav', caption: '', lyrics: '', tags: '', language: 'fa', instrument: '',
+    durationSec: min * 60, peak: 0.8, silenceRatio: 0.05, hash: 'h1', ...extra,
+  });
+  assert.equal(profiles.datasetReadiness('instrument', []).level, 'empty');
+  assert.equal(profiles.datasetReadiness('instrument', [item(2)]).level, 'low');
+  assert.equal(profiles.datasetReadiness('instrument', [item(10)]).level, 'ready');
+  assert.equal(profiles.datasetReadiness('language', [item(30)]).level, 'ready');
+  assert.equal(profiles.datasetReadiness('language', [item(130)]).level, 'strong');
+  const dup = profiles.itemQuality(item(1), [item(1), item(1)]);
+  assert.ok(dup.warnings.some((w: string) => /Duplicate/.test(w)));
+  assert.ok(profiles.itemQuality(item(1, { peak: 1 }), [item(1)]).warnings.some((w: string) => /Clipping/.test(w)));
+  const plan10 = profiles.trainingPlan(10, 'instrument', 15);
+  assert.equal(plan10.rank, 32); assert.equal(plan10.batch, 1); assert.equal(plan10.gradientCheckpointing, true);
+  assert.equal(profiles.trainingPlan(24, 'style', 60).rank, 64);
+  assert.equal(profiles.trainingPlan(6, 'voice', 10).useFp8, true);
+  const sel = [{ id: 'my-santur', name: 'My Santur', trigger: 'my santur instrument', adapterPath: '/x', strength: 0.8 }];
+  assert.match(profiles.injectTriggers('warm ballad', sel), /my santur instrument/);
+  assert.equal(profiles.injectTriggers('my santur instrument ballad', sel), 'my santur instrument ballad');
+  const list = [{ id: 'my-santur', name: 'My Santur' }, { id: 'santur-man', name: 'سنتور من' }];
+  assert.equal(profiles.matchProfileInText('use my santur profile', list)?.id, 'my-santur');
+  assert.equal(profiles.matchProfileInText('با پروفایل سنتور من بساز', list)?.id, 'santur-man');
+  assert.equal(profiles.matchProfileInText('make a song', list), null);
+  assert.equal(parseStemChatCommand('با پروفایل سنتور من بساز').kind, 'profile');
+  assert.equal(parseStemChatCommand('use my santur profile').kind, 'profile');
+  assert.equal(profiles.trainingEta(10, 110, 100), 1000);
+  assert.equal(profiles.trainingEta(1, 110, 100), null);
+  // Training locks the GPU against music/poster and vice versa.
+  assert.equal(poster.gpuJobDecision('music', { musicRunning: false, posterRunning: false, trainingRunning: true }).ok, false);
+  assert.equal(poster.gpuJobDecision('poster', { musicRunning: false, posterRunning: false, trainingRunning: true }).ok, false);
+  assert.equal(poster.gpuJobDecision('training', { musicRunning: true, posterRunning: false }).ok, false);
+  assert.equal(poster.gpuJobDecision('training', { musicRunning: false, posterRunning: false }).ok, true);
+}
+
+
+{
+  const profiles = await import('../src/lib/profiles.ts');
+  assert.equal(profiles.presetForMinutes(10).id, 'pilot');
+  assert.equal(profiles.presetForMinutes(60).id, 'style');
+  assert.equal(profiles.presetForMinutes(300).id, 'deep');
+  assert.ok(profiles.LANGUAGE_CODES.includes('uz' as never));
+  const sum = profiles.styleSummary([
+    { file: 'a.wav', caption: '', lyrics: 'line', tags: '', language: 'uz', instrument: 'dutar', durationSec: 3600, peak: 0.8, silenceRatio: 0, hash: '1', bpm: 90, keyScale: 'D minor', vocalLowHz: 110, vocalHighHz: 440 },
+    { file: 'b.wav', caption: '', lyrics: '[Instrumental]', tags: '', language: 'uz', instrument: 'dutar', durationSec: 3600, peak: 0.8, silenceRatio: 0, hash: '2', bpm: 100, keyScale: 'D minor' },
+  ]);
+  assert.equal(sum.minutes, 120); assert.equal(sum.labeledLyrics, 1);
+  assert.deepEqual(sum.vocalRangeHz, [110, 440]);
+  assert.match(profiles.datasetReadiness('language', []).message, /aligned lyrics matter most/);
+  assert.match(profiles.datasetReadiness('style', []).message, /dilute/);
+}
 console.log('pure-logic tests: all passed');

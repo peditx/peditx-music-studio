@@ -532,3 +532,10 @@ export async function generatePosterImage(input: {
   }
   return { ok: res.ok, message: res.message, path: res.path, bytes };
 }
+
+/** Confined profile filesystem (install/profiles/<slug>) via Rust. */
+export async function profileFs(action: string, payload: Record<string, unknown>): Promise<any> {
+  const invoke = await getInvoke();
+  if (!invoke) throw new Error('Training profiles run in the desktop app.');
+  return invoke('profile_fs', { action, payload });
+}

@@ -178,6 +178,13 @@ export interface StemChatVocalCommand {
   lang: StemChatLang;
 }
 
+export interface StemChatProfileCommand {
+  kind: 'profile';
+  query: string;
+  raw: string;
+  lang: StemChatLang;
+}
+
 export interface StemChatPosterCommand {
   kind: 'poster';
   raw: string;
@@ -201,6 +208,7 @@ export type StemChatCommand =
   | StemChatAutoTuneCommand
   | StemChatVocalCommand
   | StemChatPosterCommand
+  | StemChatProfileCommand
   | StemChatHelpCommand;
 
 export interface StemChatMessage {
@@ -447,6 +455,11 @@ export function parseStemChatCommand(input: string): StemChatCommand {
   }
   if (has(text, ['هارمونی بساز', 'هارمونی بزن', 'add harmonies', 'make harmonies', 'harmonies'])) {
     return { kind: 'vocal', action: 'harmonies', raw, lang };
+  }
+
+  // --- Training profile recall by name ---
+  if (has(text, ['پروفایل', 'profile', 'مدل من', 'my model'])) {
+    return { kind: 'profile', query: raw, lang, raw };
   }
 
   // --- Poster / cover art ---
