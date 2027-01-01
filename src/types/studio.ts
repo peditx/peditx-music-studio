@@ -1,4 +1,6 @@
-export type ViewRoute = 'create' | 'vocal' | 'stems' | 'lyrics' | 'models' | 'library' | 'likes' | 'training' | 'setup';
+/** 'vocal'/'stems' are legacy routes kept for migration into the unified Studio. */
+export type ViewRoute = 'create' | 'studio' | 'vocal' | 'stems' | 'lyrics' | 'models' | 'library' | 'likes' | 'training' | 'setup';
+export type StudioDockTab = 'chat' | 'vocal' | 'mix';
 
 export type AceTaskType =
   | 'text2music'
@@ -399,7 +401,7 @@ export interface ActiveJob {
   id: string;
   title: string;
   taskType: AceTaskType;
-  status: 'queued' | 'planning' | 'generating' | 'completed' | 'failed';
+  status: 'queued' | 'planning' | 'generating' | 'completed' | 'failed' | 'cancelled';
   progress: number;
   message: string;
   startedAt: number;

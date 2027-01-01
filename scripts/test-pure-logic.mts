@@ -1,10 +1,10 @@
 // Pure-logic tests (no DOM/GPU): GPU tier caps, waveform peaks, payload codes.
 import assert from 'node:assert';
 import { gpuCapsForVram, clampToCaps } from '../src/lib/gpuCaps.ts';
-import { peaksFromChannelData } from '../src/lib/waveform.ts';
+import { downsamplePeaks, peaksFromChannelData, peaksFromWavBytes, slicePeaks, sniffAudioFormat, waveformRenderState } from '../src/lib/waveform.ts';
 import { buildAceAudioUrl, buildReleaseTaskPayload, vocalLanguageCode } from '../src/lib/aceApi.ts';
 import type { GenerationParams, StemTrack, StudioTrack } from '../src/types/studio.ts';
-import { parseStemChatCommand, resolveRegenerate } from '../src/lib/stemChat.ts';
+import { chatStyleOf, converseStudioChat, parseStemChatCommand, resolveRegenerate, stemChatHelp, studioChatFallback } from '../src/lib/stemChat.ts';
 import {
   copyRange, deleteRange, duplicateRange, moveClip, normalizeClips,
   pasteClips, silenceRange, splitClipsAt, timelineDuration, trimClipEdge,
@@ -41,6 +41,14 @@ impulse[550] = 0.9;
 const peaks = peaksFromChannelData([impulse], 10);
 assert.equal(peaks[5], 0.9);
 assert.equal(peaks[0], 0);
+// Tail samples land in the last bar (exact bucket boundaries, no dropped tail)
+const tail = new Float32Array(1003); tail[1002] = 0.8;
+assert.ok(peaksFromChannelData([tail], 10)[9] > 0.9, 'tail impulse lands in last bar');
+// Downsampling max-pools so transients survive; slicing follows source time
+assert.deepEqual(downsamplePeaks([0.1, 0.9, 0.2, 0.3], 2), [0.9, 0.3]);
+assert.deepEqual(downsamplePeaks([], 4), []);
+assert.deepEqual(slicePeaks([0.1, 0.2, 0.3, 0.4], 4, 1, 3), [0.2, 0.3]);
+assert.deepEqual(slicePeaks([0.1], 0, 0, 1), []);
 
 // Language codes the server accepts
 assert.equal(vocalLanguageCode('Persian'), 'fa');
@@ -1541,5 +1549,89 @@ assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
   assert.ok(harmEn.kind === 'vocal' && harmEn.action === 'harmonies');
 }
 
+
+
+// ---- Waveform fixtures: synthetic WAV/MP3 + render state ----
+{
+  // Build a 1s stereo 16-bit WAV: loud second half, silent first half.
+  const sr = 8000;
+  const frames = sr;
+  const buf = new ArrayBuffer(44 + frames * 4);
+  const v = new DataView(buf);
+  const tag = (o: number, t: string) => { for (let i = 0; i < 4; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  tag(0, 'RIFF'); v.setUint32(4, 36 + frames * 4, true); tag(8, 'WAVE');
+  tag(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 2, true); v.setUint32(24, sr, true); v.setUint32(28, sr * 4, true);
+  v.setUint16(32, 4, true); v.setUint16(34, 16, true);
+  tag(36, 'data'); v.setUint32(40, frames * 4, true);
+  for (let i = Math.floor(frames / 2); i < frames; i++) {
+    const sample = Math.round(0.8 * 32767 * Math.sin(i / 10));
+    v.setInt16(44 + i * 4, sample, true);
+    v.setInt16(44 + i * 4 + 2, sample, true);
+  }
+  assert.equal(sniffAudioFormat(buf), 'wav');
+  const wav = peaksFromWavBytes(buf, 100);
+  assert.equal(wav.peaks.length, 100);
+  assert.ok(Math.abs(wav.duration - 1) < 0.01);
+  assert.ok(wav.peaks.slice(0, 40).every((x) => x < 0.05), 'silent half stays silent');
+  assert.ok(wav.peaks.slice(60).some((x) => x > 0.5), 'loud half has real peaks');
+  // MP3 fixture header is sniffed; undecodable bytes throw visibly.
+  const mp3 = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0, 0, 0, 0, 0, 0, 0xff, 0xfb]);
+  assert.equal(sniffAudioFormat(mp3.buffer as ArrayBuffer), 'mp3');
+  assert.throws(() => peaksFromWavBytes(mp3.buffer as ArrayBuffer), /Not a WAV/);
+  // Render state: never silent empty.
+  assert.equal(waveformRenderState([0.5], true, 'idle'), 'ready');
+  assert.equal(waveformRenderState([], true, 'loading'), 'loading');
+  assert.equal(waveformRenderState([], true, 'error'), 'error');
+  assert.equal(waveformRenderState([], false, 'idle'), 'no-audio');
+}
+
+// ---- Conversational Studio chat ----
+{
+  const ctx = {
+    trackTitle: 'Midnight Test', hasAudio: true, durationSec: 123, bpm: 96,
+    keyScale: 'A minor', laneNames: ['Vocals', 'Drums'], realLaneCount: 2,
+    selectedLaneName: 'Vocals', backendStatus: 'connected' as const,
+    modelId: 'acestep-v15-base', lastCommand: undefined,
+  };
+  // Greetings in three styles, answered in kind.
+  assert.equal(chatStyleOf('سلام خوبی؟'), 'fa');
+  assert.equal(chatStyleOf('salam khoobi?'), 'finglish');
+  assert.equal(chatStyleOf('hello there'), 'en');
+  assert.ok(converseStudioChat('سلام خوبی؟', ctx)?.text.includes('سلام'));
+  assert.ok(/salam/i.test(converseStudioChat('salam khoobi?', ctx)?.text || ''));
+  assert.ok(/hey/i.test(converseStudioChat('hello there', ctx)?.text || ''));
+  // Questions about the song answered from state.
+  assert.ok(converseStudioChat('تمپو و گام آهنگ چیه؟', ctx)?.text.includes('96'));
+  assert.ok(converseStudioChat('what lanes do we have?', ctx)?.text.includes('Vocals'));
+  assert.ok(converseStudioChat('backend وصله؟ مدل چیه؟', ctx)?.text.includes('acestep-v15-base'));
+  // Vague wishes become a one-tap plan.
+  const sad = converseStudioChat('یه حس غمگین‌تر می‌خوام', ctx);
+  assert.ok(sad?.plan && sad.planLabel);
+  const lost = converseStudioChat('وکالم تو موزیک گمه', ctx);
+  assert.ok(lost?.plan?.kind === 'mix' && lost.plan.action === 'vocal_front');
+  const idea = converseStudioChat('چی پیشنهاد می‌دی؟', ctx);
+  assert.ok(idea?.plan);
+  const ideaFinglish = converseStudioChat('chi pishnahad midi?', ctx);
+  assert.ok(ideaFinglish?.plan);
+  // Follow-ups use last command context.
+  const fxCtx = { ...ctx, lastCommand: parseStemChatCommand('add reverb to the vocal') };
+  const less = converseStudioChat('همونو کمتر کن', fxCtx);
+  assert.ok(less?.plan?.kind === 'fx');
+  const lessFinglish = converseStudioChat('hamuno kamtar kon', fxCtx);
+  assert.ok(lessFinglish?.plan?.kind === 'fx');
+  const noCtx = converseStudioChat('همونو کمتر کن', ctx);
+  assert.ok(noCtx && !noCtx.plan && noCtx.text.length > 0);
+  const gpuCtx = { ...ctx, lastCommand: parseStemChatCommand('add warm guitar') };
+  const again = converseStudioChat('دوباره ولی گرم‌تر', gpuCtx);
+  assert.ok(again?.plan?.kind === 'gpu');
+  // Finglish deterministic command still parses.
+  assert.ok(parseStemChatCommand('ye gitar e garm ezafe kon').kind === 'gpu');
+  // No canned refusal / command dump anywhere.
+  const fallback = studioChatFallback('یه چیزی که نمی‌فهمی xyz', ctx).text;
+  assert.ok(!/not a general chatbot/i.test(fallback));
+  assert.ok(!/not a general chatbot/i.test(stemChatHelp('en')));
+  assert.ok(stemChatHelp('fa').length < 400);
+}
 
 console.log('pure-logic tests: all passed');

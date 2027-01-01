@@ -2,10 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, MessageSquareText, SendHorizonal, X } from 'lucide-react';
 import { gpuCapsForVram, maxDuration } from '../lib/gpuCaps';
 import {
+  chatStyleOf,
+  converseStudioChat,
   instrumentDisplayName,
   parseStemChatCommand,
   resolveRegenerate,
   stemChatHelp,
+  studioChatFallback,
+  type ChatStyle,
+  type StudioChatContext,
   type StemChatAutomationCommand,
   type StemChatAutoTuneCommand,
   type StemChatCommand,
@@ -41,19 +46,18 @@ interface StemChatPanelProps {
   apiStatus: 'disconnected' | 'checking' | 'connected' | 'error';
   vramGb: number;
   onClose?: () => void;
+  jobRunning?: boolean;
+  onCancelJob?: () => void;
+  selectedStemName?: string;
 }
 
 const EXAMPLES = [
+  'یه حس غمگین‌تر می‌خوام',
+  'وکالم تو موزیک گمه',
+  'chi pishnahad midi?',
   'add warm acoustic guitar',
-  'add drums and bass',
-  'extract the vocals',
-  'delete from 10 to 20 seconds',
-  'pitch the guitar up two semitones',
-  'fade the guitar out at the end',
   'auto tune the vocal',
-  'apply the Travis Scott preset',
-  'make the vocal fit',
-  'add harmonies',
+  'چی پیشنهاد می‌دی؟',
 ];
 
 function newId(): string {
@@ -77,9 +81,16 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
   apiStatus,
   vramGb,
   onClose,
+  jobRunning,
+  onCancelJob,
+  selectedStemName,
 }) => {
   const [input, setInput] = useState('');
   const [pending, setPending] = useState<StemChatGpuCommand | null>(null);
+  const [plan, setPlan] = useState<{ command: StemChatCommand; label: string; style: ChatStyle } | null>(null);
+  const lastCommandRef = useRef<StemChatCommand | undefined>(
+    [...messages].reverse().find((m) => m.command)?.command
+  );
   const [running, setRunning] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const messagesRef = useRef(messages);
@@ -88,7 +99,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, pending, running]);
+  }, [messages, pending, plan, running]);
 
   const append = (message: Omit<StemChatMessage, 'id' | 'at'>) => {
     const next = [...messagesRef.current, { ...message, id: newId(), at: Date.now() }];
@@ -180,21 +191,19 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
     append({ role: 'assistant', text: reply });
   };
 
-  const submit = async (rawText?: string) => {
-    const text = (rawText ?? input).trim();
-    if (!text || running) return;
-    setInput('');
-    append({ role: 'user', text });
-    const command = parseStemChatCommand(text);
+  const undoHint = (style: ChatStyle) =>
+    style === 'fa'
+      ? ' اگه خوشت نیومد بگو «برگردون» یا Ctrl+Z بزن.'
+      : style === 'finglish'
+        ? ' Age khoshet nayumad bego "bargardoon" ya Ctrl+Z bezan.'
+        : ' Say "undo" or press Ctrl+Z if you do not like it.';
 
-    if (command.kind === 'help' || command.kind === 'unknown') {
-      append({ role: 'assistant', text: stemChatHelp('en') });
-      return;
-    }
+  const executeCommand = async (command: StemChatCommand, style: ChatStyle) => {
+    lastCommandRef.current = command;
     if (command.kind === 'vocal') {
       try {
         const message = onVocalCommand ? await onVocalCommand(command) : null;
-        append({ role: 'assistant', text: message || 'Vocal Studio cannot run here yet; add a vocal lane first.' });
+        append({ role: 'assistant', text: (message || 'Vocal tools cannot run here yet; add a vocal lane first.') + (message ? undoHint(style) : '') });
       } catch (err) {
         append({ role: 'assistant', text: err instanceof Error ? err.message : String(err), status: 'error' });
       }
@@ -205,7 +214,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
         const message = onAutoTuneCommand ? await onAutoTuneCommand(command) : null;
         append({
           role: 'assistant',
-          text: message || 'Auto-tune cannot run here yet; select a vocal lane first.',
+          text: (message || 'Auto-tune cannot run here yet; select a vocal lane first.') + (message ? undoHint(style) : ''),
         });
       } catch (err) {
         append({
@@ -226,7 +235,8 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
         append({
           role: 'assistant',
           text:
-            message || 'Automation cannot run here yet; select a real stem first.',
+            (message || 'Automation cannot run here yet; select a real stem first.') +
+            (message ? undoHint(style) : ''),
         });
       } catch (err) {
         append({
@@ -247,7 +257,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
         return;
       }
       try {
-        append({ role: 'assistant', text: await handler(command as never) });
+        append({ role: 'assistant', text: (await handler(command as never)) + undoHint(style) });
       } catch (err) {
         append({
           role: 'assistant',
@@ -263,7 +273,8 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
         append({
           role: 'assistant',
           text:
-            message || 'That edit cannot run here yet; select a real stem first.',
+            (message || 'That edit cannot run here yet; select a real stem first.') +
+            (message ? undoHint(style) : ''),
         });
       } catch (err) {
         append({
@@ -275,12 +286,12 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
       return;
     }
     if (command.kind === 'regenerate') {
-      const last = [...messagesRef.current].reverse().find((m) => m.command)?.command;
-      const resolved = resolveRegenerate(command, last);
+      const last = lastCommandRef.current;
+      const resolved = resolveRegenerate(command, last?.kind === 'gpu' ? last : undefined);
       if (!resolved) {
         append({
           role: 'assistant',
-          text: 'No chat-made stem to regenerate yet. First say e.g. "add warm guitar".',
+          text: style === 'fa' ? 'هنوز چیزی نساختم که دوباره بسازمش؛ اول بگو مثلاً «یه گیتار گرم اضافه کن».' : 'Nothing made yet to redo — first ask for something, like a warm guitar.',
         });
         return;
       }
@@ -288,6 +299,70 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
       return;
     }
     if (command.kind === 'gpu') setPending(command);
+  };
+
+
+  const chatContext = (): StudioChatContext => ({
+    trackTitle: track.title,
+    hasAudio: Boolean(track.audioUrl),
+    durationSec: track.duration,
+    bpm: track.bpm,
+    keyScale: track.keyScale,
+    laneNames: track.stems.map((x) => x.name),
+    realLaneCount: track.stems.filter((x) => x.customAudioUrl).length,
+    selectedLaneName: selectedStemName,
+    backendStatus: apiStatus,
+    modelId: activeModel.id,
+    lastCommand: lastCommandRef.current,
+  });
+
+  const submit = async (rawText?: string) => {
+    const text = (rawText ?? input).trim();
+    if (!text || running) return;
+    setInput('');
+    setPlan(null);
+    append({ role: 'user', text });
+    const style = chatStyleOf(text);
+    // Conversation first: greetings, questions about this song, vague
+    // wishes and follow-ups get a human answer / one-tap plan.
+    const reply = converseStudioChat(text, chatContext());
+    if (reply) {
+      append({ role: 'assistant', text: reply.text });
+      if (reply.plan) setPlan({ command: reply.plan, label: reply.planLabel || 'Do it', style: reply.style });
+      return;
+    }
+    const command = parseStemChatCommand(text);
+    if (command.kind === 'help') {
+      append({ role: 'assistant', text: stemChatHelp(style === 'en' ? 'en' : 'fa') });
+      return;
+    }
+    if (command.kind === 'unknown') {
+      append({ role: 'assistant', text: studioChatFallback(text, chatContext()).text });
+      return;
+    }
+    await executeCommand(command, style);
+  };
+
+  const confirmPlan = async () => {
+    if (!plan || running) return;
+    const current = plan;
+    setPlan(null);
+    await executeCommand(current.command, current.style);
+  };
+
+  const dismissPlan = () => {
+    if (!plan) return;
+    append({
+      role: 'assistant',
+      text:
+        plan.style === 'fa'
+          ? 'باشه، انجامش نمی‌دم. هر وقت خواستی بگو.'
+          : plan.style === 'finglish'
+            ? 'Bashe, anjamesh nemidam. Har vaght khasti bego.'
+            : 'Okay, I will not do it. Just say the word when you want it.',
+      status: 'cancelled',
+    });
+    setPlan(null);
   };
 
   const runPending = async () => {
@@ -307,7 +382,7 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
       });
       patchMessage(progress.id, {
         text: result.message,
-        status: result.ok ? 'done' : 'error',
+        status: result.cancelled ? 'cancelled' : result.ok ? 'done' : 'error',
       });
     } catch (err) {
       patchMessage(progress.id, {
@@ -337,9 +412,9 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
         <div className="flex items-center gap-2 min-w-0">
           <MessageSquareText className="w-4 h-4 text-[#67CE9A] shrink-0" />
           <div className="min-w-0">
-            <div className="text-xs font-semibold truncate">Stem Chat</div>
+            <div className="text-xs font-semibold truncate">Studio Chat</div>
             <div className="text-[10px] text-[#71717A] truncate">
-              Lego · Complete · Extract · Mixer — local commands, no cloud
+              Talk to me like a producer — Persian, Finglish or English, all local
             </div>
           </div>
         </div>
@@ -358,8 +433,9 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
       <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-2.5">
         {messages.length === 0 && (
           <div className="text-xs leading-6 text-[#A1A1AA]" dir="auto">
-            Add instruments to your track, extract stems, or adjust the mixer in plain
-            sentences. I will ask for confirmation before every GPU run.
+            سلام! مثل یه پرودیوسر باهام حرف بزن — فارسی، فینگلیش یا انگلیسی.
+            بگو چه حسی می‌خوای، چی اذیتت می‌کنه، یا از خود آهنگ بپرس؛ قبل از هر
+            اجرای سنگین روی GPU ازت تأیید می‌گیرم.
             <div className="mt-2 flex flex-wrap gap-1.5">
               {EXAMPLES.map((example) => (
                 <button
@@ -395,9 +471,34 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
                 <Loader2 className="inline w-3.5 h-3.5 mr-1.5 animate-spin align-[-2px]" />
               )}
               {message.text}
+              {message.status === 'running' && jobRunning && onCancelJob && (
+                <button
+                  type="button"
+                  onClick={onCancelJob}
+                  className="block mt-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#E5484D]/20 border border-[#E5484D]/45 text-[#FFD7D9]"
+                >
+                  Cancel job
+                </button>
+              )}
             </div>
           </div>
         ))}
+
+        {plan && (
+          <div className="rounded-xl border border-[#30A46C]/35 bg-[#30A46C]/[0.07] p-3 space-y-2" dir="auto">
+            <div className="text-xs font-semibold text-white">{plan.label}</div>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => void confirmPlan()} disabled={running}
+                className="flex-1 py-1.5 rounded-lg text-xs font-semibold bg-[#F4F4F5] text-[#09090B] disabled:opacity-40">
+                {plan.style === 'fa' ? 'آره، انجامش بده' : plan.style === 'finglish' ? 'Are, anjamesh bede' : 'Yes, do it'}
+              </button>
+              <button type="button" onClick={dismissPlan} disabled={running}
+                className="px-3 py-1.5 rounded-lg text-xs bg-white/[0.06] text-[#D4D4D8] disabled:opacity-40">
+                {plan.style === 'fa' ? 'نه، فعلاً نه' : plan.style === 'finglish' ? 'Na, felan na' : 'Not now'}
+              </button>
+            </div>
+          </div>
+        )}
 
         {pending && (
           <div className="rounded-xl border border-[#30A46C]/35 bg-[#30A46C]/[0.07] p-3 space-y-2" dir="auto">

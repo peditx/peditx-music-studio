@@ -24,6 +24,8 @@ interface Props {
   onMasterChange: (s: MasterSettings) => void;
   onImportVocalFile: (f: File) => void;
   onGenerateVocal: (prompt: string, lyrics: string) => Promise<string>;
+  jobRunning?: boolean;
+  onCancelJob?: () => void;
   onExportMix: () => void;
   onNavigate: (route: ViewRoute) => void;
   onNotify: (msg: string) => void;
@@ -108,7 +110,7 @@ export const VocalStudioView: React.FC<Props> = (props) => {
   );
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+    <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3">
       <div>
         <h1 className="text-lg font-bold flex items-center gap-2"><AudioLines className="w-5 h-5 text-[#67CE9A]" /> Vocal Studio</h1>
         <p className="text-xs text-zinc-400 mt-1 max-w-3xl">
@@ -128,6 +130,9 @@ export const VocalStudioView: React.FC<Props> = (props) => {
           {songMap ? 'Re-analyze song' : 'Analyze song'}
         </button>
         {busy && <span className="text-xs text-[#67CE9A]">{busy}</span>}
+        {props.jobRunning && props.onCancelJob && (
+          <button className={btnCls} onClick={props.onCancelJob}>Cancel generation</button>
+        )}
         {!hasMusic && <span className="text-xs text-amber-300">Import or generate the music first (Create / Library).</span>}
       </div>
 
@@ -175,7 +180,7 @@ export const VocalStudioView: React.FC<Props> = (props) => {
       <section className="border border-white/10 rounded-xl p-4 space-y-3 bg-white/[0.02]">
         <h2 className="text-sm font-semibold">Vocal entrance</h2>
         <div className="flex flex-wrap gap-2 items-center">
-          <button className={btnCls} onClick={() => props.onNavigate('stems')}><Mic className="w-3.5 h-3.5 inline mr-1" />Record in Stems Studio</button>
+          <button className={btnCls} onClick={() => props.onNavigate('stems')}><Mic className="w-3.5 h-3.5 inline mr-1" />Record in Studio lanes</button>
           <button className={btnCls} onClick={() => fileRef.current?.click()}><Upload className="w-3.5 h-3.5 inline mr-1" />Import vocal file</button>
           <input ref={fileRef} type="file" accept="audio/*" className="hidden"
             onChange={(e) => { const f = e.target.files?.[0]; if (f) props.onImportVocalFile(f); e.target.value = ''; }} />
@@ -244,7 +249,7 @@ export const VocalStudioView: React.FC<Props> = (props) => {
             disabled={!songMap || !vocal || Boolean(busy)} onClick={makeFit}>
             <Wand2 className="w-4 h-4 inline mr-1.5" />Make it fit
           </button>
-          <button className={btnCls} onClick={() => props.onNavigate('stems')}>Open lanes in Stems Studio (A/B, undo)</button>
+          <button className={btnCls} onClick={() => props.onNavigate('stems')}>Lanes are in this Studio (A/B, undo)</button>
           <button className={btnCls} onClick={props.onExportMix}>Export full mix</button>
         </div>
         {!vocal && <p className="text-xs text-amber-300">Next step: record, import, or generate a vocal lane.</p>}

@@ -8,6 +8,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Repeat,
   Scissors,
   SkipBack,
   Square,
@@ -27,6 +28,7 @@ import type {
   MasterSettings,
   StemClip,
   StemTrack,
+  StudioDockTab,
   StudioTrack,
   SynthEffects,
 } from '../types/studio';
@@ -101,6 +103,8 @@ import { AutoTunePanel, runAutoTuneOnStem } from './AutoTunePanel';
 import { AUTOTUNE_PRESETS, type AutoTuneSettings } from '../lib/autoTune';
 import { instantiateVocalPreset, VOCAL_PRESETS } from '../lib/vocalPresets';
 import { analyzeTrackSongMap, runMakeItFit, runHarmoniesOnly, DEFAULT_VOCAL_OPTIONS } from '../lib/vocalStudioRender';
+import { decodePeaks, downsamplePeaks } from '../lib/waveform';
+import { songMapKeyLabel } from '../lib/vocalStudio';
 
 interface StemsStudioViewProps {
   tracks: StudioTrack[];
@@ -150,6 +154,12 @@ interface StemsStudioViewProps {
   onImportTrackFile: (file: File) => void;
   baseDownloaded: boolean;
   jobRunning: boolean;
+  onCancelJob?: () => void;
+  dockTab: StudioDockTab;
+  onDockTabChange: (tab: StudioDockTab) => void;
+  vocalPanel: React.ReactNode;
+  loop: boolean;
+  onToggleLoop: () => void;
   onNavigate: (route: 'create' | 'models' | 'setup') => void;
   onSwitchToBase: () => void;
   onNotify: (msg: string) => void;
@@ -200,6 +210,12 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   onImportTrackFile,
   baseDownloaded,
   jobRunning,
+  onCancelJob,
+  dockTab,
+  onDockTabChange,
+  vocalPanel,
+  loop,
+  onToggleLoop,
   onNavigate,
   onSwitchToBase,
   onNotify,
@@ -211,10 +227,9 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   const [newTrackClass, setNewTrackClass] = useState<AceTrackClass>('strings');
   const [snapGrid, setSnapGrid] = useState(true);
   const [exporting, setExporting] = useState(false);
-  const [taskStatus, setTaskStatus] = useState<{ kind: 'running' | 'done' | 'error'; text: string } | null>(null);
+  const [taskStatus, setTaskStatus] = useState<{ kind: 'running' | 'done' | 'error' | 'cancelled'; text: string } | null>(null);
   const trackFileRef = useRef<HTMLInputElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
-  const [chatOpen, setChatOpen] = useState(true);
   const [recordOpen, setRecordOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [selection, setSelection] = useState<{ start: number; end: number } | null>(null);
@@ -254,6 +269,56 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
   const timelineWidth = bars * pxPerBar;
   const realStemCount = activeTrack.stems.filter((s) => s.customAudioUrl).length;
   const hasTrack = activeTrack.id !== 'empty' && tracks.some((t) => t.id === activeTrack.id);
+  // Real peaks for every lane: stems created without decoded peaks
+  // (older saves, Create stem tasks, recordings) are decoded here once.
+  const waveformTriedRef = useRef<Set<string>>(new Set());
+  const [waveformErrors, setWaveformErrors] = useState<Record<string, string>>({});
+  const [waveformRetryTick, setWaveformRetryTick] = useState(0);
+  useEffect(() => {
+    const missing = activeTrack.stems.filter(
+      (stem) =>
+        stem.customAudioUrl &&
+        !waveformTriedRef.current.has(stem.id) &&
+        !stem.clips.some((c) => c.waveform?.length)
+    );
+    if (!missing.length) return;
+    let alive = true;
+    void (async () => {
+      const decoded = new Map<string, number[]>();
+      for (const stem of missing) {
+        waveformTriedRef.current.add(stem.id);
+        try {
+          const bytes = await audioEngine.fetchAudioBytes(stem.customAudioUrl as string);
+          if (!bytes) throw new Error('Could not fetch lane audio bytes (backend stopped or file missing).');
+          const peaks = (await decodePeaks(bytes, 512)).peaks;
+          if (!peaks.some((x) => x > 0)) throw new Error('Decoded lane audio produced no peaks (silent or empty).');
+          decoded.set(stem.id, peaks);
+        } catch (err) {
+          if (alive) {
+            setWaveformErrors((prev) => ({
+              ...prev,
+              [stem.id]: err instanceof Error ? err.message : String(err),
+            }));
+          }
+        }
+      }
+      if (!alive || !decoded.size) return;
+      onUpdateStems(
+        activeTrack.stems.map((stem) => {
+          const peaks = decoded.get(stem.id);
+          if (!peaks?.length) return stem;
+          const clips = stem.clips.length
+            ? stem.clips.map((c, i) => (i === 0 && !c.waveform?.length ? { ...c, waveform: peaks } : c))
+            : [{ id: `${stem.id}-clip`, label: stem.name, startBar: 1, endBar: 2, waveform: peaks,
+                 sourceStartSec: 0, sourceEndSec: activeTrack.duration || 0, timelineStartSec: 0 }];
+          return { ...stem, clips };
+        })
+      );
+    })();
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTrack.id, activeTrack.stems.map((x) => x.id).join(','), waveformRetryTick]);
+
   const gateFor = (task: StemTaskKind) =>
     evaluateStemsGate({
       hasTrack,
@@ -297,7 +362,7 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
       const result = await onTriggerStemTask(task, cls, (message) =>
         setTaskStatus({ kind: 'running', text: message })
       );
-      setTaskStatus({ kind: result.ok ? 'done' : 'error', text: result.message });
+      setTaskStatus({ kind: result.cancelled ? 'cancelled' : result.ok ? 'done' : 'error', text: result.message });
       onNotify(result.message);
     } catch (err) {
       const text = err instanceof Error ? err.message : String(err);
@@ -1134,9 +1199,19 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
               type="button"
               onClick={onStop}
               aria-label="Stop"
-              className="p-2 rounded-lg text-[#B8B8C0] hover:text-white hover:bg-white/[0.06]"
+              title="Stop and return to start (Ctrl+.)"
+              className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-semibold text-white bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.12]"
             >
-              <Square className="w-3.5 h-3.5 fill-current" />
+              <Square className="w-3.5 h-3.5 fill-current" /> Stop
+            </button>
+            <button
+              type="button"
+              onClick={onToggleLoop}
+              aria-label="Toggle loop"
+              title="Loop playback"
+              className={`p-2 rounded-lg border ${loop ? 'bg-white/[0.14] border-white/30 text-white' : 'border-transparent text-[#B8B8C0] hover:text-white hover:bg-white/[0.06]'}`}
+            >
+              <Repeat className="w-4 h-4" />
             </button>
           </div>
 
@@ -1145,11 +1220,11 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
           </div>
 
           <div className="hidden md:flex items-center gap-3 text-xs font-mono tabular-nums text-[#A1A1AA]">
-            <span>{activeTrack.bpm} BPM</span>
+            <span>{activeTrack.songMap?.bpm || activeTrack.bpm} BPM</span>
             <span aria-hidden="true">·</span>
             <span>{activeTrack.timeSignature}</span>
             <span aria-hidden="true">·</span>
-            <span>{activeTrack.keyScale}</span>
+            <span>{activeTrack.songMap ? songMapKeyLabel(activeTrack.songMap) : activeTrack.keyScale}</span>
           </div>
         </div>
 
@@ -1192,17 +1267,19 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
           >
             ● Record
           </button>
-          <button
-            type="button"
-            onClick={() => setChatOpen((v) => !v)}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-              chatOpen
-                ? 'bg-white/[0.11] border-white/25 text-[#F4F4F5]'
-                : 'bg-white/[0.04] border-white/[0.08] text-[#7E7E87] hover:text-white'
-            }`}
-          >
-            Stem Chat
-          </button>
+          <div className="flex items-center gap-1" role="tablist" aria-label="Studio dock">
+            {([['chat', 'Chat'], ['vocal', 'Vocal'], ['mix', 'Mix / FX']] as const).map(([tab, label]) => (
+              <button
+                key={tab} type="button" role="tab" aria-selected={dockTab === tab}
+                onClick={() => onDockTabChange(tab)}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                  dockTab === tab
+                    ? 'bg-white/[0.14] border-white/30 text-white'
+                    : 'bg-white/[0.04] border-white/[0.08] text-[#7E7E87] hover:text-white'
+                }`}
+              >{label}</button>
+            ))}
+          </div>
           <button
             type="button"
             onClick={() => setExportOpen(true)}
@@ -1242,6 +1319,17 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
         />
       )}
 
+      <div className="flex items-center gap-3 px-4 py-1.5 bg-[#0F0F11] border-b border-white/[0.08] shrink-0">
+        <span className="text-[11px] font-mono tabular-nums text-[#A1A1AA]">{formatDawTimecode(currentTime)}</span>
+        <input
+          type="range" min={0} max={activeTrack.duration || 0} step={0.1} value={Math.min(currentTime, activeTrack.duration || 0)}
+          onChange={(e) => onSeek(Number(e.target.value))}
+          aria-label="Seek"
+          className="flex-1 studio-slider"
+        />
+        <span className="text-[11px] font-mono tabular-nums text-[#71717A]">{formatDawTimecode(activeTrack.duration || 0)}</span>
+        <span className="hidden sm:inline text-[11px] text-[#71717A]">{isPlaying ? 'Playing' : currentTime > 0 ? 'Paused' : 'Stopped'}</span>
+      </div>
       {/* Readiness banner: what is missing + the one next action. */}
       <div className="px-4 py-2.5 bg-white/[0.04] border-b border-white/[0.08] flex flex-wrap items-center gap-3 shrink-0">
         <input
@@ -1292,10 +1380,26 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
                 : 'bg-white/[0.05] border-white/[0.08] text-[#E4E4E7]'
           }`}
         >
-          {taskStatus.text}
+          <span>{taskStatus.text}</span>
+          {taskStatus.kind === 'running' && jobRunning && onCancelJob && (
+            <button type="button" onClick={onCancelJob}
+              className="ml-3 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#E5484D]/20 border border-[#E5484D]/45 text-[#FFD7D9]">
+              Cancel job
+            </button>
+          )}
         </div>
       )}
 
+      {Object.keys(waveformErrors).length > 0 && (
+        <div className="px-4 py-2 bg-[#E5484D]/12 border-b border-[#E5484D]/35 text-xs text-[#FFD7D9] flex flex-wrap items-center gap-3 shrink-0" role="alert">
+          <span>Waveform could not be decoded for {Object.keys(waveformErrors).length} lane(s). The audio itself is untouched.</span>
+          <button type="button"
+            onClick={() => { waveformTriedRef.current.clear(); setWaveformErrors({}); setWaveformRetryTick((v) => v + 1); }}
+            className="px-2.5 py-1 rounded-md bg-white/[0.12] border border-white/25 text-white font-semibold">
+            Retry waveform
+          </button>
+        </div>
+      )}
       {/* Edit toolbar: selection, split/cut/copy/paste, pitch, undo */}
       <div className="flex flex-wrap items-center gap-1.5 px-4 py-2 bg-[#0F0F11] border-b border-white/[0.08] shrink-0 text-xs">
         <button type="button" onClick={undo} disabled={!undoStack.length} className="px-2 py-1 rounded bg-white/[0.06] disabled:opacity-35">Undo</button>
@@ -1799,18 +1903,26 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
                               {clip.timeStretch !== 1 ? ` · ${clip.timeStretch.toFixed(2)}x` : ''}
                               {clip.reverse ? ' · rev' : ''}
                             </div>
-                            <div className="h-[calc(100%-18px)] px-1 flex items-center gap-[2px]">
-                              {clip.waveform.map((pk, idx) => (
-                                <span
-                                  key={idx}
-                                  className="flex-1 rounded-full"
-                                  style={{
-                                    height: `${Math.max(12, Math.round(pk * 88))}%`,
-                                    backgroundColor: stem.color,
-                                    opacity: 0.9,
-                                  }}
-                                />
-                              ))}
+                            <div className="h-[calc(100%-18px)] px-1 flex items-center gap-[1px] overflow-hidden">
+                              {clip.waveform.length ? (
+                                downsamplePeaks(clip.waveform, Math.max(12, Math.floor(width / 3))).map((pk, idx) => (
+                                  <span
+                                    key={idx}
+                                    className="flex-1 min-w-[1px] rounded-full"
+                                    style={{
+                                      height: `${Math.max(6, Math.round(pk * 92))}%`,
+                                      backgroundColor: stem.color,
+                                      opacity: 0.9,
+                                    }}
+                                  />
+                                ))
+                              ) : (
+                                <span className="text-[10px] text-white/60 px-1">
+                                  {waveformErrors[stem.id]
+                                    ? `Waveform failed: ${waveformErrors[stem.id]}`
+                                    : stem.customAudioUrl ? 'Decoding waveform…' : 'No audio yet'}
+                                </span>
+                              )}
                             </div>
                           </div>
                         );
@@ -2346,28 +2458,80 @@ export const StemsStudioView: React.FC<StemsStudioViewProps> = ({
         </div>
       </footer>
       </div>
-      {chatOpen && (
-        <aside className="w-[340px] max-w-[42vw] shrink-0 border-l border-white/[0.08] min-h-0">
-          <StemChatPanel
-            track={activeTrack}
-            messages={stemChatMessages}
-            onMessagesChange={onStemChatMessagesChange}
-            onUpdateStems={commitStems}
-            onRunCommand={onRunStemChatCommand}
-            onEditCommand={handleChatEdit}
-            onMixCommand={handleChatMix}
-            onFxCommand={handleChatFx}
-            onAutomationCommand={handleChatAutomation}
-            onAutoTuneCommand={handleChatAutoTune}
-            onVocalCommand={handleChatVocal}
-            chordGuidance={chordGuidance}
-            activeModel={activeModel}
-            apiStatus={apiStatus}
-            vramGb={vramGb}
-            onClose={() => setChatOpen(false)}
-          />
-        </aside>
-      )}
+      <aside className="w-[380px] max-w-[46vw] shrink-0 border-l border-white/[0.08] min-h-0 flex flex-col bg-[#0F0F11]">
+        <div className="flex items-center gap-1 px-2.5 py-2 border-b border-white/[0.08] shrink-0" role="tablist" aria-label="Studio panels">
+          {([['chat', 'Chat'], ['vocal', 'Vocal'], ['mix', 'Mix / FX']] as const).map(([tab, label]) => (
+            <button key={tab} type="button" role="tab" aria-selected={dockTab === tab}
+              onClick={() => onDockTabChange(tab)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${dockTab === tab ? 'bg-white/[0.14] border-white/30 text-white' : 'bg-white/[0.04] border-white/[0.08] text-[#94949D] hover:text-white'}`}>
+              {label}
+            </button>
+          ))}
+          <span className="ml-auto text-[11px] text-[#71717A] truncate" title="Selected lane">
+            {selectedStem ? `Lane: ${selectedStem.name}` : 'No lane selected'}
+          </span>
+        </div>
+        <div className="flex-1 min-h-0 flex flex-col">
+          {dockTab === 'chat' && (
+            <StemChatPanel
+              track={activeTrack}
+              selectedStemName={selectedStem?.name}
+              messages={stemChatMessages}
+              onMessagesChange={onStemChatMessagesChange}
+              onUpdateStems={commitStems}
+              onRunCommand={onRunStemChatCommand}
+              onEditCommand={handleChatEdit}
+              onMixCommand={handleChatMix}
+              onFxCommand={handleChatFx}
+              onAutomationCommand={handleChatAutomation}
+              onAutoTuneCommand={handleChatAutoTune}
+              onVocalCommand={handleChatVocal}
+              chordGuidance={chordGuidance}
+              activeModel={activeModel}
+              apiStatus={apiStatus}
+              vramGb={vramGb}
+              jobRunning={jobRunning}
+              onCancelJob={onCancelJob}
+            />
+          )}
+          {dockTab === 'vocal' && vocalPanel}
+          {dockTab === 'mix' && (
+            <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 text-xs">
+              <div>
+                <div className="font-semibold text-white">Mix / FX</div>
+                <p className="text-[#94949D] mt-1 leading-5">
+                  Playback keeps running while you work here. The full FX rack and master
+                  controls are in the dock below the lanes; these shortcuts jump to them.
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button type="button" className="px-3 py-2 rounded-lg bg-white/[0.06] border border-white/10 text-left"
+                  onClick={() => setInspectorTab('fxrack')}>FX rack{selectedStem ? ` — ${selectedStem.name}` : ''}</button>
+                <button type="button" className="px-3 py-2 rounded-lg bg-white/[0.06] border border-white/10 text-left"
+                  onClick={() => setAutomationOpen(true)}>Automation</button>
+                <button type="button" className="px-3 py-2 rounded-lg bg-white/[0.06] border border-white/10 text-left disabled:opacity-40"
+                  disabled={mixBusy || !realStemCount} onClick={() => void runAutoMix().then(onNotify)}>Auto Mix</button>
+                <button type="button" className="px-3 py-2 rounded-lg bg-white/[0.06] border border-white/10 text-left disabled:opacity-40"
+                  disabled={mixBusy || !realStemCount} onClick={() => void runAutoMaster().then(onNotify)}>Auto Master</button>
+                <button type="button" className="px-3 py-2 rounded-lg bg-white/[0.06] border border-white/10 text-left disabled:opacity-40"
+                  disabled={!selectedStem?.customAudioUrl}
+                  onClick={() => selectedStem && setAutoTuneStemId(selectedStem.id)}>Auto Tune + presets</button>
+                <button type="button" className="px-3 py-2 rounded-lg bg-white/[0.06] border border-white/10 text-left"
+                  onClick={() => setChordsOpen(true)}>Chord track</button>
+              </div>
+              <div className="rounded-lg border border-white/[0.08] bg-white/[0.03] p-3 space-y-1.5">
+                <div className="font-semibold text-white">Master</div>
+                <div className="text-[#94949D]">Target {masterSettings.targetLufs} LUFS · {masterSettings.bypass ? 'bypassed (A)' : 'active (B)'}</div>
+                <div className="text-[#94949D]">Reverb {fxBusSettings.reverbType} · Delay {fxBusSettings.delayDivision}</div>
+                <button type="button" className="px-3 py-1.5 rounded-md bg-[#F4F4F5] text-[#09090B] font-semibold disabled:opacity-40"
+                  disabled={exporting || !realStemCount} onClick={() => setExportOpen(true)}>
+                  Export mix ({realStemCount} real stems)
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </aside>
       </div>
     </div>
   );

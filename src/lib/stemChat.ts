@@ -4,11 +4,11 @@ import { findVocalPreset } from './vocalPresets';
 /**
  * Local FA/EN command parser for Stem Chat.
  *
- * This is deliberately NOT a general chatbot and uses no cloud/LM service:
- * it translates a small, honest command vocabulary into the ACE-Step tasks
- * the bundled engine actually supports (lego / complete / extract / repaint)
- * plus immediate mixer actions. Anything it does not understand is answered
- * with examples instead of a pretend conversation.
+ * Conversational producer chat with deterministic execution underneath and
+ * no cloud/LM service: natural FA/EN/Finglish is understood, vague wishes
+ * become a concrete plan the user confirms with one tap, and every action
+ * maps to a real ACE-Step task (lego / complete / extract / repaint) or an
+ * immediate mixer/edit/mix/FX action. Nothing is faked.
  */
 
 export type StemChatLang = 'fa' | 'en';
@@ -208,6 +208,7 @@ export interface StemChatMessage {
 
 export interface StemChatRunResult {
   ok: boolean;
+  cancelled?: boolean;
   message: string;
   stemNames?: string[];
 }
@@ -422,7 +423,8 @@ function parseAmount(text: string, units: string[]): number | undefined {
 export function parseStemChatCommand(input: string): StemChatCommand {
   const raw = input.trim();
   const lang = stemChatLang(raw);
-  const text = normalizeStemChatText(raw);
+  // Finglish («ye gitar e garm ezafe kon») is understood via word mapping.
+  const text = chatStyleOf(raw) === 'finglish' ? finglishToFa(raw) : normalizeStemChatText(raw);
   const instruments = findInstruments(text);
   const styles = findStyles(text);
   const timing = parseTiming(text);
@@ -726,23 +728,10 @@ export function resolveRegenerate(
   };
 }
 
-export function stemChatHelp(_lang: StemChatLang): string {
-  // UI text is English; Persian commands are still understood (see the
-  // example commands at the end).
-  return [
-    'I am not a general chatbot; I run stem commands. For example:',
-    '• "add warm acoustic guitar"',
-    '• "add drums and bass"',
-    '• "extract the vocals"',
-    '• "turn the guitar down" / "remove the guitar" / "solo the guitar"',
-    '• "make it sadder" or "regenerate" for a new take of the last stem',
-    '• Edit: "delete from 10 to 20", "split here", "pitch the guitar down 2 semitones", "reverse it", "undo"',
-    '• Mix/master (app-side DSP): "auto mix and master", "just master", "bring the vocal forward", "make it louder"',
-    '• FX: "add plate reverb to the vocal", "telephone vocal", "less reverb"',
-    '• Automation: "fade the guitar out at the end", "fade in the vocal at the start", "pan the guitar left to right", "clear guitar automation"',
-    'The engine has 12 instrument classes; santur, tar, piano, etc. use the nearest class with their own name kept in the prompt.',
-    'Persian commands work too — for example: "یه گیتار آکوستیک گرم اضافه کن", "وکال رو جدا کن", "دوباره بساز".',
-  ].join('\n');
+export function stemChatHelp(lang: StemChatLang): string {
+  return lang === 'fa'
+    ? 'راحت حرف بزن؛ مثلاً بگو «یه گیتار گرم اضافه کن»، «وکالم تو موزیک گمه» یا «چی پیشنهاد می‌دی؟» خودم برنامه‌اش رو می‌چینم و با تأیید تو اجراش می‌کنم.'
+    : 'Just talk to me — say “add a warm guitar”, “my vocal gets lost”, or “what do you suggest?” and I will turn it into a plan and run it with your OK.';
 }
 
 export function instrumentDisplayName(instrument: StemChatInstrument, _lang: StemChatLang): string {
@@ -750,4 +739,266 @@ export function instrumentDisplayName(instrument: StemChatInstrument, _lang: Ste
     return `${instrument.promptName.split(',')[0]} (${instrument.labelEn} class)`;
   }
   return instrument.labelEn;
+}
+
+// ---------------------------------------------------------------------------
+// Conversational layer: talk like a producer, execute deterministically.
+// ---------------------------------------------------------------------------
+
+export type ChatStyle = 'fa' | 'finglish' | 'en';
+
+export interface StudioChatContext {
+  trackTitle: string;
+  hasAudio: boolean;
+  durationSec: number;
+  bpm: number;
+  keyScale: string;
+  laneNames: string[];
+  realLaneCount: number;
+  selectedLaneName?: string;
+  backendStatus: string;
+  modelId: string;
+  /** Last executed/parsed command, for follow-ups like «همونو کمتر کن». */
+  lastCommand?: StemChatCommand | null;
+}
+
+export interface StudioChatReply {
+  style: ChatStyle;
+  text: string;
+  /** Concrete plan awaiting one-tap confirmation. */
+  plan?: StemChatCommand;
+  planLabel?: string;
+}
+
+const FINGLISH_WORDS: Record<string, string> = {
+  salam: 'سلام', khobi: 'خوبی', khoobi: 'خوبی', chetori: 'چطوری', merci: 'مرسی',
+  mamnoon: 'ممنون', ghamgin: 'غمگین', ghamgintar: 'غمگین تر', mikham: 'میخوام',
+  mikhay: 'میخوای', vocalam: 'وکالم', vokalam: 'وکالم', vocal: 'وکال', vokal: 'وکال',
+  gom: 'گم', pishnahad: 'پیشنهاد', midi: 'میدی', hamuno: 'همونو', hamon: 'همون',
+  kamtar: 'کمتر', bishtar: 'بیشتر', dobare: 'دوباره', vali: 'ولی', garmtar: 'گرم تر',
+  garm: 'گرم', bezan: 'بزن', ezafe: 'اضافه', kon: 'کن', kone: 'کنه', ro: 'رو',
+  guitar: 'گیتار', gitar: 'گیتار', ahang: 'آهنگ', ahango: 'آهنگ رو', music: 'موزیک',
+  mozic: 'موزیک', chie: 'چیه', chi: 'چی', keye: 'گام', game: 'گام', tempo: 'تمپو',
+  chand: 'چند', lane: 'لاین', stem: 'استم', backend: 'بک اند', model: 'مدل',
+  khoshhal: 'خوشحال', shad: 'شاد', shadtar: 'شاد تر', energy: 'انرژی', porenergy: 'پرانرژی',
+  khaste: 'خسته', delam: 'دلم', hes: 'حس', hesse: 'حس', jolo: 'جلو', jolotar: 'جلوتر',
+  bolandtar: 'بلندتر', arum: 'آروم', arumtar: 'آروم تر', tond: 'تند', tondtar: 'تندتر',
+  kharab: 'خراب', nemishnava: 'نمیشنوم', nemishnavam: 'نمیشنوم', seda: 'صدا',
+  sedash: 'صداش', kam: 'کم', ziad: 'زیاد', ye: 'یه', yek: 'یک', be: 'به', ba: 'با',
+  in: 'این', on: 'اون', chera: 'چرا', koja: 'کجا', vaghti: 'وقتی', mishe: 'میشه',
+  nemishe: 'نمیشه', mitoni: 'میتونی', mituni: 'میتونی', bokon: 'بکن', bede: 'بده',
+  begir: 'بگیر', besaz: 'بساز', joda: 'جدا', harmoni: 'هارمونی', autotune: 'اتوتیون',
+  mix: 'میکس', master: 'مستر', reverb: 'ریورب', delay: 'دیلی', echo: 'اکو',
+  drums: 'درامز', bass: 'بیس', piano: 'پیانو', strings: 'زهی', synth: 'سینث',
+  santur: 'سنتور', tar: 'تار',
+};
+
+export function chatStyleOf(input: string): ChatStyle {
+  if (/[\u0600-\u06FF]/.test(input)) return 'fa';
+  const words = normalizeStemChatText(input).split(/[^a-z]+/).filter(Boolean);
+  const hits = words.filter((w) => w in FINGLISH_WORDS).length;
+  return hits >= 1 && hits >= Math.ceil(words.length / 3) ? 'finglish' : 'en';
+}
+
+/** Map Finglish words to Persian so the deterministic parser understands. */
+export function finglishToFa(input: string): string {
+  return normalizeStemChatText(input)
+    .split(' ')
+    .map((w) => FINGLISH_WORDS[w] || w)
+    .join(' ');
+}
+
+function pick(style: ChatStyle, fa: string, finglish: string, en: string): string {
+  return style === 'fa' ? fa : style === 'finglish' ? finglish : en;
+}
+
+function lastInstruments(ctx: StudioChatContext): StemChatInstrument[] {
+  const cmd = ctx.lastCommand as { instruments?: StemChatInstrument[] } | null | undefined;
+  return cmd?.instruments || [];
+}
+
+/**
+ * Handle conversation that is not a direct command: greetings, questions
+ * about the song, vague wishes (→ concrete plan), follow-ups, suggestions.
+ * Returns null when the input should go to the deterministic parser.
+ */
+export function converseStudioChat(
+  input: string,
+  ctx: StudioChatContext
+): StudioChatReply | null {
+  const style = chatStyleOf(input);
+  const rawText = normalizeStemChatText(input);
+  const text = style === 'finglish' ? finglishToFa(input) : rawText;
+  const hasFa = (phrases: string[]) => phrases.some((p) => text.includes(normalizeStemChatText(p)));
+  const hasEn = (phrases: string[]) => phrases.some((p) => rawText.includes(p));
+  const reply = (fa: string, finglish: string, en: string, extra?: Partial<StudioChatReply>): StudioChatReply => ({
+    style, text: pick(style, fa, finglish, en), ...extra,
+  });
+
+  // Greetings / small talk — warm and brief, in the user's own style.
+  if (/^(سلام|درود|هی|hello|hi|hey|salam)\b/.test(text) || hasFa(['سلام', 'خوبی', 'چطوری']) || hasEn(['how are you', 'hello', 'hey there'])) {
+    const lanes = ctx.laneNames.length;
+    return reply(
+      `سلام! خوبم، مرسی. روی «${ctx.trackTitle}» هستیم${lanes ? ` با ${lanes} لاین` : ''}. بگو چی تو ذهنته تا با هم درستش کنیم.`,
+      `Salam! Khobam merci. Roye "${ctx.trackTitle}" hastim${lanes ? ` ba ${lanes} lane` : ''}. Bego chi to zehnate ta ba ham dorostesh konim.`,
+      `Hey! Good, thanks. We're on “${ctx.trackTitle}”${lanes ? ` with ${lanes} lanes` : ''}. Tell me what's in your head and we'll shape it together.`
+    );
+  }
+  if (hasFa(['مرسی', 'ممنون', 'دمت گرم']) || hasEn(['thank you', 'thanks'])) {
+    return reply('قابل نداشت! هر وقت خواستی ادامه می‌دیم.', 'Ghabel nadasht! Har vaght khasti edame midim.', 'Anytime! We can keep going whenever you like.');
+  }
+  if (hasFa(['خسته ام', 'خسته‌ام', 'حالم بده']) || hasEn(['i am tired', "i'm tired", 'feeling down'])) {
+    return reply('می‌فهمم. یه قدم کوچیک برداریم؟ مثلاً فقط وکال رو جلو بیارم و بشنوی، بقیه‌اش بمونه برای بعد.',
+      'Mifahmam. Ye ghadam kochik bardarim? Masalan faghat vocal ro jolo biaram va beshnavi, baghiash bemone baraye bad.',
+      'I get it. One small step? I can just bring the vocal forward so you can hear it, and leave the rest for later.',
+      { plan: { kind: 'mix', action: 'vocal_front', raw: input, lang: 'fa' }, planLabel: pick(style, 'وکال رو جلو بیار', 'Vocal ro jolo biar', 'Bring the vocal forward') });
+  }
+
+  // Questions about the song/project — answered from real state.
+  const asksQuestion = /[?؟]/.test(input) || hasFa(['چیه', 'چنده', 'چقدر', 'کدوم', 'چی داریم']) || hasEn(['what is', "what's", 'how many', 'which']);
+  if (asksQuestion && (hasFa(['گام', 'تمپو', 'ضرب']) || hasEn(['key', 'bpm', 'tempo']))) {
+    return reply(`این آهنگ ${ctx.bpm} ضربه و گامش ${ctx.keyScale} ثبت شده. اگر نقشه‌ی آهنگ رو تحلیل کرده باشی، همان مبنای تیون و هارمونیه.`,
+      `In ahang ${ctx.bpm} zarbe va gamesh ${ctx.keyScale} sabt shode.`,
+      `This song is ${ctx.bpm} BPM in ${ctx.keyScale}. If you've analyzed the song map, that's what tune and harmonies follow.`);
+  }
+  if (asksQuestion && (hasFa(['لاین', 'استم', 'چی داریم', 'چه لاین']) || hasEn(['lanes', 'stems', 'what do we have']))) {
+    const list = ctx.laneNames.length ? ctx.laneNames.join('، ') : '';
+    return reply(
+      ctx.laneNames.length ? `الان این لاین‌ها رو داریم: ${list}. ${ctx.realLaneCount} تاش صدای واقعی داره.` : 'هنوز لاینی نداریم. یه فایل وارد کن یا بگو چی اضافه کنم تا شروع کنیم.',
+      ctx.laneNames.length ? `Alan in lane ha ro darim: ${ctx.laneNames.join(', ')}.` : 'Hanoz lanei nadarim. Ye file vared kon ya bego chi ezafe konam.',
+      ctx.laneNames.length ? `Right now we have: ${ctx.laneNames.join(', ')}. ${ctx.realLaneCount} of them have real audio.` : 'No lanes yet. Import a file or tell me what to add and we start.');
+  }
+  if (asksQuestion && (hasFa(['بک اند', 'بک‌اند', 'مدل', 'موتور', 'روشنه']) || hasEn(['backend', 'model', 'engine', 'running']))) {
+    return reply(`موتور ${ctx.backendStatus === 'connected' ? 'روشن و وصله' : `الان ${ctx.backendStatus}ه`} و مدل فعال ${ctx.modelId} هست.`,
+      `Motor ${ctx.backendStatus === 'connected' ? 'roshan va vasle' : `alan ${ctx.backendStatus} e`} va model e faal ${ctx.modelId} e.`,
+      `The engine is ${ctx.backendStatus} and the active model is ${ctx.modelId}.`);
+  }
+  if (asksQuestion && (hasFa(['این آهنگ', 'آهنگ چیه', 'اسم آهنگ']) || hasEn(['this song', 'track name', 'song title']))) {
+    return reply(`«${ctx.trackTitle}»${ctx.durationSec ? `، حدود ${Math.round(ctx.durationSec)} ثانیه` : ''}، ${ctx.bpm} ضرب، گام ${ctx.keyScale}.`,
+      `"${ctx.trackTitle}"${ctx.durationSec ? `, hodud ${Math.round(ctx.durationSec)} saniye` : ''}, ${ctx.bpm} zarb, gam ${ctx.keyScale}.`,
+      `“${ctx.trackTitle}”${ctx.durationSec ? `, about ${Math.round(ctx.durationSec)} seconds` : ''}, ${ctx.bpm} BPM, key ${ctx.keyScale}.`);
+  }
+
+  // Follow-ups using context.
+  const followLess = hasFa(['همونو کمتر', 'همون رو کمتر', 'کمترش کن', 'یه کم کمتر']) || hasEn(['less of that', 'turn that down', 'a bit less']);
+  const followMore = hasFa(['همونو بیشتر', 'همون رو بیشتر', 'بیشترش کن', 'یه کم بیشتر']) || hasEn(['more of that', 'turn that up', 'a bit more']);
+  if (followLess || followMore) {
+    const instruments = lastInstruments(ctx);
+    const last = ctx.lastCommand;
+    if (last?.kind === 'fx') {
+      const plan: StemChatCommand = { kind: 'fx', action: followLess ? 'reverb_less' : 'reverb_more', instruments, raw: input, lang: 'fa' };
+      return reply(followLess ? 'حله، فضا رو کمتر می‌کنم تا صدا خشک‌تر و جلوتر بشینه.' : 'حله، فضا رو بیشتر می‌کنم تا صدا بازتر بشه.',
+        followLess ? 'Hale, faza ro kamtar mikonam.' : 'Hale, faza ro bishtar mikonam.',
+        followLess ? 'Got it — less space, drier and closer.' : 'Got it — more space, wider sound.',
+        { plan, planLabel: pick(style, followLess ? 'ریورب کمتر' : 'ریورب بیشتر', followLess ? 'Reverb kamtar' : 'Reverb bishtar', followLess ? 'Less reverb' : 'More reverb') });
+    }
+    if (last?.kind === 'autotune') {
+      const plan: StemChatCommand = { kind: 'autotune', action: followLess ? 'softer' : 'harder', instruments, raw: input, lang: 'fa' };
+      return reply(followLess ? 'باشه، تیون رو طبیعی‌تر می‌کنم.' : 'باشه، تیون رو سخت‌تر و مشخص‌تر می‌کنم.',
+        followLess ? 'Bashe, tune ro tabii tar mikonam.' : 'Bashe, tune ro sakht tar mikonam.',
+        followLess ? 'Okay, more natural tuning.' : 'Okay, harder, more obvious tuning.',
+        { plan, planLabel: pick(style, followLess ? 'تیون نرم‌تر' : 'تیون سخت‌تر', followLess ? 'Tune narmtar' : 'Tune sakhttar', followLess ? 'Softer tune' : 'Harder tune') });
+    }
+    if (instruments.length) {
+      const plan: StemChatCommand = { kind: 'mixer', action: followLess ? 'gain_down' : 'gain_up', instruments, amount: 0.12, raw: input, lang: 'fa' };
+      const name = instruments[0].labelEn;
+      return reply(followLess ? `حله، ${name} رو یه کم می‌خوابونم.` : `حله، ${name} رو یه کم جلو میارم.`,
+        followLess ? `Hale, ${name} ro ye kam mikhabunam.` : `Hale, ${name} ro ye kam jolo miyaram.`,
+        followLess ? `Got it, easing the ${name} down a bit.` : `Got it, bringing the ${name} up a bit.`,
+        { plan, planLabel: pick(style, followLess ? 'کمترش کن' : 'بیشترش کن', followLess ? 'Kamtaresh kon' : 'Bishtaresh kon', followLess ? 'Turn it down' : 'Turn it up') });
+    }
+    return reply('همون چی رو کمتر کنم؟ اسم لاین رو بگو، مثلاً «گیتار رو کمتر کن».',
+      'Hamon chi ro kamtar konam? Esme lane ro bego, masalan "guitar ro kamtar kon".',
+      'Less of what, exactly? Name the lane, like “turn the guitar down”.');
+  }
+  if ((hasFa(['دوباره ولی', 'دوباره اما']) || hasEn(['again but'])) && ctx.lastCommand?.kind === 'gpu') {
+    const styles = findStyles(text);
+    const plan = resolveRegenerate(
+      { kind: 'regenerate', instruments: [], stylePrompt: styles.prompts.join(', '), styleLabels: styles.labels, raw: input, lang: 'fa' },
+      ctx.lastCommand
+    );
+    if (plan) {
+      return reply('باشه، یه برداشت تازه می‌سازم با همان حس تازه‌ای که گفتی؛ قبلی هم می‌مونه تا مقایسه کنی.',
+        'Bashe, ye bardasht e taze misazam; ghabli ham mimune ta moghayese koni.',
+        'Okay, a fresh take with that new feel; the previous one stays for comparison.',
+        { plan, planLabel: pick(style, 'برداشت تازه بساز', 'Bardasht e taze besaz', 'Make a fresh take') });
+    }
+  }
+
+  // Vague wishes → concrete plan.
+  if (hasFa(['وکالم تو موزیک گم', 'وکال گم', 'وکالم گم', 'صدام گم', 'وکال شنیده نمیشه', 'وکالم شنیده']) ||
+      hasEn(['vocal gets lost', 'vocal is lost', "can't hear the vocal", 'vocals buried', 'vocal buried'])) {
+    return reply('آهان، وکال زیر موزیک دفن شده. برنامه‌ام اینه: اول وکال رو جلو میارم و جای فرکانسی‌اش رو باز می‌کنم؛ اگر باز هم ننشست، «به خورد موزیک بده» رو می‌زنیم تا روی بیت و آکورد قفل بشه.',
+      'Ahan, vocal zir e music dafn shode. Aval vocal ro jolo miyaram va jasho baz mikonam; age baz neshast, fit esh mikonim.',
+      'Ah, the vocal is buried under the music. My plan: bring it forward and carve its space first; if it still does not sit, we fit it to the beat and chords.',
+      { plan: { kind: 'mix', action: 'vocal_front', raw: input, lang: 'fa' }, planLabel: pick(style, 'وکال رو جلو بیار', 'Vocal ro jolo biar', 'Bring the vocal forward') });
+  }
+  const sadder = hasFa(['غمگین تر', 'غمگین‌تر', 'حس غمگین', 'غمگین میخوام', 'دلم گرفته']) || hasEn(['sadder', 'more sad', 'melancholic', 'emotional']);
+  const happier = hasFa(['شاد تر', 'شاد‌تر', 'حس شاد', 'پرانرژی تر', 'انرژی بیشتر']) || hasEn(['happier', 'more energy', 'uplifting']);
+  if (sadder || happier) {
+    const mood = sadder ? 'sad, melancholic' : 'happy, uplifting, energetic';
+    if (ctx.lastCommand?.kind === 'gpu') {
+      const plan = resolveRegenerate(
+        { kind: 'regenerate', instruments: [], stylePrompt: mood, styleLabels: [sadder ? 'Sad' : 'Happy'], raw: input, lang: 'fa' },
+        ctx.lastCommand
+      );
+      if (plan) return reply(sadder ? 'می‌فهمم؛ همان لاین رو غمگین‌تر دوباره می‌سازم و قبلی رو نگه می‌دارم.' : 'حله؛ همان لاین رو شادتر و پرانرژی‌تر دوباره می‌سازم.',
+        sadder ? 'Mifahmam; hamon lane ro ghamgintar dobare misazam.' : 'Hale; hamon lane ro shadtar dobare misazam.',
+        sadder ? 'I hear you — rebuilding that lane sadder, keeping the old take.' : 'Got it — rebuilding that lane happier and more energetic.',
+        { plan, planLabel: pick(style, sadder ? 'غمگین‌ترش کن' : 'شادترش کن', sadder ? 'Ghamgintaresh kon' : 'Shadtaresh kon', sadder ? 'Make it sadder' : 'Make it happier') });
+    }
+    const instrument: StemChatInstrument = sadder
+      ? { trackClass: 'strings', promptName: 'sad emotional string section', labelFa: 'Strings', labelEn: 'Strings', mapped: false }
+      : { trackClass: 'synth', promptName: 'bright uplifting synth', labelFa: 'Synth', labelEn: 'Synth', mapped: false };
+    const plan: StemChatCommand = {
+      kind: 'gpu', task: 'lego', instruments: [instrument],
+      stylePrompt: buildStylePrompt([instrument], [mood]), styleLabels: [sadder ? 'Sad' : 'Happy'],
+      timingNote: false, regenerate: false, raw: input, lang: 'fa',
+    };
+    return reply(sadder ? 'برای حس غمگین، یه لایه‌ی زهی احساسی روی آهنگ می‌نشونم؛ معمولاً همان جاییه که دل آدم می‌لرزه.' : 'برای حس شادتر، یه سینث روشن و پرانرژی اضافه می‌کنم تا آهنگ بلند بشه.',
+      sadder ? 'Baraye hes e ghamgin, ye laye zehi ehsasi mizunam.' : 'Baraye hes e shadtar, ye synth e roshan ezafe mikonam.',
+      sadder ? 'For a sadder feel, I will lay emotional strings over the song.' : 'For a happier feel, I will add a bright, energetic synth.',
+      { plan, planLabel: pick(style, sadder ? 'زهی غمگین اضافه کن' : 'سینث شاد اضافه کن', sadder ? 'Zehi ghamgin ezafe kon' : 'Synth shad ezafe kon', sadder ? 'Add sad strings' : 'Add bright synth') });
+  }
+  if (hasFa(['پیشنهاد', 'چی کار کنم', 'چیکار کنم', 'نظرت چیه', 'به نظرت']) || hasEn(['suggest', 'what do you think', 'any ideas', 'what next'])) {
+    if (!ctx.hasAudio) {
+      return reply('اول یه موزیک بیاریم تو استودیو؛ فایل وارد کن یا از ساخت، آهنگ بساز. بعد من نقشه‌اش رو درمیارم و وکال رو روش می‌نشونم.',
+        'Aval ye music biarim to studio; file vared kon ya ahang besaz.',
+        'First let us get music into the studio — import a file or generate a song. Then I map it and seat the vocal on it.');
+    }
+    if (ctx.realLaneCount === 0) {
+      const plan: StemChatCommand = {
+        kind: 'gpu', task: 'extract',
+        instruments: [{ trackClass: 'vocals', promptName: 'lead vocals', labelFa: 'Vocals', labelEn: 'Vocals', mapped: false }],
+        stylePrompt: 'isolated lead vocals stem, clean separation', styleLabels: [],
+        timingNote: false, regenerate: false, raw: input, lang: 'fa',
+      };
+      return reply('پیشنهادم اینه اول وکال رو جدا کنیم تا دستمون روی صدا باز بشه؛ بعد تیون و میکسش می‌کنیم.',
+        'Pishnahadam ine aval vocal ro joda konim ta dastemun baz beshe.',
+        'My suggestion: extract the vocal first so we have full control, then tune and mix it.',
+        { plan, planLabel: pick(style, 'وکال رو جدا کن', 'Vocal ro joda kon', 'Extract the vocal') });
+    }
+    return reply('به نظرم قدم بعدی میکس خودکاره تا همه‌ی لاین‌ها سر جاشون بشینن؛ بعدش هر جا حسش درست نبود با هم دست می‌بریم.',
+      'Be nazaram ghadam e badi mix e khodkare ta hame lane ha sar e jashun beshinan.',
+      'Next step in my book: auto mix so every lane sits in place, then we tweak by ear.',
+      { plan: { kind: 'mix', action: 'auto_mix', raw: input, lang: 'fa' }, planLabel: pick(style, 'میکس خودکار بزن', 'Mix e khodkar bezan', 'Run auto mix') });
+  }
+  if (hasFa(['نمی دونم', 'نمیدونم', 'گیجم', 'از کجا شروع']) || hasEn(["don't know", 'not sure', 'where do i start'])) {
+    return reply('اشکالی نداره، با هم قدم‌به‌قدم می‌ریم. بگو الان چی بیشتر اذیتت می‌کنه: وکال، ریتم، یا حس کلی آهنگ؟',
+      'Eshkali nadare, ba ham ghadam be ghadam mirim. Bego alan chi bishtar aziyatet mikone: vocal, ritm, ya hes e koli?',
+      'No worries, step by step together. What bothers you most right now: the vocal, the rhythm, or the overall feel?');
+  }
+  return null;
+}
+
+/** Warm fallback for anything unrecognized — never a command-list dump. */
+export function studioChatFallback(input: string, ctx: StudioChatContext): StudioChatReply {
+  const style = chatStyleOf(input);
+  return {
+    style,
+    text: pick(style,
+      `این رو دقیق نگرفتم، ولی ولش نمی‌کنم. روی «${ctx.trackTitle}» هستیم؛ بگو نتیجه‌ای که می‌خوای چیه — مثلاً «وکالم گمه»، «یه حس غمگین‌تر می‌خوام» یا «گیتار اضافه کن» — برنامه‌اش رو می‌چینم.`,
+      `In ro daghigh nagereftam, vali velesh nemikonam. Bego natijei ke mikhay chie — masalan "vocalam gome" ya "ye hes e ghamgintar mikham".`,
+      `I did not quite catch that, but I will not drop it. Tell me the result you want — “my vocal gets lost”, “a sadder feel”, “add guitar” — and I will plan it.`),
+  };
 }

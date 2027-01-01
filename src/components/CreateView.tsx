@@ -58,6 +58,9 @@ interface CreateViewProps {
   onSeek: (seconds: number) => void;
   onToggleLike: (trackId: string) => void;
   onGenerate: () => void;
+  onCancelJob?: () => void;
+  waveformStatus?: { state: 'loading' | 'error'; message?: string };
+  onRetryWaveform?: () => void;
   onFormatLyrics: () => Promise<void>;
   onRandomSample: () => Promise<void>;
   onDownloadWav: (track: StudioTrack) => Promise<void>;
@@ -111,6 +114,9 @@ export const CreateView: React.FC<CreateViewProps> = ({
   onSeek,
   onToggleLike,
   onGenerate,
+  onCancelJob,
+  waveformStatus,
+  onRetryWaveform,
   onFormatLyrics,
   onRandomSample,
   onDownloadWav,
@@ -1079,6 +1085,15 @@ export const CreateView: React.FC<CreateViewProps> = ({
                 </>
               )}
             </button>
+            {isBusy && onCancelJob && (
+              <button
+                type="button"
+                onClick={onCancelJob}
+                className="w-full py-2 rounded-md text-xs font-semibold bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/40 text-[#FFD7D9] transition-colors"
+              >
+                Cancel — I changed my mind
+              </button>
+            )}
             <p className="text-center text-[11px] text-[#7E7E87]">
               {apiConnected
                 ? `Live API · ${params.inferenceSteps} steps · ${params.batchSize} take${params.batchSize > 1 ? 's' : ''}`
@@ -1139,7 +1154,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.1] hover:bg-white/[0.16] text-[#F4F4F5] border border-white/18 transition-colors whitespace-nowrap"
             >
               <Layers className="w-3.5 h-3.5" />
-              Open in Stems
+              Open in Studio
             </button>
             <button
               type="button"
@@ -1168,6 +1183,20 @@ export const CreateView: React.FC<CreateViewProps> = ({
         </div>
 
         <div className="w-full min-w-0 overflow-hidden rounded-lg bg-[#09090A]/60 px-2 py-2 border border-white/[0.05]">
+          {waveformStatus?.state === 'loading' && !activeTrack.waveform.length && (
+            <div className="text-xs text-[#A1A1AA] pb-1">Decoding waveform from the real audio…</div>
+          )}
+          {waveformStatus?.state === 'error' && !activeTrack.waveform.length && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[#FFD7D9] pb-1" role="alert">
+              <span>Waveform failed: {waveformStatus.message}</span>
+              {onRetryWaveform && (
+                <button type="button" onClick={onRetryWaveform}
+                  className="px-2.5 py-1 rounded-md bg-white/[0.1] border border-white/25 text-white font-semibold">
+                  Retry waveform
+                </button>
+              )}
+            </div>
+          )}
           <WaveformBar
             peaks={activeTrack.waveform}
             progress={activeProgress}

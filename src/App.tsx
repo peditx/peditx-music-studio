@@ -8,12 +8,12 @@ import {
   Layers,
   Library,
   Menu,
-  Mic,
   Pause,
   Play,
   Repeat,
   Save,
   Shuffle,
+  Square,
   SkipBack,
   SkipForward,
   Sparkles,
@@ -114,6 +114,7 @@ import type {
   StemTrack,
   StudioTrack,
   SynthEffects,
+  StudioDockTab,
   ViewRoute,
 } from './types/studio';
 import { CreateView } from './components/CreateView';
@@ -221,11 +222,21 @@ const EMPTY_TRACK: StudioTrack = {
 export default function App() {
   const saved = useMemo(() => loadSavedState(), []);
 
-  const [route, setRoute] = useState<ViewRoute>(() => {
+  const [studioDockTab, setStudioDockTab] = useState<StudioDockTab>(() =>
+    new URLSearchParams(window.location.search).get('view') === 'vocal' ? 'vocal' : 'chat'
+  );
+  const [route, setRouteState] = useState<ViewRoute>(() => {
     const v = new URLSearchParams(window.location.search).get('view');
-    const valid: ViewRoute[] = ['create', 'vocal', 'stems', 'lyrics', 'models', 'library', 'likes', 'training', 'setup'];
+    // Legacy Stems/Vocal routes open inside the one unified Studio.
+    if (v === 'stems' || v === 'vocal') return 'studio';
+    const valid: ViewRoute[] = ['create', 'studio', 'lyrics', 'models', 'library', 'likes', 'training', 'setup'];
     return valid.includes(v as ViewRoute) ? (v as ViewRoute) : 'create';
   });
+  const setRoute = useCallback((next: ViewRoute) => {
+    if (next === 'vocal') { setStudioDockTab('vocal'); setRouteState('studio'); return; }
+    if (next === 'stems') { setRouteState('studio'); return; }
+    setRouteState(next);
+  }, []);
   const [modelsSection, setModelsSection] = useState<SettingsSection>('all');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -363,6 +374,9 @@ export default function App() {
   const [metronome, setMetronome] = useState(false);
   const [mutedMaster, setMutedMaster] = useState(false);
   const [activeJob, setActiveJob] = useState<ActiveJob | null>(null);
+  const cancelledJobsRef = useRef<Set<string>>(new Set());
+  const activeJobRef = useRef<ActiveJob | null>(null);
+  activeJobRef.current = activeJob;
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const activeTrackIdRef = useRef(activeTrackId);
@@ -607,20 +621,33 @@ export default function App() {
 
   // Real stems only play in Stems Studio; elsewhere the full mix plays.
   useEffect(() => {
-    audioEngine.setStemMode(route === 'stems' || route === 'vocal');
+    audioEngine.setStemMode(route === 'studio');
   }, [route]);
 
-  // Decode real waveform peaks for the active track once its audio exists.
+  // Decode real waveform peaks for the active track. Failure is VISIBLE
+  // (loading -> peaks, or explicit error + retry), never silent empty:
+  // previously a failed fetch/decode left a flat line forever with no retry.
+  const [waveformStatus, setWaveformStatus] = useState<
+    Record<string, { state: 'loading' | 'error'; message?: string }>
+  >({});
+  const [waveformRetry, setWaveformRetry] = useState(0);
   useEffect(() => {
     const track = activeTrack;
-    if (!track.audioUrl || track.waveformReal) return;
+    if (!track.audioUrl || (track.waveformReal && track.waveform.length)) return;
     let alive = true;
+    setWaveformStatus((prev) => ({ ...prev, [track.id]: { state: 'loading' } }));
     void (async () => {
-      const bytes = await audioEngine.fetchAudioBytes(track.audioUrl as string);
-      if (!alive || !bytes) return;
       try {
-        const { peaks, duration } = await decodePeaks(bytes);
-        if (!alive || !peaks.length) return;
+        const bytes = await audioEngine.fetchAudioBytes(track.audioUrl as string);
+        if (!alive) return;
+        if (!bytes) {
+          throw new Error('Could not fetch the audio bytes (backend stopped or file missing).');
+        }
+        const { peaks, duration } = await decodePeaks(bytes, 512);
+        if (!alive) return;
+        if (!peaks.length || !peaks.some((x) => x > 0)) {
+          throw new Error('Decoded audio produced no waveform peaks (silent or empty file).');
+        }
         setTracks((prev) =>
           prev.map((t) =>
             t.id === track.id
@@ -628,15 +655,27 @@ export default function App() {
               : t
           )
         );
-      } catch {
-        // Undecodable audio: waveform stays flat, playback error will surface.
+        setWaveformStatus((prev) => {
+          const next = { ...prev };
+          delete next[track.id];
+          return next;
+        });
+      } catch (err) {
+        if (!alive) return;
+        setWaveformStatus((prev) => ({
+          ...prev,
+          [track.id]: {
+            state: 'error',
+            message: err instanceof Error ? err.message : String(err),
+          },
+        }));
       }
     })();
     return () => {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTrack.id, activeTrack.audioUrl, activeTrack.waveformReal]);
+  }, [activeTrack.id, activeTrack.audioUrl, activeTrack.waveformReal, activeTrack.waveform.length, waveformRetry]);
 
   useEffect(() => {
     audioEngine.setRepeat(repeat);
@@ -695,6 +734,57 @@ export default function App() {
     setIsPlaying(false);
     setCurrentTime(0);
   }, []);
+
+  /** Cancel the running GPU job: stop waiting now, discard any late result.
+   *  The engine API has no cancel endpoint, so the backend may finish the
+   *  render in the background — its result is never landed in the UI. */
+  const handleCancelActiveJob = useCallback(() => {
+    const job = activeJobRef.current;
+    if (!job) return;
+    cancelledJobsRef.current.add(job.id);
+    setActiveJob(null);
+    notify('Cancelled. The engine may finish in the background; its result will be discarded.');
+  }, [notify]);
+
+  const jobCancelled = useCallback(
+    (jobId: string) => cancelledJobsRef.current.has(jobId),
+    []
+  );
+  const throwIfCancelled = useCallback(
+    (jobId: string) => {
+      if (cancelledJobsRef.current.has(jobId)) {
+        throw new Error('__cancelled__');
+      }
+    },
+    []
+  );
+  /** Interruptible sleep so Cancel frees the UI immediately. */
+  const sleepUnlessCancelled = useCallback(async (jobId: string, ms: number) => {
+    const step = 150;
+    for (let waited = 0; waited < ms; waited += step) {
+      throwIfCancelled(jobId);
+      await new Promise((r) => window.setTimeout(r, Math.min(step, ms - waited)));
+    }
+    throwIfCancelled(jobId);
+  }, [throwIfCancelled]);
+
+  // Transport keys: Space = play/pause, Ctrl+. = stop. Ignored while typing.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
+      if (typing) return;
+      if (e.code === 'Space' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        handleTogglePlay();
+      } else if ((e.ctrlKey || e.metaKey) && e.key === '.') {
+        e.preventDefault();
+        handleStop();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleTogglePlay, handleStop]);
 
   const handleSeek = useCallback((seconds: number) => {
     audioEngine.seek(seconds);
@@ -1129,7 +1219,7 @@ export default function App() {
   // launch and whenever Stems Studio opens, so gating never uses a stale
   // "disconnected" while the service is actually running.
   useEffect(() => {
-    if (route !== 'stems' && route !== 'create') return;
+    if (route !== 'studio' && route !== 'create') return;
     let alive = true;
     void checkAceHealth(apiConfig).then((res) => {
       if (!alive) return;
@@ -1311,7 +1401,7 @@ export default function App() {
         const maxAttempts = Math.min(600, Math.max(120, Math.ceil(params.duration / 2)));
         while (!done && attempts < maxAttempts) {
           attempts += 1;
-          await new Promise((r) => window.setTimeout(r, 1500));
+          await sleepUnlessCancelled(jobId, 1500);
           const stats = await getAceStats(apiConfig);
           setActiveJob((prev) =>
             prev
@@ -1331,6 +1421,7 @@ export default function App() {
             throw new Error(item.error || 'ACE-Step generation task failed.');
           }
           if (item.status === 1) {
+            throwIfCancelled(jobId);
             done = true;
             const parsed =
               typeof item.result === 'string'
@@ -1442,6 +1533,7 @@ export default function App() {
         }
         throw new Error('Timed out waiting for ACE-Step API response.');
       } catch (err) {
+        if (jobCancelled(jobId)) return; // user cancelled; UI already freed
         setActiveJob(null);
         notify(err instanceof Error ? err.message : 'ACE-Step API request failed.');
         return;
@@ -1452,7 +1544,7 @@ export default function App() {
     setActiveJob(null);
     setRoute('setup');
     notify('Local ACE-Step engine is not running. Start it from Setup & Control.');
-  }, [songTitle, params, apiConfig, activeModel, activeLmModel.id, activeTrack, vramGb, notify, chordProgression]);
+  }, [songTitle, params, apiConfig, activeModel, activeLmModel.id, activeTrack, vramGb, notify, chordProgression, sleepUnlessCancelled, throwIfCancelled, jobCancelled]);
 
   /**
    * Run a confirmed Stem Chat GPU command in place (no trip to Create).
@@ -1566,7 +1658,7 @@ export default function App() {
 
         const maxAttempts = Math.min(600, Math.max(160, Math.ceil(effectiveParams.duration / 2)));
         for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-          await new Promise((r) => window.setTimeout(r, 1500));
+          await sleepUnlessCancelled(jobId, 1500);
           const stats = await getAceStats(apiConfig).catch(() => null);
           if (stats && attempt % 4 === 0) {
             onProgress(`Generating on the GPU… queue: ${stats.queue_size}`);
@@ -1578,6 +1670,7 @@ export default function App() {
             throw new Error(item.error || 'ACE-Step generation task failed.');
           }
           if (item.status !== 1) continue;
+          throwIfCancelled(jobId);
 
           const parsed =
             typeof item.result === 'string'
@@ -1603,7 +1696,7 @@ export default function App() {
             let peaks: number[] = [];
             try {
               const stemBytes = await audioEngine.fetchAudioBytes(audioUrl);
-              if (stemBytes) peaks = (await decodePeaks(stemBytes, 96)).peaks;
+              if (stemBytes) peaks = (await decodePeaks(stemBytes, 512)).peaks;
             } catch {
               // Flat waveform until real peaks can be decoded; never invented.
             }
@@ -1673,13 +1766,16 @@ export default function App() {
         }
         throw new Error('Timed out waiting for ACE-Step API response.');
       } catch (err) {
+        if (jobCancelled(jobId)) {
+          return { ok: false, cancelled: true, message: 'Cancelled — nothing was added. The engine may finish in the background; its result is discarded.' };
+        }
         setActiveJob(null);
         return fail(
           `Failed: ${err instanceof Error ? err.message : String(err)}`
         );
       }
     },
-    [activeJob, activeTrack, activeModel, apiConfig, params, vramGb, currentTime, chordByTrack, chordProgression]
+    [activeJob, activeTrack, activeModel, apiConfig, params, vramGb, currentTime, chordByTrack, chordProgression, sleepUnlessCancelled, throwIfCancelled, jobCancelled]
   );
 
   const handleSongMapChange = useCallback((map: StudioTrack['songMap']) => {
@@ -2127,8 +2223,7 @@ export default function App() {
 
   const navLinks: { id: ViewRoute; label: string; icon: React.ReactNode }[] = [
     { id: 'create', label: 'Create', icon: <Sparkles className="w-4 h-4" /> },
-    { id: 'vocal', label: 'Vocal Studio', icon: <Mic className="w-4 h-4" /> },
-    { id: 'stems', label: 'Stems Studio', icon: <Layers className="w-4 h-4" /> },
+    { id: 'studio', label: 'Studio', icon: <Layers className="w-4 h-4" /> },
     { id: 'lyrics', label: 'Lyrics Lab', icon: <FileText className="w-4 h-4" /> },
     { id: 'models', label: 'Models', icon: <Cpu className="w-4 h-4" /> },
     { id: 'library', label: 'Library', icon: <Library className="w-4 h-4" /> },
@@ -2291,8 +2386,8 @@ export default function App() {
               <span className="text-xs font-medium text-[#A1A1AA] truncate">
                 {route === 'create'
                   ? 'Session Composer'
-                  : route === 'stems'
-                  ? 'Multitrack Stems Console'
+                  : route === 'studio'
+                  ? 'Studio — Stems · Chat · Vocal'
                   : route === 'lyrics'
                   ? 'Lyrics Arrangement Sheet'
                   : route === 'models'
@@ -2442,6 +2537,8 @@ export default function App() {
                 isPlaying={isPlaying}
                 currentTime={currentTime}
                 activeJob={activeJob}
+                waveformStatus={waveformStatus[activeTrack.id]}
+                onRetryWaveform={() => setWaveformRetry((v) => v + 1)}
                 activeModel={activeModel}
                 activeLmModel={activeLmModel}
                 models={models}
@@ -2456,6 +2553,7 @@ export default function App() {
                 onTogglePlay={handleTogglePlay}
                 onSeek={handleSeek}
                 onToggleLike={handleToggleLike}
+                onCancelJob={handleCancelActiveJob}
                 onGenerate={() => {
                   void handleGenerate();
                 }}
@@ -2472,28 +2570,7 @@ export default function App() {
               />
             )}
 
-            {route === 'vocal' && (
-              <VocalStudioView
-                track={activeTrack}
-                tracks={tracks}
-                onSelectTrack={(t) => { setActiveTrackId(t.id); setCurrentTime(0); }}
-                songMap={activeTrack.songMap}
-                onSongMapChange={handleSongMapChange}
-                onUpdateStems={handleUpdateStems}
-                fxBus={fxBusByTrack[activeTrack.id] || defaultFxBusSettings()}
-                onFxBusChange={(settings) => setFxBusByTrack((prev) => ({ ...prev, [activeTrack.id]: settings }))}
-                master={masterByTrack[activeTrack.id] || defaultMasterSettings()}
-                onMasterChange={(settings) => setMasterByTrack((prev) => ({ ...prev, [activeTrack.id]: settings }))}
-                onImportVocalFile={(f) => handleImportAudioFile(f, true)}
-                onGenerateVocal={handleGenerateVocal}
-                onExportMix={() => void handleExportMix(true)}
-                onNavigate={(route) => setRoute(route)}
-                onNotify={notify}
-                apiStatus={apiConfig.status}
-              />
-            )}
-
-            {route === 'stems' && (
+            {route === 'studio' && (
               <StemsStudioView
                 tracks={tracks}
                 activeTrack={activeTrack}
@@ -2558,6 +2635,33 @@ export default function App() {
                 onImportTrackFile={(f) => void handleImportTrackForStems(f)}
                 baseDownloaded={Boolean(models.find((m) => m.id === 'acestep-v15-base')?.downloaded)}
                 jobRunning={Boolean(activeJob)}
+                onCancelJob={handleCancelActiveJob}
+                dockTab={studioDockTab}
+                onDockTabChange={setStudioDockTab}
+                loop={repeat}
+                onToggleLoop={() => setRepeat((v) => !v)}
+                vocalPanel={(
+<VocalStudioView
+                track={activeTrack}
+                tracks={tracks}
+                onSelectTrack={(t) => { setActiveTrackId(t.id); setCurrentTime(0); }}
+                songMap={activeTrack.songMap}
+                onSongMapChange={handleSongMapChange}
+                onUpdateStems={handleUpdateStems}
+                fxBus={fxBusByTrack[activeTrack.id] || defaultFxBusSettings()}
+                onFxBusChange={(settings) => setFxBusByTrack((prev) => ({ ...prev, [activeTrack.id]: settings }))}
+                master={masterByTrack[activeTrack.id] || defaultMasterSettings()}
+                onMasterChange={(settings) => setMasterByTrack((prev) => ({ ...prev, [activeTrack.id]: settings }))}
+                onImportVocalFile={(f) => handleImportAudioFile(f, true)}
+                onGenerateVocal={handleGenerateVocal}
+                jobRunning={Boolean(activeJob)}
+                onCancelJob={handleCancelActiveJob}
+                onExportMix={() => void handleExportMix(true)}
+                onNavigate={(route) => setRoute(route)}
+                onNotify={notify}
+                apiStatus={apiConfig.status}
+              />
+                )}
                 onNavigate={(route) => setRoute(route)}
                 onSwitchToBase={() => {
                   const base = models.find((m) => m.id === 'acestep-v15-base');
@@ -2767,6 +2871,15 @@ export default function App() {
             ) : (
               <Play className="w-4 h-4 fill-current ml-0.5" />
             )}
+          </button>
+          <button
+            type="button"
+            onClick={handleStop}
+            aria-label="Stop"
+            title="Stop (Ctrl+.)"
+            className="p-1.5 rounded-md text-[#A1A1AA] hover:text-white"
+          >
+            <Square className="w-4 h-4 fill-current" />
           </button>
           <button
             type="button"

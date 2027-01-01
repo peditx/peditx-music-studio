@@ -1,4 +1,5 @@
 import React, { useMemo } from 'react';
+import { downsamplePeaks } from '../lib/waveform';
 
 interface WaveformBarProps {
   peaks: number[];
@@ -33,12 +34,11 @@ export const WaveformBar: React.FC<WaveformBarProps> = ({
   const sampled = useMemo(() => {
     // No real peaks decoded yet: flat line, never invented bars.
     if (!peaks.length) return new Array(safeCount).fill(0);
-    const result: number[] = [];
-    for (let i = 0; i < safeCount; i++) {
-      const idx = Math.min(peaks.length - 1, Math.floor((i / safeCount) * peaks.length));
-      result.push(peaks[idx]);
-    }
-    return result;
+    const pooled = downsamplePeaks(peaks, safeCount);
+    // Upsample short peak lists by holding each real peak, never inventing.
+    return Array.from({ length: safeCount }, (_, i) =>
+      pooled[Math.min(pooled.length - 1, Math.floor((i / safeCount) * pooled.length))] || 0
+    );
   }, [peaks, safeCount]);
 
   const clampedProgress = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
