@@ -243,7 +243,7 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
 
   const train = async (resume: boolean) => {
     if (!active) return;
-    if (!connected) { onNotify('Start the local ACE-Step service first (Setup), with the Base model loaded.'); return; }
+    if (!connected) { onNotify('Engine is activating by itself — watch the status banner, then press Train again.'); return; }
     if (gpuBusy) { onNotify('Music/poster is using the GPU. Training starts only when the GPU is free.'); return; }
     const readiness = datasetReadiness(active.type, active.items);
     if (readiness.level === 'empty') { onNotify(readiness.message); return; }
@@ -492,7 +492,7 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
             </div>
             <p className="text-xs text-white">You are here: <strong>{flow.current.title}</strong> — {flow.current.detail}</p>
             <p className="text-[11px] text-amber-300">Next: {flow.current.nextAction}</p>
-            {!connected && <p className="text-[11px] text-[#94949D]">Engine service is offline. Open Setup and press Prepare / Start service — GPU, models and disk are detected automatically, no Re-detect press needed. You can still create a profile and add data now.</p>}
+            {!connected && <p className="text-[11px] text-[#94949D]">Engine activates by itself here — watch the status banner. If it asks for one Prepare step, that is the only manual step. You can still create a profile and add data now.</p>}
           </div>
         );
       })()}
@@ -958,7 +958,7 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
               </div>
             ) : (
               <div className="flex gap-2">
-                {!connected && <span className="text-[11px] text-amber-300 self-center">Engine offline — open Setup, press Prepare / Start service, then return. Detection is automatic.</span>}
+                {!connected && <span className="text-[11px] text-amber-300 self-center">Engine activating by itself — see the status banner above.</span>}
                 <button type="button" className={btnCls} disabled={busy === 'train' || !connected || !active.items.length} onClick={() => void train(false)}>
                   {busy === 'train' ? 'Preparing…' : active.trained ? 'Retrain profile' : 'Train profile'}
                 </button>

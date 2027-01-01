@@ -878,9 +878,10 @@ export const SetupView: React.FC<SetupViewProps> = ({
           </div>
           <h1 className="font-display text-2xl font-bold text-white mt-1">Setup &amp; Engine Control</h1>
           <p className="text-[13px] text-[#94949D] mt-1 max-w-2xl">
-            Every download, install, and service action happens only when you click it. No model is
-            fetched and no Python process is started automatically. Each action shows its exact
-            command, size, VRAM impact, and can be cancelled.
+            Downloads and installs happen only when you click Prepare — nothing is fetched
+            automatically. Once prepared, the engine service and selected model start by
+            themselves on launch and in each context (Create, Studio, Training). Each action
+            shows its exact command, size, VRAM impact, and can be cancelled.
           </p>
         </div>
         <div className="flex items-center gap-2">

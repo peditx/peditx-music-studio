@@ -1,8 +1,9 @@
 /**
  * Tauri 2 IPC bridge for PeDitX Music Studio.
  *
- * All operations are strictly user-initiated. This module never starts a process,
- * downloads a model, or modifies the machine on import or at app boot.
+ * Downloads/installs are strictly user-initiated (one Prepare step). A
+ * prepared install auto-starts its engine + selected model on launch via
+ * engineAutoStart; this module itself never acts on import.
  */
 
 import type { DiskSpaceInfo } from './diskSpace';
@@ -146,7 +147,7 @@ export async function readAceLogs(limit = 200): Promise<LogEntry[]> {
   return invoke<LogEntry[]>('read_ace_logs', { limit });
 }
 
-/** Execute one explicit, user-triggered action. */
+/** Execute one backend action (user Prepare, or auto-start of a prepared install). */
 export async function runAceCommand(action: AceCommandAction): Promise<ActionResult> {
   const invoke = await getInvoke();
   if (!invoke) {

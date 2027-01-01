@@ -137,7 +137,7 @@ export const CreateView: React.FC<CreateViewProps> = (p) => {
   const needsTrackClass = ['extract', 'lego', 'complete'].includes(params.taskType);
   const progress = p.activeTrack.duration > 0 ? Math.min(1, p.currentTime / p.activeTrack.duration) : 0;
   const modelReady = p.activeModel.downloaded;
-  const nextAction = !p.apiConnected ? 'Start the engine in Setup & Control'
+  const nextAction = !p.apiConnected ? 'Engine starts itself — watch the status banner'
     : !modelReady ? `Download ${p.activeModel.name} in Models`
     : isBusy ? 'Generation running — watch the panel above' : 'Ready — press Generate';
 
@@ -502,7 +502,7 @@ export const CreateView: React.FC<CreateViewProps> = (p) => {
                 </button>
               )}
               <p className="text-center text-[11px] text-[#777780]">
-                {p.apiConnected ? `${params.inferenceSteps} steps · ${params.batchSize} take${params.batchSize > 1 ? 's' : ''} · ${params.language}` : 'Engine not connected — start it in Setup & Control'}
+                {p.apiConnected ? `${params.inferenceSteps} steps · ${params.batchSize} take${params.batchSize > 1 ? 's' : ''} · ${params.language}` : 'Engine activating — see the status banner above'}
               </p>
             </div>
           </div>
