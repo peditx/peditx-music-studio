@@ -123,10 +123,9 @@ export function sniffAudioFormat(bytes: ArrayBuffer): 'wav' | 'mp3' | 'flac' | '
  * WebView's decodeAudioData refuses a file, so a WAV lane never stays
  * silently empty; also exercised directly by fixture tests.
  */
-export function peaksFromWavBytes(
-  bytes: ArrayBuffer,
-  barCount = 512
-): { peaks: number[]; duration: number } {
+export function channelsFromWavBytes(
+  bytes: ArrayBuffer
+): { channels: Float32Array[]; sampleRate: number; duration: number } {
   const view = new DataView(bytes);
   const tag = (o: number) => String.fromCharCode(view.getUint8(o), view.getUint8(o + 1), view.getUint8(o + 2), view.getUint8(o + 3));
   if (bytes.byteLength < 44 || tag(0) !== 'RIFF' || tag(8) !== 'WAVE') {
@@ -174,5 +173,13 @@ export function peaksFromWavBytes(
       channelData[ch][frame] = Math.max(-1, Math.min(1, value));
     }
   }
-  return { peaks: peaksFromChannelData(channelData, barCount), duration: frames / sampleRate };
+  return { channels: channelData, sampleRate, duration: frames / sampleRate };
+}
+
+export function peaksFromWavBytes(
+  bytes: ArrayBuffer,
+  barCount = 512
+): { peaks: number[]; duration: number } {
+  const { channels, duration } = channelsFromWavBytes(bytes);
+  return { peaks: peaksFromChannelData(channels, barCount), duration };
 }

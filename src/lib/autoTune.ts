@@ -608,3 +608,48 @@ export function analyzeAutoTune(
   const correction = computeCorrection(frames, settings, key);
   return { frames, key, keySource: source, correction };
 }
+
+export interface DetectedNote {
+  midi: number;
+  name: string;
+  startSec: number;
+  endSec: number;
+  confidence: number;
+}
+
+export function midiNoteName(midi: number): string {
+  const rounded = Math.round(midi);
+  return `${NOTE_NAMES[((rounded % 12) + 12) % 12]}${Math.floor(rounded / 12) - 1}`;
+}
+
+/** Segment voiced pitch frames into named notes with confidence. */
+export function segmentNotes(frames: PitchFrame[], minDurationSec = 0.09): DetectedNote[] {
+  const notes: DetectedNote[] = [];
+  let current: { midi: number; start: number; end: number; conf: number; count: number } | null = null;
+  const flush = () => {
+    if (current && current.end - current.start >= minDurationSec) {
+      notes.push({
+        midi: current.midi,
+        name: midiNoteName(current.midi),
+        startSec: current.start,
+        endSec: current.end,
+        confidence: current.conf / Math.max(1, current.count),
+      });
+    }
+    current = null;
+  };
+  for (const frame of frames) {
+    if (!frame.voiced || Number.isNaN(frame.midi)) { flush(); continue; }
+    const midi = Math.round(frame.midi);
+    if (current && current.midi === midi && frame.timeSec - current.end < 0.08) {
+      current.end = frame.timeSec;
+      current.conf += frame.confidence;
+      current.count += 1;
+    } else {
+      flush();
+      current = { midi, start: frame.timeSec, end: frame.timeSec, conf: frame.confidence, count: 1 };
+    }
+  }
+  flush();
+  return notes;
+}

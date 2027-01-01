@@ -18,7 +18,9 @@ import {
   computeCorrection,
   keyLabel,
   NOTE_NAMES,
+  midiNoteName,
   renderAutoTuneChannels,
+  segmentNotes,
   resolveKey,
   type AutoTuneAnalysis,
   type AutoTuneSettings,
@@ -209,6 +211,7 @@ export const AutoTunePanel: React.FC<AutoTunePanelProps> = ({
   const [analyzing, setAnalyzing] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState<VocalPresetCategory | 'All'>('All');
   const [activeVocalPreset, setActiveVocalPreset] = useState<string | null>(null);
@@ -232,13 +235,18 @@ export const AutoTunePanel: React.FC<AutoTunePanelProps> = ({
         setAnalyzing(false);
         return;
       }
-      const decoded = await audioEngine.decodeChannels(stem.customAudioUrl);
-      if (cancelled) return;
-      if (!decoded) {
-        setError('Could not decode this lane audio.');
+      let decoded;
+      try {
+        decoded = await audioEngine.decodeChannelsOrThrow(stem.customAudioUrl);
+      } catch (err) {
+        if (cancelled) return;
+        setError(
+          `Note detection failed: ${err instanceof Error ? err.message : String(err)}`
+        );
         setAnalyzing(false);
         return;
       }
+      if (cancelled) return;
       const result = analyzeAutoTune(decoded.channels, decoded.sampleRate, effectiveSettings, trackKeyScale, chordBars);
       if (cancelled) return;
       setFrames(result.frames);
@@ -252,7 +260,7 @@ export const AutoTunePanel: React.FC<AutoTunePanelProps> = ({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stem.id, stem.customAudioUrl]);
+  }, [stem.id, stem.customAudioUrl, retryTick]);
 
   useEffect(() => {
     if (!frames) {
@@ -286,11 +294,26 @@ export const AutoTunePanel: React.FC<AutoTunePanelProps> = ({
     // Scale grid lines.
     ctx.strokeStyle = 'rgba(255,255,255,0.08)';
     ctx.lineWidth = 1;
+    ctx.font = '9px sans-serif';
     for (let m = min; m <= max; m += 1) {
       ctx.beginPath();
       ctx.moveTo(0, y(m));
       ctx.lineTo(width, y(m));
       ctx.stroke();
+      if (m % 12 === 0 || max - min <= 14) {
+        ctx.fillStyle = 'rgba(255,255,255,0.55)';
+        ctx.fillText(midiNoteName(m), 3, y(m) - 2);
+      }
+    }
+    // Detected note blocks with names.
+    const totalSec = Math.max(0.1, analysis.frames[analysis.frames.length - 1]?.timeSec || 1);
+    for (const note of segmentNotes(analysis.frames)) {
+      const nx = (note.startSec / totalSec) * width;
+      const nw = Math.max(14, ((note.endSec - note.startSec) / totalSec) * width);
+      ctx.fillStyle = 'rgba(245,158,11,0.20)';
+      ctx.fillRect(nx, y(note.midi) - 6, nw, 12);
+      ctx.fillStyle = '#FCD34D';
+      ctx.fillText(note.name, nx + 2, y(note.midi) + 3);
     }
     // Target (corrected) line.
     ctx.strokeStyle = '#34D399';
@@ -468,7 +491,15 @@ export const AutoTunePanel: React.FC<AutoTunePanelProps> = ({
         </button>
       </div>
 
-      {error && <div className="text-xs text-[#FCA5A5]">{error}</div>}
+      {error && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-[#FCA5A5]" role="alert">
+          <span>{error}</span>
+          <button type="button" onClick={() => setRetryTick((v) => v + 1)}
+            className="px-2.5 py-1 rounded-md bg-white/[0.1] border border-white/25 text-white font-semibold">
+            Retry note detection
+          </button>
+        </div>
+      )}
       {analyzing && <div className="text-xs text-[#A1A1AA]">Detecting pitch and key…</div>}
 
       {analysis && stats && stats.voicedFrames > 0 && (
@@ -490,6 +521,14 @@ export const AutoTunePanel: React.FC<AutoTunePanelProps> = ({
             <span>
               Avg error {stats.avgCentsBefore.toFixed(0)} → {stats.avgCentsAfter.toFixed(0)} cents
             </span>
+          </div>
+          <div className="flex flex-wrap gap-1 pt-1">
+            {segmentNotes(analysis.frames).slice(0, 40).map((note, i) => (
+              <span key={i} className="px-1.5 py-0.5 rounded bg-[#F59E0B]/15 border border-[#F59E0B]/35 text-[10px] text-[#FCD34D]"
+                title={`${note.startSec.toFixed(1)}s–${note.endSec.toFixed(1)}s`}>
+                {note.name} · {Math.round(note.confidence * 100)}%
+              </span>
+            ))}
           </div>
         </div>
       )}

@@ -1,3 +1,4 @@
+import { channelsFromWavBytes, sniffAudioFormat } from './waveform';
 import type {
   AutomationEnvelope,
   FxBusSettings,
@@ -1089,8 +1090,22 @@ class StudioAudioEngine {
   public async decodeChannels(
     url: string
   ): Promise<{ channels: Float32Array[]; sampleRate: number } | null> {
+    return this.decodeChannelsOrThrow(url).catch(() => null);
+  }
+
+  /**
+   * Same bytes path as the waveform, but failure is explicit: fetch and
+   * decode errors throw with the reason instead of a silent null that
+   * left both the waveform and the note viewer empty. WAV falls back to
+   * the pure parser when the WebView codec refuses.
+   */
+  public async decodeChannelsOrThrow(
+    url: string
+  ): Promise<{ channels: Float32Array[]; sampleRate: number }> {
     const bytes = await this.fetchAudioBytes(url);
-    if (!bytes) return null;
+    if (!bytes) {
+      throw new Error('Could not fetch lane audio bytes (backend stopped or file missing).');
+    }
     const ctx = this.ensureContext();
     try {
       const buffer = await ctx.decodeAudioData(bytes.slice(0));
@@ -1100,8 +1115,14 @@ class StudioAudioEngine {
         ),
         sampleRate: buffer.sampleRate,
       };
-    } catch {
-      return null;
+    } catch (err) {
+      if (sniffAudioFormat(bytes) === 'wav') {
+        const wav = channelsFromWavBytes(bytes);
+        return { channels: wav.channels, sampleRate: wav.sampleRate };
+      }
+      throw new Error(
+        `Could not decode ${sniffAudioFormat(bytes).toUpperCase()} lane audio (${err instanceof Error ? err.message : String(err)}).`
+      );
     }
   }
 

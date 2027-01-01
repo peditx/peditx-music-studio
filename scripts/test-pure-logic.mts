@@ -1662,4 +1662,40 @@ assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
   assert.equal(formatElapsed(65), '1:05');
 }
 
+
+// ---- Note detection end-to-end: synthetic melody WAV -> decode -> F0 -> notes ----
+{
+  const { channelsFromWavBytes } = await import('../src/lib/waveform.ts');
+  const { trackPitch, segmentNotes, midiNoteName } = await import('../src/lib/autoTune.ts');
+  const sr = 22050;
+  const melody = [261.63, 329.63, 392.0]; // C4 E4 G4
+  const noteSec = 0.5;
+  const frames = Math.floor(sr * noteSec * melody.length);
+  const buf = new ArrayBuffer(44 + frames * 2);
+  const v = new DataView(buf);
+  const tag = (o: number, t: string) => { for (let i = 0; i < 4; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  tag(0, 'RIFF'); v.setUint32(4, 36 + frames * 2, true); tag(8, 'WAVE');
+  tag(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true); v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  tag(36, 'data'); v.setUint32(40, frames * 2, true);
+  for (let i = 0; i < frames; i++) {
+    const freq = melody[Math.min(melody.length - 1, Math.floor(i / (sr * noteSec)))];
+    const sample = 0.6 * Math.sin(2 * Math.PI * freq * (i / sr))
+      + 0.2 * Math.sin(4 * Math.PI * freq * (i / sr));
+    v.setInt16(44 + i * 2, Math.round(Math.max(-1, Math.min(1, sample)) * 32767), true);
+  }
+  const decoded = channelsFromWavBytes(buf);
+  assert.equal(decoded.sampleRate, sr);
+  const pitchFrames = trackPitch(decoded.channels[0], decoded.sampleRate);
+  assert.ok(pitchFrames.some((f) => f.voiced), 'voiced frames detected');
+  const notes = segmentNotes(pitchFrames);
+  const names = notes.map((n) => n.name);
+  assert.ok(names.includes('C4'), `C4 in ${names.join(',')}`);
+  assert.ok(names.includes('E4'), `E4 in ${names.join(',')}`);
+  assert.ok(names.includes('G4'), `G4 in ${names.join(',')}`);
+  assert.ok(notes.every((n) => n.confidence > 0.5));
+  assert.equal(midiNoteName(69), 'A4');
+}
+
 console.log('pure-logic tests: all passed');
