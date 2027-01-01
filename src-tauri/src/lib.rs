@@ -2987,6 +2987,10 @@ async fn generate_poster_image(
         return Ok(json!({"ok": false, "message": "Another backend operation is already running; wait or cancel it first.", "path": null, "data_base64": null}));
     }
     state.cancel.store(false, Ordering::SeqCst);
+    // Hard cap at model-native size (long side <= 768) to bound VRAM
+    // (~2-3 GB fp16 peak); the app upscales app-side for export.
+    let cap = |v: u32| -> u32 { ((v.clamp(256, 768) + 4) / 8 * 8).clamp(256, 768) };
+    let (width, height) = (cap(width), cap(height));
     let result = generate_poster_inner(&state, &prompt, &negative_prompt, width, height, seed);
     state.op_running.store(false, Ordering::SeqCst);
     match result {
@@ -3045,11 +3049,24 @@ if seed >= 0:
 def cb(pipe_, step, timestep, kwargs):
     print(f"Generating poster step {step + 1} of 4", flush=True)
     return kwargs
-image = pipe(prompt=prompt, negative_prompt=negative, width=width, height=height,
-             num_inference_steps=4, guidance_scale=8.0, generator=gen,
-             callback_on_step_end=cb).images[0]
-image.save(out)
-print("Poster saved: " + out, flush=True)
+try:
+    image = pipe(prompt=prompt, negative_prompt=negative, width=width, height=height,
+                 num_inference_steps=4, guidance_scale=8.0, generator=gen,
+                 callback_on_step_end=cb).images[0]
+    image.save(out)
+    print("Poster saved: " + out, flush=True)
+finally:
+    # Always unload: this short-lived process exits right after, returning
+    # VRAM to 0; explicit cleanup covers error paths before exit too.
+    try:
+        del pipe
+    except Exception:
+        pass
+    import gc
+    gc.collect()
+    if cuda:
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
 "#;
     let py = venv_python(state);
     let mut cmd = Command::new(&py);

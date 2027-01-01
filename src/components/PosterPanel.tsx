@@ -11,6 +11,8 @@ import {
   posterFileName,
   posterSize,
   posterVramGate,
+  gpuJobDecision,
+  capPosterAiSize,
   titleFontScale,
   wrapTitle,
   type PosterSizeId,
@@ -31,6 +33,10 @@ interface PosterPanelProps {
   /** Set the rendered poster as the track cover (used by export embedding). */
   onSetCover: (dataUrl: string) => void;
   onNotify: (msg: string) => void;
+  /** True while a music/stem/vocal GPU job runs: poster AI must wait. */
+  musicJobRunning?: boolean;
+  /** Report poster generation so music jobs can be blocked meanwhile. */
+  onPosterRunningChange?: (running: boolean) => void;
 }
 
 function drawPoster(
@@ -125,7 +131,7 @@ function drawPoster(
   }
 }
 
-export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCover, onNotify }) => {
+export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCover, onNotify, musicJobRunning = false, onPosterRunningChange }) => {
   const [title, setTitle] = useState(track.title);
   const [artist, setArtist] = useState('');
   const [template, setTemplate] = useState<PosterTemplateId>('wave');
@@ -160,6 +166,12 @@ export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCo
     setModelReady(Boolean(probe?.downloaded_models?.includes(POSTER_MODEL.id)));
   }, []);
   useEffect(() => { void refreshModel(); }, [refreshModel]);
+
+  useEffect(() => {
+    onPosterRunningChange?.(busy === 'generate');
+    return () => onPosterRunningChange?.(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [busy]);
 
   useEffect(() => {
     if (!busy) return;
@@ -233,6 +245,8 @@ export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCo
 
   const generateAi = async () => {
     if (busy) return;
+    const decision = gpuJobDecision('poster', { musicRunning: musicJobRunning, posterRunning: false });
+    if (!decision.ok) { setError(decision.message); return; }
     if (!gate.ok) { setError(gate.message); return; }
     setBusy('generate'); setElapsed(0); setError('');
     try {
@@ -242,7 +256,7 @@ export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCo
           themes: track.themes || [], lyrics: track.lyrics || '', style,
         }),
         negativePrompt: POSTER_NEGATIVE_PROMPT,
-        width: size.aiWidth, height: size.aiHeight, seed: -1,
+        width: capPosterAiSize(size.aiWidth, size.aiHeight).width, height: capPosterAiSize(size.aiWidth, size.aiHeight).height, seed: -1,
       });
       if (!res.ok || !res.bytes) { setError(res.message); return; }
       const url = URL.createObjectURL(new Blob([res.bytes], { type: 'image/png' }));
@@ -336,6 +350,14 @@ export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCo
             {modelReady === null ? 'Checking model…' : modelReady ? 'Model downloaded ✓' : 'Model not downloaded'}
           </p>
           {!gate.ok && <p className="mt-1 text-[#E5A03B]">{gate.message}</p>}
+          {musicJobRunning && (
+            <p className="mt-1 text-[#E5A03B]">
+              Music generation is using the GPU — Poster AI waits so it never steals VRAM from your song. Template posters still work.
+            </p>
+          )}
+          <p className="mt-1 text-[#94949D]">
+            VRAM: 0 while idle (separate short-lived process), ~2–3 GB only while generating at ≤768px, freed completely when it exits. Never runs at the same time as music generation.
+          </p>
         </div>
 
         <div>
@@ -390,7 +412,7 @@ export const PosterPanel: React.FC<PosterPanelProps> = ({ track, vramGb, onSetCo
               <Download className="w-3.5 h-3.5" /> Download poster model ({POSTER_MODEL.sizeGb} GB)
             </button>
           )}
-          <button type="button" disabled={Boolean(busy) || !modelReady || !gate.ok} onClick={() => void generateAi()}
+          <button type="button" disabled={Boolean(busy) || !modelReady || !gate.ok || musicJobRunning} onClick={() => void generateAi()}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#9D6BFF] hover:bg-[#B18CFF] font-semibold text-white disabled:opacity-40">
             <Sparkles className="w-3.5 h-3.5" /> Generate AI art
           </button>

@@ -126,6 +126,7 @@ import { PedItxLogo } from './components/PedItxLogo';
 import { StemsStudioView } from './components/StemsStudioView';
 import { VocalStudioView } from './components/VocalStudioView';
 import { PosterPanel } from './components/PosterPanel';
+import { gpuJobDecision } from './lib/poster';
 import { defaultMasterSettings } from './lib/autoMix';
 import { defaultFxBusSettings } from './lib/fx';
 import { SetupView } from './components/SetupView';
@@ -381,6 +382,11 @@ export default function App() {
   const [metronome, setMetronome] = useState(false);
   const [mutedMaster, setMutedMaster] = useState(false);
   const [activeJob, setActiveJob] = useState<ActiveJob | null>(null);
+  // Poster AI runs in a separate short-lived process (0 VRAM idle) and is
+  // mutually exclusive with music GPU jobs: neither steals VRAM from the other.
+  const [posterRunning, setPosterRunning] = useState(false);
+  const posterRunningRef = useRef(false);
+  posterRunningRef.current = posterRunning;
   const [finishedJob, setFinishedJob] = useState<ActiveJob | null>(null);
   const [highlightStemIds, setHighlightStemIds] = useState<string[]>([]);
   const cancelledJobsRef = useRef<Set<string>>(new Set());
@@ -1319,6 +1325,11 @@ export default function App() {
   );
 
   const handleGenerate = useCallback(async () => {
+    const decision = gpuJobDecision('music', {
+      musicRunning: Boolean(activeJobRef.current),
+      posterRunning: posterRunningRef.current,
+    });
+    if (!decision.ok) { notify(decision.message); return; }
     const jobId = `job-${Date.now()}`;
     const baseTitle = songTitle.trim() || 'Untitled Track';
     const liveMode = apiConfig.enabled && apiConfig.status === 'connected';
@@ -1592,10 +1603,12 @@ export default function App() {
     ): Promise<StemChatRunResult> => {
       const track = activeTrack;
       const fail = (message: string): StemChatRunResult => ({ ok: false, message });
-      if (activeJob) {
-        return fail(
-          'Another GPU job is already running; wait for it to finish.'
-        );
+      const decision = gpuJobDecision('music', {
+        musicRunning: Boolean(activeJob),
+        posterRunning: posterRunningRef.current,
+      });
+      if (!decision.ok) {
+        return fail(decision.message);
       }
       if (!track.audioUrl) {
         return fail(
@@ -2727,6 +2740,8 @@ export default function App() {
                   <PosterPanel
                     track={activeTrack}
                     vramGb={vramGb}
+                    musicJobRunning={Boolean(activeJob)}
+                    onPosterRunningChange={setPosterRunning}
                     onSetCover={(dataUrl) =>
                       setTracks((prev) =>
                         prev.map((t) => (t.id === activeTrack.id ? { ...t, coverUrl: dataUrl } : t))

@@ -1730,6 +1730,24 @@ assert.match(plan.blocker || '', /other\.exe \(PID 999\)/);
   assert.equal(parseStemChatCommand('پوستر بساز').kind, 'poster');
   assert.equal(parseStemChatCommand('make a poster').kind, 'poster');
   assert.equal(parseStemChatCommand('poster besaz').kind, 'poster');
+  // GPU mutual exclusion: poster and music never run together.
+  assert.equal(poster.gpuJobDecision('poster', { musicRunning: false, posterRunning: false }).ok, true);
+  assert.equal(poster.gpuJobDecision('music', { musicRunning: false, posterRunning: false }).ok, true);
+  const blockedPoster = poster.gpuJobDecision('poster', { musicRunning: true, posterRunning: false });
+  assert.equal(blockedPoster.ok, false);
+  assert.match(blockedPoster.message, /never steals VRAM/);
+  const blockedMusic = poster.gpuJobDecision('music', { musicRunning: false, posterRunning: true });
+  assert.equal(blockedMusic.ok, false);
+  assert.match(blockedMusic.message, /Poster art is generating/);
+  assert.equal(poster.gpuJobDecision('poster', { musicRunning: false, posterRunning: true }).ok, false);
+  assert.equal(poster.gpuJobDecision('music', { musicRunning: true, posterRunning: false }).ok, false);
+  // Generation size capped at model-native <=768 long side.
+  for (const size of poster.POSTER_SIZES) {
+    assert.ok(Math.max(size.aiWidth, size.aiHeight) <= 768, `${size.id} ai size capped`);
+  }
+  assert.deepEqual(poster.capPosterAiSize(3000, 3000), { width: 768, height: 768 });
+  assert.deepEqual(poster.capPosterAiSize(512, 896), { width: 440, height: 768 });
+  assert.deepEqual(poster.capPosterAiSize(768, 432), { width: 768, height: 432 });
 }
 
 console.log('pure-logic tests: all passed');

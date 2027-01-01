@@ -10,8 +10,11 @@
  *     declares MIT; the upstream Dreamshaper/SD weights carry OpenRAIL
  *     terms, which the UI states honestly. Selective download (diffusers
  *     components only, no ONNX/single-file duplicates) is ~4.3 GB on disk,
- *     loads in fp16 (~2 GB weights, ~4-6 GB VRAM at 512-768px), so it fits
- *     a 10 GB card with room to spare. Runs through diffusers, which is
+ *     loads in fp16 (~2 GB weights, ~2-3 GB peak VRAM at <=768px long side).
+ *     Generation is capped at model-native size and upscaled app-side on
+ *     export. It runs in a short-lived separate process (idle = 0 VRAM,
+ *     process exit frees everything) and is mutually exclusive with music
+ *     GPU jobs, so it never competes with song generation for VRAM. Runs through diffusers, which is
  *     already in the engine venv requirements.
  */
 
@@ -58,8 +61,8 @@ export interface PosterSize {
 
 export const POSTER_SIZES: PosterSize[] = [
   { id: 'square', label: 'Square 3000×3000 (cover)', width: 3000, height: 3000, aiWidth: 768, aiHeight: 768 },
-  { id: 'story', label: 'Story 1080×1920', width: 1080, height: 1920, aiWidth: 512, aiHeight: 896 },
-  { id: 'wide', label: 'Wide 1920×1080', width: 1920, height: 1080, aiWidth: 896, aiHeight: 512 },
+  { id: 'story', label: 'Story 1080×1920', width: 1080, height: 1920, aiWidth: 432, aiHeight: 768 },
+  { id: 'wide', label: 'Wide 1920×1080', width: 1920, height: 1080, aiWidth: 768, aiHeight: 432 },
 ];
 
 export function posterSize(id: PosterSizeId): PosterSize {
@@ -190,4 +193,48 @@ export function posterVramGate(vramGb: number): { ok: boolean; message: string }
     };
   }
   return { ok: true, message: '' };
+}
+
+/**
+ * GPU mutual exclusion: poster art and music generation NEVER run at the
+ * same time. The poster model lives in a separate short-lived process, so
+ * idle/poster-after = 0 VRAM; during generation it peaks ~2-3 GB fp16 at
+ * <=768px. Music always wins: poster waits for music, and music started
+ * while a poster renders is refused with a clear message (poster is a
+ * 4-step job, seconds, so the wait is short).
+ */
+export type GpuJobKind = 'music' | 'poster';
+
+export function gpuJobDecision(
+  kind: GpuJobKind,
+  state: { musicRunning: boolean; posterRunning: boolean }
+): { ok: boolean; message: string } {
+  if (kind === 'poster' && state.musicRunning) {
+    return {
+      ok: false,
+      message:
+        'Music generation is using the GPU right now. Poster AI is blocked until it finishes so it never steals VRAM from your song. Template posters still work.',
+    };
+  }
+  if (kind === 'poster' && state.posterRunning) {
+    return { ok: false, message: 'A poster is already generating; wait or cancel it first.' };
+  }
+  if (kind === 'music' && state.posterRunning) {
+    return {
+      ok: false,
+      message:
+        'Poster art is generating on the GPU (a few seconds). Music generation is blocked until it finishes or you cancel it, so the poster never interferes with your song.',
+    };
+  }
+  if (kind === 'music' && state.musicRunning) {
+    return { ok: false, message: 'Another GPU job is already running; wait for it to finish.' };
+  }
+  return { ok: true, message: '' };
+}
+
+/** Hard cap: model-native generation, long side <= 768, multiple of 8. */
+export function capPosterAiSize(width: number, height: number): { width: number; height: number } {
+  const scale = Math.min(1, 768 / Math.max(width, height, 1));
+  const snap = (v: number) => Math.max(256, Math.min(768, Math.round((v * scale) / 8) * 8));
+  return { width: snap(width), height: snap(height) };
 }
