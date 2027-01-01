@@ -7,7 +7,17 @@
  * Everything lives in install/profiles/<slug>. No fake training.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { pickFolder, profileFs } from '../lib/tauriBridge';
+import { pickFolder, profileFs, readLocalAudio } from '../lib/tauriBridge';
+import { encodeWav } from '../lib/wavEncode';
+import {
+  audioFingerprint, checklistScore, coverageReport, curriculumOrder, decideTrainingMode,
+  enqueueUrls, evaluationGate, ingestDiskCheck, lyricsForSlice, normalizeGain, applyGain,
+  nuanceTagsFor, parseSourceUrl, parseSubtitles, planSlices, sliceQuality,
+  type IngestJob, type TrainingMode,
+} from '../lib/ingestion';
+import {
+  TINYASR_FA, frequencyCoverage, parseTranscriptOutput, transcriptAlignmentScore, transcriptSourceFor,
+} from '../lib/tinyasr';
 import { datasetApi, trainingApi } from '../lib/trainingApi';
 import {
   LANGUAGE_CODES, PROFILE_TYPES, TRAINING_PRESETS, datasetReadiness, itemQuality, presetForMinutes,
@@ -84,6 +94,13 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
   const [presetId, setPresetId] = useState<string>('');
   const recorderRef = useRef<MediaRecorder | null>(null);
   const pollRef = useRef<number | null>(null);
+  const [urlText, setUrlText] = useState('');
+  const [urlTool, setUrlTool] = useState<{ available: boolean; message?: string; version?: string } | null>(null);
+  const [identity, setIdentity] = useState('');
+  const [modeChoice, setModeChoice] = useState<string>('');
+  const [evalChecks, setEvalChecks] = useState<Record<string, boolean>>({});
+  const ingestCancelRef = useRef(false);
+  const [tinyasr, setTinyasr] = useState<any>(null);
 
   const active = profiles.find((p) => p.id === activeId) || profiles[0];
   const connected = apiConfig.status === 'connected';
@@ -262,7 +279,7 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
         all_instrumental: active.type === 'instrument' || active.type === 'style', genre_ratio: 30,
       });
       onNotify('Preprocessing samples into training tensors…');
-      const pre = await datasetApi.preprocessAsync(apiConfig, { output_dir: active.tensorsDir || '', skip_existing: true });
+      const pre = await datasetApi.preprocessAsync(apiConfig, { output_dir: active.tensorsDir || '', skip_existing: active.trainingMode === 'continue' });
       const taskId = pre?.task_id || pre?.id;
       for (let i = 0; i < 600; i++) {
         const s = await datasetApi.preprocessStatus(apiConfig, taskId);
@@ -292,6 +309,134 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
   const cancelTraining = async () => {
     try { await trainingApi.stop(apiConfig); } catch { /* already stopped */ }
     onNotify('Stopping training — checkpoints so far are kept, GPU is freed when the trainer exits.');
+  };
+
+
+  const checkUrlTool = async () => {
+    try { setUrlTool(await profileFs('url_status', { id: active?.id || '' })); }
+    catch (err) { setUrlTool({ available: false, message: err instanceof Error ? err.message : 'Check failed.' }); }
+  };
+
+  /** Replace: archive previous dataset/adapter as a version, start empty.
+   *  The new language/style is learned entirely from new data. */
+  const archiveAndReset = async (profile: ProfileRow, newIdentity: string): Promise<ProfileRow> => {
+    const versions = profile.versions || [];
+    const nextVersion = versions.length + 1;
+    const minutes = profile.items.reduce((sum, i) => sum + i.durationSec, 0) / 60;
+    await profileFs('archive_version', { id: profile.id, version: nextVersion });
+    const reset: ProfileRow = {
+      ...profile, items: [], styleDna: undefined, makeup: undefined, trained: false,
+      adapterPath: '', checkpoints: [], identityLabel: newIdentity || profile.identityLabel,
+      trainingMode: 'replace',
+      versions: [...versions, {
+        version: nextVersion, archivedAt: new Date().toISOString(), mode: 'replace' as TrainingMode,
+        label: profile.identityLabel || profile.name, minutes, samples: profile.items.length,
+        evalScore: profile.evals?.[profile.evals.length - 1]?.score,
+      }],
+    };
+    await saveMeta(reset);
+    return reset;
+  };
+
+  const processIngestQueue = async () => {
+    if (!active) return;
+    ingestCancelRef.current = false;
+    let profile = active;
+    const newIdentity = identity.trim() || profile.identityLabel || '';
+    const decision = decideTrainingMode({
+      requested: (modeChoice || undefined) as TrainingMode | undefined,
+      profileType: profile.type, previousLabel: profile.identityLabel,
+      newLabel: newIdentity, hasPreviousTraining: profile.trained || profile.items.length > 0,
+    });
+    onNotify(decision.explanation);
+    if (decision.mode === 'replace' && decision.archivePrevious && profile.items.length) {
+      try { profile = await archiveAndReset(profile, newIdentity); }
+      catch (err) { onNotify(err instanceof Error ? err.message : 'Archive failed.'); return; }
+    } else if (newIdentity && newIdentity !== profile.identityLabel) {
+      profile = { ...profile, identityLabel: newIdentity, trainingMode: decision.mode };
+      await saveMeta(profile);
+    }
+    const queued = (profile.ingestJobs || []).filter((j) => j.status === 'queued' || j.status === 'failed');
+    if (!queued.length) { onNotify('Queue is empty — paste URLs first.'); return; }
+    const disk = ingestDiskCheck(queued.length * 4, null);
+    onNotify(disk.message);
+    setBusy('ingest');
+    let items = [...profile.items];
+    let jobs: IngestJob[] = [...(profile.ingestJobs || [])];
+    const fingerprints = new Set(items.map((i) => i.fingerprint).filter(Boolean));
+    for (const job of queued) {
+      if (ingestCancelRef.current) {
+        jobs = jobs.map((j) => j.id === job.id ? { ...j, status: 'cancelled' as const } : j);
+        break;
+      }
+      jobs = jobs.map((j) => j.id === job.id ? { ...j, status: 'downloading' as const, startedAt: new Date().toISOString() } : j);
+      await saveMeta({ ...profile, items, ingestJobs: jobs });
+      try {
+        const lang = profile.type === 'language' ? (items.find((i) => i.language)?.language || 'fa') : 'fa';
+        const res = await profileFs('url_fetch', {
+          id: profile.id, url: job.url, jobId: job.id,
+          language: lang, playlist: parseSourceUrl(job.url).isPlaylist,
+        });
+        const cues = parseSubtitles(res.subtitles || '');
+        let added = 0; let addedMin = 0;
+        for (const audio of res.audio || []) {
+          const local = await readLocalAudio(audio.path);
+          if (!local) continue;
+          const ctx = new OfflineAudioContext(2, 44100, 44100);
+          const buf = await ctx.decodeAudioData(local.bytes.slice(0));
+          const chans = [buf.getChannelData(0), ...(buf.numberOfChannels > 1 ? [buf.getChannelData(1)] : [])];
+          const slices = planSlices(chans[0], buf.sampleRate);
+          const payload: { filename: string; data_base64: string }[] = [];
+          const newItems: ProfileDatasetItem[] = [];
+          slices.forEach((slice, si) => {
+            if (!sliceQuality(slice).keep) return;
+            const from = Math.floor(slice.startSec * buf.sampleRate);
+            const to = Math.floor(slice.endSec * buf.sampleRate);
+            const cut = chans.map((c) => c.slice(from, to));
+            const fp = audioFingerprint(cut[0], buf.sampleRate);
+            if (fingerprints.has(fp)) return; // same song again — dedupe
+            fingerprints.add(fp);
+            const gain = normalizeGain(cut[0]);
+            const wav = encodeWav(applyGain(cut, gain), buf.sampleRate, 16);
+            const filename = `${profile.id}-${job.id.slice(-6)}-${si + 1}.wav`;
+            payload.push({ filename, data_base64: toBase64(wav.buffer as ArrayBuffer) });
+            let dna: ProfileDatasetItem['dna'];
+            try { dna = analyzeSampleDna(cut, buf.sampleRate); } catch { /* labels still train */ }
+            const lyrics = lyricsForSlice(cues, slice);
+            newItems.push({
+              file: filename, caption: `${res.title || newIdentity || profile.name} ${profile.type}`,
+              lyrics: lyrics || (profile.type === 'language' || profile.type === 'voice' ? '' : '[Instrumental]'),
+              tags: [newIdentity, profile.type].filter(Boolean).join(' '),
+              language: profile.type === 'language' ? lang : 'unknown',
+              instrument: profile.type === 'instrument' ? profile.name : '',
+              durationSec: slice.endSec - slice.startSec, bpm: dna?.bpm,
+              peak: 0.89, silenceRatio: slice.silenceRatio,
+              hash: fp, fingerprint: fp, sourceUrl: job.url, startSec: slice.startSec, dna,
+            });
+          });
+          if (payload.length) {
+            const savedRes = await profileFs('add_files', { id: profile.id, files: payload });
+            const saved: string[] = savedRes.saved || [];
+            items = [...items, ...newItems.map((it, i) => ({ ...it, file: saved[i] || it.file }))];
+            added += newItems.length;
+            addedMin += newItems.reduce((sum, i) => sum + i.durationSec, 0) / 60;
+          }
+        }
+        jobs = jobs.map((j) => j.id === job.id ? {
+          ...j, status: 'done' as const, title: res.title || j.title,
+          slicesAdded: added, minutesAdded: addedMin, finishedAt: new Date().toISOString(), error: undefined,
+        } : j);
+        onNotify(`"${res.title || job.url}": ${added} slice(s), ${addedMin.toFixed(1)} min added${cues.length ? `, lyrics aligned from subtitles (${cues.length} cues)` : ', no subtitles found — add lyrics per slice or auto-label'}.`);
+      } catch (err) {
+        jobs = jobs.map((j) => j.id === job.id ? {
+          ...j, status: 'failed' as const, error: err instanceof Error ? err.message : 'Download failed.',
+        } : j);
+        onNotify(`Failed: ${job.url} — ${err instanceof Error ? err.message : err}. It stays in the queue for resume.`);
+      }
+      await saveMeta({ ...profile, items, ingestJobs: jobs });
+    }
+    setBusy(null);
+    await refresh();
   };
 
   const toggleSelected = (p: ProfileRow) => {
@@ -442,6 +587,228 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
             {!active.items.length && <p className="text-xs text-[#94949D]">No samples yet.</p>}
           </div>
 
+
+
+          {(() => {
+            const lang = active.items.find((i) => i.language && i.language !== 'unknown')?.language
+              || (active.type === 'language' ? 'fa' : 'en');
+            const coverage = coverageReport(active.items, active.type, lang);
+            const decision = decideTrainingMode({
+              requested: (modeChoice || undefined) as TrainingMode | undefined,
+              profileType: active.type, previousLabel: active.identityLabel,
+              newLabel: identity.trim() || active.identityLabel,
+              hasPreviousTraining: active.trained || active.items.length > 0,
+            });
+            const jobs = active.ingestJobs || [];
+            const evalPlan2 = checkpointEvalPlan(active.name, lang, active.styleDna || null);
+            const checklist = evalPlan2.checklist.map((label) => ({ label, pass: !!evalChecks[label] }));
+            const candidate = {
+              checkpoint: active.checkpoints[active.checkpoints.length - 1] || 'adapter',
+              seed: evalPlan2.seed, score: checklistScore(checklist), checklist,
+              evaluatedAt: new Date().toISOString(),
+            };
+            const previousEval = active.evals?.[active.evals.length - 1] || null;
+            const gate = evaluationGate(previousEval, candidate);
+            return (
+              <div className="border-t border-white/[0.08] pt-3 space-y-2">
+                <h4 className="text-xs font-semibold text-white">Add hours from YouTube / video URLs</h4>
+                <p className="text-[11px] text-[#94949D]">
+                  Paste links to your own or rights-cleared content — one per line, playlists included.
+                  Audio + subtitles are downloaded inside the install folder, auto-sliced at quiet points,
+                  loudness-normalized, deduplicated, and lyrics aligned per slice from subtitles.
+                  Hours can keep being added; the queue survives restarts and failed items resume.
+                </p>
+                <div className="flex flex-wrap gap-2 items-end">
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[#94949D]">This profile is (language / style identity)</span>
+                    <input className={inputCls} value={identity} placeholder={active.identityLabel || 'Persian / Metal / Uzbek…'}
+                      onChange={(e) => setIdentity(e.target.value)} />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[#94949D]">Training mode</span>
+                    <select className={inputCls} value={modeChoice} onChange={(e) => setModeChoice(e.target.value)}>
+                      <option value="">Auto (switch = Replace)</option>
+                      <option value="replace">Replace — previous set aside, learn new entirely</option>
+                      <option value="continue">Continue — keep adding hours</option>
+                      <option value="blend">Blend — old + new weighted</option>
+                    </select>
+                  </label>
+                </div>
+                <p className="text-[11px] text-amber-300">{decision.explanation}</p>
+                <textarea className={inputCls} rows={3} value={urlText} onChange={(e) => setUrlText(e.target.value)}
+                  placeholder={'https://www.youtube.com/watch?v=…\nhttps://www.youtube.com/playlist?list=…'} />
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className={btnCls} onClick={async () => {
+                    const { jobs: next, rejected } = enqueueUrls(jobs, urlText.split('\n'));
+                    rejected.forEach((r) => onNotify(r));
+                    if (next.length !== jobs.length) {
+                      await saveMeta({ ...active, ingestJobs: next });
+                      setUrlText('');
+                      onNotify(`${next.length - jobs.length} URL(s) queued.`);
+                    }
+                  }}>Queue URLs</button>
+                  <button type="button" className={btnCls} onClick={() => void checkUrlTool()}>Check downloader</button>
+                  {urlTool && !urlTool.available && (
+                    <button type="button" className={btnCls} disabled={busy === 'urlinstall'} onClick={async () => {
+                      setBusy('urlinstall');
+                      try {
+                        const r = await profileFs('url_install', { id: active.id });
+                        onNotify(r.message || 'Installed.');
+                        await checkUrlTool();
+                      } catch (err) { onNotify(err instanceof Error ? err.message : 'Install failed.'); }
+                      setBusy(null);
+                    }}>{busy === 'urlinstall' ? 'Installing inside install folder…' : 'Install yt-dlp (inside install folder)'}</button>
+                  )}
+                  <button type="button" className={btnCls} disabled={busy === 'ingest'}
+                    onClick={() => void processIngestQueue()}>
+                    {busy === 'ingest' ? 'Downloading + slicing…' : 'Process queue (download, slice, align)'}
+                  </button>
+                  {busy === 'ingest' && (
+                    <button type="button" className={btnCls} onClick={() => { ingestCancelRef.current = true; }}>
+                      Cancel — I changed my mind
+                    </button>
+                  )}
+                </div>
+                {urlTool && <p className="text-[11px] text-[#94949D]">{urlTool.available ? `Downloader ready (yt-dlp ${urlTool.version || ''}).` : urlTool.message}</p>}
+                {jobs.map((j) => (
+                  <p key={j.id} className="text-[11px] text-[#94949D]">
+                    {j.status} · {j.title || j.url}
+                    {j.status === 'done' ? ` · +${j.slicesAdded} slices, ${j.minutesAdded.toFixed(1)} min` : ''}
+                    {j.error ? ` · ${j.error}` : ''}
+                  </p>
+                ))}
+                <h4 className="text-xs font-semibold text-white pt-1">Nuance coverage — what to add next</h4>
+                <p className="text-[11px] text-[#94949D]">
+                  {coverage.samples} slices · {coverage.minutes.toFixed(1)} min · script coverage {Math.round(coverage.scriptCoverage * 100)}%
+                  {' · '}instruments {Object.entries(coverage.instrumentation).map(([k, v]) => `${k} ${v.toFixed(0)}m`).join(', ') || '—'}
+                  {' · '}rhythm {Object.entries(coverage.rhythmBuckets).map(([k, v]) => `${k} ${v.toFixed(0)}m`).join(', ') || '—'}
+                  {' · '}sections {Object.entries(coverage.sections).map(([k, v]) => `${k} ${v.toFixed(0)}m`).join(', ') || '—'}
+                  {' · '}vocal {Object.entries(coverage.vocalTechniques).map(([k, v]) => `${k} ${v.toFixed(0)}m`).join(', ') || '—'}
+                </p>
+                {coverage.gaps.map((g) => <p key={g} className="text-[11px] text-amber-300">{g}</p>)}
+                <p className="text-[11px] text-[#71717A]">
+                  Curriculum order (clean → complex) is applied at training scan; first slices: {
+                    curriculumOrder(active.items).slice(0, 3).map((i) => `${i.file} [${nuanceTagsFor(i).section}/${nuanceTagsFor(i).rhythm}/${nuanceTagsFor(i).vocalTechnique}]`).join(' · ') || '—'}
+                </p>
+                {!!active.versions?.length && (
+                  <div className="space-y-1">
+                    <h4 className="text-xs font-semibold text-white">Archived versions (set aside, rollback anytime)</h4>
+                    {active.versions.map((v) => (
+                      <p key={v.version} className="text-[11px] text-[#94949D]">
+                        v{v.version} · {v.label} · {v.minutes.toFixed(1)} min · {v.samples} samples
+                        {v.evalScore != null ? ` · eval ${v.evalScore}/100` : ''}
+                        {' '}<button type="button" className="underline text-white" onClick={async () => {
+                          try {
+                            await profileFs('rollback_version', { id: active.id, version: v.version });
+                            await refresh();
+                            onNotify(`Rolled back to v${v.version} (${v.label}). Current data was swapped into that version slot.`);
+                          } catch (err) { onNotify(err instanceof Error ? err.message : 'Rollback failed.'); }
+                        }}>Rollback</button>
+                      </p>
+                    ))}
+                  </div>
+                )}
+
+                <h4 className="text-xs font-semibold text-white pt-1">TinyASR Persian transcription (optional, CPU offline)</h4>
+                <p className="text-[11px] text-[#94949D]">
+                  Telegram TinyASR Persian pack (~{TINYASR_FA.approxMb} MB) transcribes slices without subtitles,
+                  with per-slice confidence and lyrics-alignment scoring. Fallback: subtitles → TinyASR → manual.
+                  {` ${TINYASR_FA.licenseNote}`}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className={btnCls} onClick={async () => {
+                    try { setTinyasr(await profileFs('tinyasr_status', { id: active.id })); }
+                    catch (err) { onNotify(err instanceof Error ? err.message : 'Status failed.'); }
+                  }}>Check TinyASR</button>
+                  {tinyasr && !tinyasr.modelReady && (
+                    <button type="button" className={btnCls} disabled={busy === 'tinyasr-dl'} onClick={async () => {
+                      setBusy('tinyasr-dl');
+                      try {
+                        const r = await profileFs('tinyasr_download', { id: active.id });
+                        onNotify(r.message || 'Downloaded.');
+                        setTinyasr(await profileFs('tinyasr_status', { id: active.id }));
+                      } catch (err) { onNotify(err instanceof Error ? err.message : 'Download failed.'); }
+                      setBusy(null);
+                    }}>{busy === 'tinyasr-dl' ? 'Downloading into checkpoints…' : 'Download TinyASR Persian (~38 MB, into checkpoints)'}</button>
+                  )}
+                  <button type="button" className={btnCls} disabled={busy === 'tinyasr'} onClick={async () => {
+                    setBusy('tinyasr');
+                    let items = [...active.items];
+                    let done = 0;
+                    for (let i = 0; i < items.length; i += 1) {
+                      if (transcriptSourceFor(items[i], true) !== 'tinyasr') continue;
+                      try {
+                        const res = await profileFs('tinyasr_transcribe', { id: active.id, filename: items[i].file });
+                        const transcript = parseTranscriptOutput(res.output || '');
+                        const alignment = transcriptAlignmentScore(transcript, items[i].lyrics);
+                        items[i] = {
+                          ...items[i],
+                          transcript: transcript.text,
+                          transcriptConfidence: transcript.confidence,
+                          transcriptSource: 'tinyasr',
+                          lyrics: items[i].lyrics && items[i].lyrics !== '[Instrumental]' ? items[i].lyrics : transcript.text,
+                        };
+                        done += 1;
+                        onNotify(`${items[i].file}: confidence ${Math.round(transcript.confidence * 100)}%${transcript.confidenceIsEstimate ? ' (estimate)' : ''}, alignment ${alignment.score}/100 — ${alignment.note}`);
+                      } catch (err) {
+                        onNotify(err instanceof Error ? err.message : 'Transcription failed.');
+                        break;
+                      }
+                    }
+                    await saveMeta({ ...active, items });
+                    setBusy(null);
+                    if (done) onNotify(`${done} slice(s) transcribed offline on CPU.`);
+                    else onNotify('No slices needed TinyASR (subtitles/manual already cover them), or the runner is missing.');
+                  }}>{busy === 'tinyasr' ? 'Transcribing on CPU…' : 'Transcribe slices without lyrics'}</button>
+                </div>
+                {tinyasr && <p className="text-[11px] text-[#94949D]">{tinyasr.message}</p>}
+                {active.items.filter((i) => i.transcript).slice(0, 5).map((i) => (
+                  <p key={i.file} className="text-[11px] text-[#94949D]">
+                    {i.file} · {Math.round((i.transcriptConfidence || 0) * 100)}% · {i.transcript}
+                  </p>
+                ))}
+                {(() => {
+                  const freq = frequencyCoverage(active.items, lang);
+                  return (
+                    <>
+                      <h4 className="text-xs font-semibold text-white pt-1">Word / sound frequency — nuance probability</h4>
+                      <p className="text-[11px] text-[#94949D]">
+                        {freq.totalWords} lyric words · {freq.distinctWords} distinct · entropy {freq.wordEntropy} bits
+                        {freq.topWords.length ? ` · top: ${freq.topWords.slice(0, 6).map((w) => `${w.word} ${Math.round(w.share * 100)}%`).join(', ')}` : ''}
+                      </p>
+                      {!!Object.keys(freq.phonemeShares).length && (
+                        <p className="text-[11px] text-[#94949D]">
+                          Sounds: {Object.entries(freq.phonemeShares).sort((a, b) => b[1] - a[1])
+                            .map(([ph, share]) => `${ph} ${(share * 100).toFixed(1)}%`).join(' · ')}
+                        </p>
+                      )}
+                      {freq.guidance.map((g) => <p key={g} className="text-[11px] text-amber-300">{g}</p>)}
+                    </>
+                  );
+                })()}
+                <h4 className="text-xs font-semibold text-white pt-1">Evaluation gate (fixed seed {evalPlan2.seed})</h4>
+                <p className="text-[11px] text-[#94949D]">Generate the fixed sample, tick what you hear. A new version is promoted only if it beats the previous score — or override.</p>
+                {checklist.map((c) => (
+                  <label key={c.label} className="flex gap-2 items-center text-[11px] text-[#94949D]">
+                    <input type="checkbox" checked={c.pass}
+                      onChange={(e) => setEvalChecks((prev) => ({ ...prev, [c.label]: e.target.checked }))} />
+                    {c.label}
+                  </label>
+                ))}
+                <p className="text-[11px] text-[#94949D]">Score {candidate.score}/100{previousEval ? ` · previous ${previousEval.score}/100` : ''} — {gate.reason}</p>
+                <div className="flex gap-2">
+                  <button type="button" className={btnCls} disabled={!gate.promote} onClick={async () => {
+                    await saveMeta({ ...active, evals: [...(active.evals || []), candidate] });
+                    onNotify('Evaluation recorded and version promoted.');
+                  }}>Record + promote</button>
+                  <button type="button" className={btnCls} onClick={async () => {
+                    await saveMeta({ ...active, evals: [...(active.evals || []), candidate] });
+                    onNotify('Evaluation recorded with your override.');
+                  }}>Override + promote anyway</button>
+                </div>
+              </div>
+            );
+          })()}
 
           {(() => {
             const dna = aggregateStyleDna(active.items) || active.styleDna || null;

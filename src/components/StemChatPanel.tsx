@@ -23,6 +23,8 @@ import {
   type StemChatVocalCommand,
 } from '../lib/stemChat';
 import type { AceModelSpec, StemTrack, StudioTrack } from '../types/studio';
+import { profileFs } from '../lib/tauriBridge';
+import { cleanFerdowsiOutput, ferdowsiPrompt } from '../lib/ferdowsi';
 
 interface StemChatPanelProps {
   track: StudioTrack;
@@ -371,6 +373,18 @@ export const StemChatPanel: React.FC<StemChatPanelProps> = ({
       return;
     }
     if (command.kind === 'unknown') {
+      // Ferdowsi upgrade: when the Persian LLM is downloaded, let it
+      // understand free-form Persian chat; deterministic fallback otherwise.
+      try {
+        const status = await profileFs('ferdowsi_status', { id: '' });
+        if (status?.models?.length) {
+          const res = await profileFs('ferdowsi_generate', {
+            id: '', prompt: ferdowsiPrompt('chat-understand', { topic: text }),
+          });
+          const answer = cleanFerdowsiOutput(res.output || '');
+          if (answer) { append({ role: 'assistant', text: answer }); return; }
+        }
+      } catch { /* fall through to deterministic chat */ }
       append({ role: 'assistant', text: studioChatFallback(text, chatContext()).text });
       return;
     }

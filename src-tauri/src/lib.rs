@@ -4609,12 +4609,20 @@ fn profile_summary(dir: &Path) -> Option<Value> {
         obj.insert("datasetDir".into(), json!(dir.join("dataset").to_string_lossy().to_string()));
         obj.insert("tensorsDir".into(), json!(dir.join("tensors").to_string_lossy().to_string()));
         obj.insert("checkpointsDir".into(), json!(dir.join("checkpoints").to_string_lossy().to_string()));
+        let mut versions: Vec<String> = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir.join("versions")) {
+            for e in entries.flatten() {
+                if e.path().is_dir() { versions.push(e.file_name().to_string_lossy().to_string()); }
+            }
+        }
+        versions.sort();
+        obj.insert("versionDirs".into(), json!(versions));
     }
     Some(meta)
 }
 
 #[tauri::command]
-fn profile_fs(action: String, payload: Value) -> Result<Value, String> {
+fn profile_fs(state: State<'_, EngineState>, action: String, payload: Value) -> Result<Value, String> {
     let slug = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
     match action.as_str() {
         "list" => {
@@ -4722,6 +4730,357 @@ fn profile_fs(action: String, payload: Value) -> Result<Value, String> {
             if dst.exists() { return Err("A profile with that name already exists.".into()); }
             copy_tree(src, &dst)?;
             Ok(profile_summary(&dst).unwrap_or(json!({})))
+        }
+
+        "url_status" => {
+            // Is yt-dlp available in the contained venv? Never auto-install.
+            let py = venv_python(&state);
+            if !py.is_file() {
+                return Ok(json!({ "available": false, "message": "Prepare the engine first (Setup) — the URL importer runs inside its contained environment." }));
+            }
+            let mut cmd = Command::new(&py);
+            cmd.args(["-m", "yt_dlp", "--version"]);
+            apply_contained_env(&mut cmd);
+            no_window(&mut cmd);
+            match cmd.output() {
+                Ok(out) if out.status.success() => Ok(json!({
+                    "available": true,
+                    "version": String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                })),
+                _ => Ok(json!({ "available": false, "message": "yt-dlp is not installed yet. Press the install button — it goes into the app environment inside the install folder, nothing system-wide." })),
+            }
+        }
+        "url_install" => {
+            // Explicit user action only: install yt-dlp into the contained venv.
+            let py = venv_python(&state);
+            if !py.is_file() { return Err("Prepare the engine first (Setup).".into()); }
+            let mut cmd = Command::new(&py);
+            cmd.args(["-m", "pip", "install", "--no-cache-dir", "yt-dlp"]);
+            apply_contained_env(&mut cmd);
+            no_window(&mut cmd);
+            let out = cmd.output().map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(json!({ "ok": true, "message": "yt-dlp installed inside the install folder." }))
+            } else {
+                Err(display_text(&String::from_utf8_lossy(&out.stderr)).chars().take(600).collect())
+            }
+        }
+        "url_fetch" => {
+            // Download audio + subtitles for ONE queued URL into
+            // profiles/<slug>/imports/<job>/. Frontend slices/normalizes.
+            let url = payload.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return Err("Only http(s) URLs are supported.".into());
+            }
+            let job = sanitize_file_name(payload.get("jobId").and_then(|v| v.as_str()).unwrap_or("job"));
+            let lang = payload.get("language").and_then(|v| v.as_str()).unwrap_or("fa");
+            let playlist = payload.get("playlist").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dest = profile_dir(slug)?.join("imports").join(&job);
+            fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+            let py = venv_python(&state);
+            if !py.is_file() { return Err("Prepare the engine first (Setup).".into()); }
+            let template = dest.join("%(title).80s-%(id)s.%(ext)s");
+            let mut cmd = Command::new(&py);
+            cmd.args([
+                "-m", "yt_dlp",
+                "-f", "bestaudio/best",
+                "--write-subs", "--write-auto-subs",
+                "--sub-format", "vtt/srt/best",
+                "--write-info-json",
+                "--restrict-filenames",
+                "--no-progress",
+                "-o", &template.to_string_lossy(),
+            ]);
+            cmd.arg("--sub-langs").arg(format!("{}.*,en.*,fa.*,uz.*", lang));
+            if !playlist { cmd.arg("--no-playlist"); }
+            cmd.arg(url);
+            apply_contained_env(&mut cmd);
+            no_window(&mut cmd);
+            let out = cmd.output().map_err(|e| e.to_string())?;
+            let mut audio: Vec<Value> = Vec::new();
+            let mut subtitles = String::new();
+            let mut title = String::new();
+            let mut duration = 0.0f64;
+            if let Ok(entries) = fs::read_dir(&dest) {
+                for e in entries.flatten() {
+                    let path = e.path();
+                    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+                    if matches!(ext.as_str(), "webm" | "m4a" | "mp3" | "opus" | "ogg" | "wav" | "flac" | "mp4") {
+                        audio.push(json!({
+                            "path": path.to_string_lossy(),
+                            "filename": e.file_name().to_string_lossy(),
+                            "size": e.metadata().map(|m| m.len()).unwrap_or(0),
+                        }));
+                    } else if (ext == "vtt" || ext == "srt") && subtitles.is_empty() {
+                        if let Ok(text) = fs::read_to_string(&path) {
+                            subtitles = text.chars().take(2_000_000).collect();
+                        }
+                    } else if path.to_string_lossy().ends_with(".info.json") {
+                        if let Ok(raw) = fs::read_to_string(&path) {
+                            if let Ok(info) = serde_json::from_str::<Value>(&raw) {
+                                title = info.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                duration = info.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            }
+                        }
+                    }
+                }
+            }
+            if audio.is_empty() {
+                let err = display_text(&String::from_utf8_lossy(&out.stderr));
+                let tail: String = err.chars().rev().take(500).collect::<String>().chars().rev().collect();
+                return Err(format!("Download produced no audio. {}", tail));
+            }
+            Ok(json!({ "audio": audio, "subtitles": subtitles, "title": title, "durationSec": duration }))
+        }
+        "archive_version" => {
+            // Replace mode: set the previous dataset/adapter/checkpoints
+            // aside as versions/v<N> and start with empty folders, so the
+            // new language/style is learned entirely from new data.
+            let version = payload.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+            let dir = profile_dir(slug)?;
+            let vdir = dir.join("versions").join(format!("v{}", version));
+            if vdir.exists() { return Err(format!("Version v{} already archived.", version)); }
+            fs::create_dir_all(&vdir).map_err(|e| e.to_string())?;
+            for sub in ["dataset", "tensors", "checkpoints", "adapter"] {
+                let src = dir.join(sub);
+                if src.is_dir() {
+                    fs::rename(&src, vdir.join(sub)).map_err(|e| e.to_string())?;
+                }
+                fs::create_dir_all(dir.join(sub)).map_err(|e| e.to_string())?;
+            }
+            if dir.join("profile.json").is_file() {
+                let _ = fs::copy(dir.join("profile.json"), vdir.join("profile.json"));
+            }
+            Ok(json!({ "ok": true, "version": version }))
+        }
+        "rollback_version" => {
+            // Swap current folders with an archived version (current is kept
+            // as versions/v<next> by the caller archiving first when needed).
+            let version = payload.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+            let dir = profile_dir(slug)?;
+            let vdir = dir.join("versions").join(format!("v{}", version));
+            if !vdir.is_dir() { return Err(format!("Version v{} not found.", version)); }
+            let tmp = dir.join("versions").join(".rollback-tmp");
+            if tmp.exists() { fs::remove_dir_all(&tmp).map_err(|e| e.to_string())?; }
+            fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+            for sub in ["dataset", "tensors", "checkpoints", "adapter"] {
+                let cur = dir.join(sub);
+                if cur.is_dir() { fs::rename(&cur, tmp.join(sub)).map_err(|e| e.to_string())?; }
+                let old = vdir.join(sub);
+                if old.is_dir() { fs::rename(&old, &cur).map_err(|e| e.to_string())?; }
+                else { fs::create_dir_all(&cur).map_err(|e| e.to_string())?; }
+                let parked = tmp.join(sub);
+                if parked.is_dir() { fs::rename(&parked, vdir.join(sub)).map_err(|e| e.to_string())?; }
+            }
+            let _ = fs::remove_dir_all(&tmp);
+            Ok(profile_summary(&dir).unwrap_or(json!({ "ok": true })))
+        }
+
+        "tinyasr_status" => {
+            // Optional TinyASR Persian pack in checkpoints/tinyasr-fa.
+            let dir = install_dir().join("ace-step").join("checkpoints").join("tinyasr-fa");
+            let model = dir.join("en-fa.tzf");
+            let vad = dir.join("silero_vad.onnx");
+            let cli = dir.join(if cfg!(windows) { "tinyasr-cli.exe" } else { "tinyasr-cli" });
+            Ok(json!({
+                "modelReady": model.is_file(),
+                "vadReady": vad.is_file(),
+                "cliReady": cli.is_file(),
+                "dir": dir.to_string_lossy(),
+                "message": if model.is_file() && vad.is_file() {
+                    if cli.is_file() { "TinyASR Persian ready (CPU, offline)." }
+                    else { "Model downloaded. Transcription needs the tinyasr-cli runner in the same folder (upstream ships a library, no official CLI); subtitles/manual remain the fallback." }
+                } else { "Not downloaded yet — explicit download only, ~38 MB into checkpoints." },
+            }))
+        }
+        "tinyasr_download" => {
+            // Explicit user action: download model + VAD into checkpoints.
+            let dir = install_dir().join("ace-step").join("checkpoints").join("tinyasr-fa");
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let py = venv_python(&state);
+            if !py.is_file() { return Err("Prepare the engine first (Setup) — download runs in its contained environment.".into()); }
+            let script = r#"
+import gzip, shutil, sys, urllib.request
+jobs = [
+    ("https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-fa.tzf.gz", sys.argv[1]),
+    ("https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz", sys.argv[2]),
+]
+for url, dest in jobs:
+    tmp = dest + ".gz"
+    urllib.request.urlretrieve(url, tmp)
+    with gzip.open(tmp, "rb") as src, open(dest, "wb") as out:
+        shutil.copyfileobj(src, out)
+print("ok")
+"#;
+            let mut cmd = Command::new(&py);
+            cmd.args(["-c", script,
+                &dir.join("en-fa.tzf").to_string_lossy(),
+                &dir.join("silero_vad.onnx").to_string_lossy()]);
+            apply_contained_env(&mut cmd);
+            no_window(&mut cmd);
+            let out = cmd.output().map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(json!({ "ok": true, "message": "TinyASR Persian model downloaded into checkpoints (CPU, offline from now on)." }))
+            } else {
+                Err(display_text(&String::from_utf8_lossy(&out.stderr)).chars().take(600).collect())
+            }
+        }
+        "tinyasr_transcribe" => {
+            // Transcribe one dataset slice with the local runner, CPU only.
+            let filename = sanitize_file_name(payload.get("filename").and_then(|v| v.as_str()).unwrap_or(""));
+            let audio = profile_dir(slug)?.join("dataset").join(&filename);
+            if !audio.is_file() { return Err("Slice file not found in the dataset.".into()); }
+            let dir = install_dir().join("ace-step").join("checkpoints").join("tinyasr-fa");
+            let cli = dir.join(if cfg!(windows) { "tinyasr-cli.exe" } else { "tinyasr-cli" });
+            if !cli.is_file() {
+                return Err("tinyasr-cli runner not found in checkpoints/tinyasr-fa. Upstream TinyASR ships a library without an official CLI; place a built tinyasr-cli there, or use subtitles/manual lyrics.".into());
+            }
+            let mut cmd = Command::new(&cli);
+            cmd.args([
+                "--model", &dir.join("en-fa.tzf").to_string_lossy(),
+                "--vad", &dir.join("silero_vad.onnx").to_string_lossy(),
+                "--language", "fa",
+                "--json",
+                &audio.to_string_lossy(),
+            ]);
+            apply_contained_env(&mut cmd);
+            no_window(&mut cmd);
+            let out = cmd.output().map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(json!({ "output": String::from_utf8_lossy(&out.stdout).to_string() }))
+            } else {
+                Err(display_text(&String::from_utf8_lossy(&out.stderr)).chars().take(600).collect())
+            }
+        }
+
+        "ferdowsi_status" => {
+            let dir = install_dir().join("ace-step").join("checkpoints").join("ferdowsi");
+            let mut models: Vec<String> = Vec::new();
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.ends_with(".gguf") && !name.contains("mmproj") { models.push(name); }
+                }
+            }
+            let cli = dir.join(if cfg!(windows) { "llama-cli.exe" } else { "llama-cli" });
+            Ok(json!({
+                "models": models, "cliReady": cli.is_file(), "dir": dir.to_string_lossy(),
+                "message": if models.is_empty() {
+                    "Ferdowsi not downloaded yet — explicit download only, into checkpoints."
+                } else if cli.is_file() {
+                    "Ferdowsi ready: isolated llama.cpp process, shuts down after each task."
+                } else {
+                    "Model present. Generation uses your local Ollama/LM Studio endpoint, or place llama-cli in checkpoints/ferdowsi for the isolated process."
+                },
+            }))
+        }
+        "ferdowsi_download" => {
+            // Explicit download: resolve the Q4_K_M GGUF in the ClueyLabs repo
+            // via the HF API, into checkpoints/ferdowsi. Apache-2.0.
+            let repo = payload.get("repo").and_then(|v| v.as_str()).unwrap_or("ClueyLabs/ferdowsi-2b-v1-GGUF");
+            if !repo.starts_with("ClueyLabs/ferdowsi-") { return Err("Unknown Ferdowsi repo.".into()); }
+            let dir = install_dir().join("ace-step").join("checkpoints").join("ferdowsi");
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let py = venv_python(&state);
+            if !py.is_file() { return Err("Prepare the engine first (Setup).".into()); }
+            let script = r#"
+import json, sys, urllib.request
+repo, dest_dir = sys.argv[1], sys.argv[2]
+api = f"https://huggingface.co/api/models/{repo}"
+with urllib.request.urlopen(api) as r:
+    info = json.load(r)
+files = [s["rfilename"] for s in info.get("siblings", [])]
+gguf = [f for f in files if f.endswith(".gguf") and "mmproj" not in f]
+pick = next((f for f in gguf if "Q4_K_M" in f), gguf[0] if gguf else None)
+if not pick:
+    print("no gguf found"); sys.exit(2)
+url = f"https://huggingface.co/{repo}/resolve/main/{pick}"
+dest = dest_dir + "/" + pick.split("/")[-1]
+urllib.request.urlretrieve(url, dest)
+print(dest)
+"#;
+            let mut cmd = Command::new(&py);
+            cmd.args(["-c", script, repo, &dir.to_string_lossy()]);
+            apply_contained_env(&mut cmd);
+            no_window(&mut cmd);
+            let out = cmd.output().map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(json!({ "ok": true, "message": format!("Ferdowsi downloaded into checkpoints: {}", String::from_utf8_lossy(&out.stdout).trim()) }))
+            } else {
+                Err(display_text(&String::from_utf8_lossy(&out.stderr)).chars().take(600).collect())
+            }
+        }
+        "ferdowsi_generate" => {
+            // Isolated process (llama-cli) or local endpoint (Ollama/LM Studio).
+            // Runs to completion and exits — nothing stays resident.
+            let prompt = payload.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+            if prompt.is_empty() { return Err("Prompt missing.".into()); }
+            let dir = install_dir().join("ace-step").join("checkpoints").join("ferdowsi");
+            let cli = dir.join(if cfg!(windows) { "llama-cli.exe" } else { "llama-cli" });
+            let model = fs::read_dir(&dir).ok()
+                .and_then(|entries| entries.flatten().map(|e| e.path())
+                    .find(|p| p.to_string_lossy().ends_with(".gguf") && !p.to_string_lossy().contains("mmproj")));
+            if cli.is_file() {
+                if let Some(model_path) = model {
+                    let mut cmd = Command::new(&cli);
+                    cmd.args([
+                        "-m", &model_path.to_string_lossy(),
+                        "-p", prompt,
+                        "-n", "900", "--temp", "0.7",
+                        "--no-display-prompt", "-no-cnv",
+                    ]);
+                    apply_contained_env(&mut cmd);
+                    no_window(&mut cmd);
+                    let out = cmd.output().map_err(|e| e.to_string())?;
+                    if out.status.success() {
+                        return Ok(json!({ "output": String::from_utf8_lossy(&out.stdout).to_string(), "via": "llama.cpp isolated process (exited)" }));
+                    }
+                    return Err(display_text(&String::from_utf8_lossy(&out.stderr)).chars().take(600).collect());
+                }
+            }
+            // Endpoint fallback via contained python (Ollama 11434, LM Studio 1234).
+            let py = venv_python(&state);
+            if !py.is_file() { return Err("Prepare the engine first (Setup), or place llama-cli in checkpoints/ferdowsi.".into()); }
+            let script = r#"
+import json, sys, urllib.request
+prompt = sys.stdin.read()
+for url, model in [
+    ("http://127.0.0.1:11434/api/generate", "hf.co/ClueyLabs/ferdowsi-2b-v1-GGUF:Q4_K_M"),
+    ("http://127.0.0.1:1234/v1/chat/completions", "ferdowsi"),
+]:
+    try:
+        if "11434" in url:
+            body = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode()
+        else:
+            body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}]}).encode()
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            data = json.load(r)
+        text = data.get("response") or data["choices"][0]["message"]["content"]
+        print(text)
+        sys.exit(0)
+    except Exception:
+        continue
+print("No local Ferdowsi runtime found: place llama-cli in checkpoints/ferdowsi, or run Ollama/LM Studio with the Ferdowsi model.", file=sys.stderr)
+sys.exit(3)
+"#;
+            let mut cmd = Command::new(&py);
+            cmd.args(["-c", script]);
+            cmd.stdin(Stdio::piped());
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
+            apply_contained_env(&mut cmd);
+            no_window(&mut cmd);
+            let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(prompt.as_bytes());
+            }
+            let out = child.wait_with_output().map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(json!({ "output": String::from_utf8_lossy(&out.stdout).to_string(), "via": "local Ollama/LM Studio endpoint" }))
+            } else {
+                Err(display_text(&String::from_utf8_lossy(&out.stderr)).chars().take(600).collect())
+            }
         }
         other => Err(format!("Unknown profile action: {}", other)),
     }

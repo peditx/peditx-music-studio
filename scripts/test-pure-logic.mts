@@ -2201,3 +2201,136 @@ console.log('pure-logic tests: all passed');
   console.log(`Style DNA: bpm=${sampleDna.bpm} onsets/beat=${sampleDna.onsetPerBeat} width=${sampleDna.stereoWidth} `
     + `lufs=${sampleDna.lufs} pumping=${sampleDna.sidechainPumping} makeupTail=${tailRms(wet[0]).toFixed(4)} faAlign=${good.score}`);
 }
+
+// ─── URL ingestion / replace mode / coverage / TinyASR ─────────────────────
+{
+  const ing = await import('../src/lib/ingestion.ts');
+  const tasr = await import('../src/lib/tinyasr.ts');
+  // URL parse + queue dedupe
+  assert.equal(ing.parseSourceUrl('https://www.youtube.com/watch?v=abc123XYZ').videoId, 'abc123XYZ');
+  assert.equal(ing.parseSourceUrl('https://youtu.be/abc123XYZ').kind, 'youtube');
+  assert.ok(ing.parseSourceUrl('https://www.youtube.com/playlist?list=PLx').isPlaylist);
+  assert.equal(ing.parseSourceUrl('not a url').ok, false);
+  assert.equal(ing.parseSourceUrl('file:///etc/passwd').ok, false);
+  const q = ing.enqueueUrls([], ['https://youtu.be/abc123XYZ', 'https://youtu.be/abc123XYZ', 'junk']);
+  assert.equal(q.jobs.length, 1); assert.equal(q.rejected.length, 2);
+  assert.equal(ing.ingestDiskCheck(600, 20).ok, true);
+  assert.equal(ing.ingestDiskCheck(600, 8).ok, false);
+  // Slicing synthetic long file: 5 min tone with quiet gaps each minute
+  const sr3 = 8000; const long = new Float32Array(sr3 * 300);
+  for (let i = 0; i < long.length; i += 1) {
+    const t = i / sr3; const inGap = t % 60 > 58;
+    long[i] = inGap ? 0 : Math.sin(2 * Math.PI * 220 * t) * 0.05; // quiet: normalize must lift
+  }
+  const slices = ing.planSlices(long, sr3);
+  assert.ok(slices.length >= 4 && slices.length <= 7, `slices ${slices.length}`);
+  assert.ok(slices.every((s) => s.endSec - s.startSec <= 121), 'max slice length');
+  assert.ok(slices.slice(0, -1).every((s) => Math.abs((s.endSec % 60) - 59) < 3 || s.endSec % 60 > 57), 'cuts near quiet gaps');
+  assert.ok(slices.every((s) => ing.sliceQuality(s).keep), 'tone slices kept');
+  assert.equal(ing.sliceQuality({ startSec: 0, endSec: 60, rmsDb: -80, silenceRatio: 0.9 }).keep, false);
+  // Normalize: quiet slice lifted toward -18 dB RMS, peak capped
+  const gain = ing.normalizeGain(long.slice(0, sr3 * 30));
+  const lifted = ing.applyGain([long.slice(0, sr3 * 30)], gain)[0];
+  let peak = 0; let sum = 0;
+  for (const v of lifted) { peak = Math.max(peak, Math.abs(v)); sum += v * v; }
+  const rmsDb = 20 * Math.log10(Math.sqrt(sum / lifted.length));
+  assert.ok(gain > 2, `gain ${gain}`); assert.ok(peak <= 0.9, `peak ${peak}`);
+  assert.ok(Math.abs(rmsDb + 18) < 3, `rmsDb ${rmsDb}`);
+  // Dedupe fingerprint: same contour at different loudness matches, other differs
+  const fpA = ing.audioFingerprint(long.slice(0, sr3 * 60), sr3);
+  const louder = ing.applyGain([long.slice(0, sr3 * 60)], 3)[0];
+  assert.equal(ing.audioFingerprint(louder, sr3), fpA);
+  const other = new Float32Array(sr3 * 60);
+  for (let i = 0; i < other.length; i += 1) other[i] = i < sr3 * 30 ? 0.4 : 0.01;
+  assert.notEqual(ing.audioFingerprint(other, sr3), fpA);
+  // Subtitles → per-slice lyrics
+  const vtt = 'WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nامشب دلم هوای تو را دارد\n\n00:01:05.000 --> 00:01:09.000\nبرگرد که شهر خاموش است\n';
+  const cues = ing.parseSubtitles(vtt);
+  assert.equal(cues.length, 2);
+  assert.ok(ing.lyricsForSlice(cues, { startSec: 0, endSec: 60, rmsDb: -20, silenceRatio: 0 }).includes('امشب'));
+  assert.ok(!ing.lyricsForSlice(cues, { startSec: 0, endSec: 60, rmsDb: -20, silenceRatio: 0 }).includes('برگرد'));
+  // Replace default on identity switch; continue/blend explicit
+  const sw = ing.decideTrainingMode({ profileType: 'language', previousLabel: 'Uzbek', newLabel: 'Persian', hasPreviousTraining: true });
+  assert.equal(sw.mode, 'replace'); assert.ok(sw.archivePrevious && sw.freshFromBase && sw.datasetScope === 'new-only');
+  const metal = ing.decideTrainingMode({ profileType: 'style', previousLabel: 'Persian pop', newLabel: 'Metal', hasPreviousTraining: true });
+  assert.equal(metal.mode, 'replace');
+  assert.equal(ing.decideTrainingMode({ profileType: 'style', previousLabel: 'Metal', newLabel: 'Metal', hasPreviousTraining: true }).mode, 'continue');
+  assert.equal(ing.decideTrainingMode({ requested: 'blend', profileType: 'style', hasPreviousTraining: true }).datasetScope, 'weighted');
+  assert.ok(Math.abs(ing.blendWeights(120, 60).newShare - 0.7) < 1e-9);
+  // Coverage math
+  const mkItem = (file: string, lyrics: string, tags: string) => ({
+    file, caption: tags, lyrics, tags, language: 'fa', instrument: 'santur',
+    durationSec: 1800, peak: 0.8, silenceRatio: 0.1, hash: file,
+  });
+  const covItems = [mkItem('a.wav', 'امشب دلم هوای تو را دارد برگرد شهر خاموش', 'santur drums chorus'),
+    mkItem('b.wav', 'دل من بی تو خاموش است امشب برگرد', 'tar bass verse')] as any;
+  const cov = ing.coverageReport(covItems, 'language', 'fa');
+  assert.equal(cov.minutes, 60); assert.ok(cov.scriptCoverage > 0.2, `script ${cov.scriptCoverage}`);
+  assert.ok(cov.instrumentation.santur >= 30); assert.ok(cov.gaps.length >= 1);
+  const ordered = ing.curriculumOrder(covItems);
+  assert.equal(ordered.length, 2);
+  // Evaluation gate
+  const ev = (score: number, seed = 42) => ({ checkpoint: 'c', seed, score, checklist: [], evaluatedAt: '' });
+  assert.equal(ing.evaluationGate(null, ev(50)).promote, true);
+  assert.equal(ing.evaluationGate(ev(70), ev(85)).promote, true);
+  assert.equal(ing.evaluationGate(ev(85), ev(70)).promote, false);
+  assert.equal(ing.evaluationGate(ev(85), ev(70), true).promote, true);
+  assert.equal(ing.evaluationGate(ev(85), ev(95, 7)).promote, false);
+  // TinyASR parse + alignment + fallback
+  const tr = tasr.parseTranscriptOutput(JSON.stringify({ words: [
+    { word: 'امشب', start: 0, end: 0.5, confidence: 0.9 },
+    { word: 'دلم', start: 0.5, end: 1, confidence: 0.8 },
+  ] }));
+  assert.equal(tr.text, 'امشب دلم'); assert.ok(Math.abs(tr.confidence - 0.85) < 1e-9);
+  assert.equal(tr.confidenceIsEstimate, false);
+  const plain = tasr.parseTranscriptOutput('امشب دلم هوای تو را دارد');
+  assert.ok(plain.confidence > 0.5 && plain.confidenceIsEstimate);
+  assert.ok(tasr.transcriptAlignmentScore(tr, 'امشب دلم هوای تو').score >= 50);
+  assert.ok(tasr.transcriptAlignmentScore(tr, '').note.includes('becomes'));
+  assert.equal(tasr.transcriptSourceFor({ lyrics: 'متن' } as any, true), 'subtitles');
+  assert.equal(tasr.transcriptSourceFor({ lyrics: '' } as any, true), 'tinyasr');
+  assert.equal(tasr.transcriptSourceFor({ lyrics: '' } as any, false), 'manual');
+  assert.ok(tasr.TINYASR_FA.licenseNote.includes('GPL-3.0'));
+  // Word/phoneme frequency
+  const freq = tasr.frequencyCoverage(covItems, 'fa');
+  assert.ok(freq.totalWords >= 12 && freq.distinctWords >= 8, `${freq.totalWords}/${freq.distinctWords}`);
+  assert.ok(freq.wordEntropy > 2, `entropy ${freq.wordEntropy}`);
+  assert.ok(freq.phonemeShares.m > 0, 'phoneme m present');
+  assert.ok(freq.guidance.length >= 1);
+  console.log(`Ingestion: slices=${slices.length} gain=${gain.toFixed(2)} rmsDb=${rmsDb.toFixed(1)} scriptCov=${cov.scriptCoverage.toFixed(2)} freqWords=${freq.totalWords} entropy=${freq.wordEntropy}`);
+}
+
+// ─── Ferdowsi engine + Shahnameh epic tools ────────────────────────────────
+{
+  const ferd = await import('../src/lib/ferdowsi.ts');
+  const epic = await import('../src/lib/ferdowsiEpic.ts');
+  // Known Shahnameh opening couplet: motaqareb, 11 syllables, masnavi rhyme.
+  const couplet = ['به نام خداوند جان و خرد', 'کزین برتر اندیشه برنگذرد'];
+  const c1 = epic.checkEpicLine(couplet[0]);
+  const c2 = epic.checkEpicLine(couplet[1]);
+  assert.ok(c1.fits && c1.syllables <= 11 && c1.syllableMax >= 11, `line1 ${c1.syllables}-${c1.syllableMax}`);
+  assert.ok(c2.fits, `line2 ${c2.syllables}-${c2.syllableMax}`);
+  const pairs = epic.checkMasnavi(couplet);
+  assert.equal(pairs.length, 1);
+  assert.ok(pairs[0].rhymes, `rhyme keys ${pairs[0].keyA}/${pairs[0].keyB}`);
+  const sing = epic.epicSingability(couplet);
+  assert.ok(sing.score >= 70, `singability ${sing.score}`);
+  // Second known couplet rhymes on -an.
+  const couplet2 = ['توانا بود هر که دانا بود', 'ز دانش دل پیر برنا بود'];
+  assert.ok(epic.checkMasnavi(couplet2)[0].rhymes, 'بود/بود rhyme');
+  // Diction + same-syllable rewrite
+  const diction = epic.epicDictionSuggestions('قهرمان با شمشیر به جنگ دشمن رفت');
+  assert.ok(diction.some((d) => d.word === 'قهرمان'));
+  const rewrites = epic.epicRewriteSuggestions('دل من پر از غم است');
+  assert.ok(Array.isArray(rewrites));
+  assert.ok(epic.HEROIC_TEMPLATES.length === 3);
+  // Engine caps/lock/prompt/clean
+  const m2 = ferd.FERDOWSI_MODELS[0];
+  assert.equal(m2.id, '2b-q4');
+  assert.equal(ferd.ferdowsiPreflight(m2, { vramGb: 10, musicRunning: false, posterRunning: false, trainingRunning: false }).ok, true);
+  assert.equal(ferd.ferdowsiPreflight(m2, { vramGb: 10, musicRunning: true, posterRunning: false, trainingRunning: false }).ok, false);
+  assert.equal(ferd.ferdowsiPreflight(ferd.FERDOWSI_MODELS[2], { vramGb: 4, musicRunning: false, posterRunning: false, trainingRunning: false }).ok, false);
+  assert.ok(ferd.ferdowsiPrompt('repair-meter-rhyme', { lyrics: 'متن', syllablesPerLine: 11 }).includes('۱۱'));
+  assert.equal(ferd.cleanFerdowsiOutput('<think>x</think>\n```\nترانه\n```'), 'ترانه');
+  console.log(`Ferdowsi epic: syllables=${c1.syllables}/${c2.syllables} rhyme=${pairs[0].keyA} singability=${sing.score}`);
+}

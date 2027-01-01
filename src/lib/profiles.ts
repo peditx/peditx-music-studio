@@ -7,6 +7,7 @@
  */
 
 import type { SampleDna, StyleDna, StyleMakeupPreset } from './styleDna';
+import type { EvalResult, IngestJob, ProfileVersion, TrainingMode } from './ingestion';
 
 export type ProfileType = 'language' | 'style' | 'instrument' | 'voice';
 
@@ -26,6 +27,12 @@ export interface ProfileDatasetItem {
   silenceRatio: number; // 0..1
   hash: string;
   dna?: SampleDna;
+  sourceUrl?: string;
+  fingerprint?: string;
+  startSec?: number;
+  transcript?: string;
+  transcriptConfidence?: number;
+  transcriptSource?: string;
 }
 
 export interface TrainingProfile {
@@ -44,6 +51,13 @@ export interface TrainingProfile {
   epochs?: number;
   styleDna?: StyleDna;
   makeup?: StyleMakeupPreset;
+  /** What this profile currently is, e.g. "Persian" / "Metal" — switching
+   *  it defaults training to Replace (previous set aside, archived). */
+  identityLabel?: string;
+  trainingMode?: TrainingMode;
+  versions?: ProfileVersion[];
+  ingestJobs?: IngestJob[];
+  evals?: EvalResult[];
 }
 
 export const PROFILE_TYPES: { id: ProfileType; label: string; hint: string }[] = [

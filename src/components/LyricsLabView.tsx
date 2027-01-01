@@ -16,6 +16,7 @@ import { analyzeLyrics, hasPersian, rhymeSuggestions } from '../lib/persianLyric
 import { buildReleaseTaskPayload } from '../lib/aceApi';
 import { isDesktopRuntime, saveBinaryFile } from '../lib/tauriBridge';
 import type { AceModelSpec, GenerationParams, InferMethod } from '../types/studio';
+import { FerdowsiPanel } from './FerdowsiPanel';
 
 interface LyricsLabViewProps {
   songTitle: string;
@@ -957,6 +958,13 @@ export const LyricsLabView: React.FC<LyricsLabViewProps> = ({
             )}
           </div>
         </section>
+      </div>
+      <div className="overflow-y-auto p-4 shrink-0 max-h-[55%]">
+        <FerdowsiPanel
+          lyrics={params.lyrics}
+          onApplyLyrics={(text) => onParamsChange({ lyrics: text })}
+          onNotify={onNotify}
+        />
       </div>
     </div>
   );
