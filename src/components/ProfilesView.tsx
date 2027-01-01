@@ -102,6 +102,8 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
   const [evalChecks, setEvalChecks] = useState<Record<string, boolean>>({});
   const ingestCancelRef = useRef(false);
   const [tinyasr, setTinyasr] = useState<any>(null);
+  const [karyaView, setKaryaView] = useState<'overview'|'sources'|'record'|'dataset'|'training'|'export'>('overview');
+  const [karyaTrack, setKaryaTrack] = useState<'music'|'voice'>('music');
 
   const active = profiles.find((p) => p.id === activeId) || profiles[0];
   const connected = apiConfig.status === 'connected';
@@ -460,7 +462,75 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
   const elapsed = trainStartedAt ? Math.round((Date.now() - trainStartedAt) / 1000) : 0;
   const eta = trainStatus ? trainingEta(trainStatus.current_step || 0, (trainStatus.config?.epochs || plan?.epochs || 0) * Math.max(1, active?.items.length || 1), elapsed) : null;
 
+  const karyaNav = [
+    ['overview','Overview','training-step-1'],['sources','Sources','training-step-2'],['record','Recording Studio','training-step-2'],
+    ['dataset','Dataset','training-step-3'],['training','Training','training-step-4'],['export','Export & Settings','training-step-6'],
+  ] as const;
+  const goKarya = (v: typeof karyaView, anchor: string) => { setKaryaView(v); window.setTimeout(() => document.getElementById(anchor)?.scrollIntoView({behavior:'smooth',block:'start'}), 60); };
+  const voiceProfiles = profiles.filter((x) => x.type === 'voice');
+  const musicProfiles = profiles.filter((x) => x.type !== 'voice');
   return (
+    <div className="flex items-stretch bg-[#080809] text-[#F1F2F4]">
+      <aside className="w-[232px] shrink-0 border-r border-white/[0.08] bg-[#080809] p-4 space-y-5 sticky top-0 self-start max-h-screen overflow-y-auto">
+        <div className="font-display text-[17px] font-semibold tracking-tight">Training Studio</div>
+        <div>
+          <div className="text-[11px] font-medium text-[#707785] mb-2">Training category</div>
+          {([['voice','Voice — singing & spoken',voiceProfiles],['music','Music — language, style, instrument',musicProfiles]] as const).map(([id,label,list]) => (
+            <button key={id} type="button" onClick={() => { setKaryaTrack(id); if (list[0]) setActiveId(list[0].id); }}
+              className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-left mb-1.5 ${karyaTrack===id?'bg-white/[0.12] ring-1 ring-white/35 text-white':'text-[#8E96A4] hover:bg-white/[0.04]'}`}>
+              <span className="text-[13px] font-medium">{label}</span><span className="text-[11px]">{list.length}</span>
+            </button>))}
+        </div>
+        <nav className="space-y-1">
+          {karyaNav.map(([id,label,anchor]) => (
+            <button key={id} type="button" onClick={() => goKarya(id, anchor)}
+              className={`w-full text-left px-3 py-2.5 rounded-lg text-[13px] ${karyaView===id?'bg-white/[0.10] text-white':'text-[#8E96A4] hover:bg-white/[0.04] hover:text-white'}`}>{label}</button>))}
+        </nav>
+        <div className="text-[11px] text-[#707785] leading-relaxed">{capsSummaryLine({ vramGb })}<br/>{connected ? 'Engine connected' : 'Engine activating by itself…'}</div>
+      </aside>
+      <div className="flex-1 min-w-0">
+      {karyaView === 'overview' && (
+        <div className="p-6 lg:p-8 space-y-8 max-w-[1180px] mx-auto">
+          <section className="relative rounded-xl border border-white/[0.08] overflow-hidden min-h-[236px] bg-[#0D0D0F]">
+            <div className="absolute inset-0 bg-gradient-to-r from-[#08080A] via-[#08080A]/90 to-white/[0.08]" />
+            <div className="relative z-10 p-7 lg:p-8 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+              <div className="max-w-2xl space-y-3">
+                <div className="text-[12.5px] text-[#A1A8B6]">{active ? `${active.type} profile · ${active.trained ? 'Trained' : 'Not trained yet'}` : 'No profile yet'}</div>
+                <h1 className="font-display text-[clamp(1.65rem,2.6vw,2.35rem)] font-semibold tracking-tight leading-[1.15]">{active ? active.name : 'Teach the model your language, style or voice'}</h1>
+                <p className="text-[14.5px] text-[#A9B0BE] leading-relaxed">Name it, add hours of data, train once on your own card, then call it by name in Create, Studio or chat. Voice training is handed to PeDitX RVC; style makeup comes from this training.</p>
+                <div className="flex flex-wrap gap-3 pt-2">
+                  <button type="button" className="px-4 py-2 rounded-lg text-[13px] font-medium bg-[#F4F4F5] text-[#050506]" onClick={() => goKarya('sources','training-step-2')}>Add sources</button>
+                  <button type="button" className="px-4 py-2 rounded-lg text-[13px] font-medium border border-white/[0.14]" onClick={() => goKarya('training','training-step-4')}>Go to training</button>
+                </div>
+              </div>
+              <div className="bg-[#050506]/70 border border-white/[0.08] rounded-xl px-6 py-5 min-w-[180px]">
+                <div className="text-[12px] text-[#8E96A4]">Dataset readiness</div>
+                <div className="text-3xl font-semibold">{readiness?.percent ?? 0}%</div>
+                <div className="text-[12px] text-[#8E96A4] mt-1">{readiness?.message ?? 'Create a profile to begin.'}</div>
+              </div>
+            </div>
+          </section>
+          <section className="grid grid-cols-2 lg:grid-cols-4 border-y border-white/[0.08] divide-x divide-white/[0.08]">
+            {[
+              ['Profiles', String(profiles.length), `${musicProfiles.length} music · ${voiceProfiles.length} voice`],
+              ['Samples', String(active?.items.length ?? 0), active ? active.name : 'no active profile'],
+              ['Dataset minutes', String(Math.round(readiness?.minutes ?? 0)), 'real samples on disk'],
+              ['Current loss', typeof trainStatus?.current_loss === 'number' ? trainStatus.current_loss.toFixed(4) : '—', trainStatus?.is_training ? 'training now' : 'idle'],
+            ].map(([label,value,sub]) => (
+              <div key={label} className="py-5 px-4"><div className="text-[12px] text-[#8E96A4] mb-1.5">{label}</div><div className="text-2xl font-semibold">{value}</div><div className="text-[12px] text-[#707785] mt-1">{sub}</div></div>
+            ))}
+          </section>
+          <section className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            {([['voice','Voice',voiceProfiles],['music','Music',musicProfiles]] as const).map(([id,label,list]) => (
+              <button key={id} type="button" onClick={() => { setKaryaTrack(id); goKarya('dataset','training-step-1'); }} className="text-left p-5 rounded-xl border border-white/[0.08] bg-[#0D0D0F]">
+                <div className="flex justify-between mb-3"><span className="text-[14px] font-medium">{label}</span><span className="text-[14px] font-semibold">{list.filter(x=>x.trained).length}/{list.length} trained</span></div>
+                <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden mb-3"><div className="h-full bg-[#F4F4F5]" style={{width:`${list.length?Math.round(100*list.filter(x=>x.trained).length/list.length):0}%`}}/></div>
+                <div className="text-[12px] text-[#8E96A4]">{list.map(x=>x.name).join(' · ') || 'No profiles in this category yet.'}</div>
+              </button>))}
+          </section>
+        </div>
+      )}
+      {karyaView !== 'overview' && (
     <div className="space-y-4 p-4 overflow-y-auto">
       <div>
         <h2 className="text-base font-semibold text-white">Training Profiles</h2>
@@ -984,6 +1054,9 @@ export const ProfilesView: React.FC<Props> = ({ apiConfig, vramGb, gpuBusy, onTr
           </div>
         </div>
       )}
+    </div>
+      )}
+      </div>
     </div>
   );
 };
